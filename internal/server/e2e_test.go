@@ -455,6 +455,84 @@ func TestStreamFallsBackToTaskWhenV2Locked(t *testing.T) {
 	}
 }
 
+// TestStreamWithToolsSkipsTaskFallback 守卫「带 tools 的流式请求不走 task 兜底」。
+//
+// task 通道没有工具协议：tools 定义传不过去、上游也不会产出客户端可执行的
+// tool_calls。实测带 get_weather 定义时模型只回「环境未提供该工具」——如果
+// 网关把它当 200 文本流吐给客户端，客户端会误以为模型拒绝调用工具。带工具
+// 的请求应暴露真实错误，让客户端换渠道/稍后重试。
+func TestStreamWithToolsSkipsTaskFallback(t *testing.T) {
+	var sessions, chats atomic.Int64
+	env := setupEnvWith(t, func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, 429, map[string]any{"error": map[string]any{
+			"code":    200109,
+			"message": "检测到异常调用或非官方客户端访问，账号已临时限制使用 [200109]",
+			"type":    "rate_limit_error",
+		}})
+	}, func(mux *http.ServeMux) {
+		mux.HandleFunc("POST /api/web/office/v3/agent/sessions", func(w http.ResponseWriter, r *http.Request) {
+			sessions.Add(1)
+			writeJSON(w, 200, map[string]any{"code": 0, "data": map[string]any{"session_id": "sess-1"}})
+		})
+		mux.HandleFunc("POST /api/web/office/v3/agent/sessions/{sid}/chat", func(w http.ResponseWriter, r *http.Request) {
+			chats.Add(1)
+			w.Header().Set("Content-Type", "text/event-stream;charset=utf-8")
+			fmt.Fprint(w, `data:{"stage":"generated","payload":"不该走到这里","status":{"code":0}}`+"\n\n")
+			fmt.Fprint(w, `data:[DONE]`+"\n\n")
+		})
+	})
+
+	resp := env.post(t, "/v1/chat/completions", map[string]any{
+		"model": "raccoon-8c4485", "stream": true,
+		"messages": []any{map[string]any{"role": "user", "content": "查北京天气"}},
+		"tools": []any{map[string]any{
+			"type": "function",
+			"function": map[string]any{
+				"name": "get_weather", "description": "查天气",
+				"parameters": map[string]any{"type": "object", "properties": map[string]any{"city": map[string]any{"type": "string"}}},
+			},
+		}},
+	})
+	if resp.StatusCode == 200 {
+		t.Fatalf("带 tools 不应兜底成 200：HTTP %d", resp.StatusCode)
+	}
+	if ct := resp.Header.Get("Content-Type"); strings.Contains(ct, "text/event-stream") {
+		t.Fatalf("带 tools 不应返回 SSE，Content-Type=%q", ct)
+	}
+	if sessions.Load() != 0 || chats.Load() != 0 {
+		t.Fatalf("带 tools 不应调 task 通道：sessions=%d chats=%d", sessions.Load(), chats.Load())
+	}
+	if body := readJSON(t, resp); body["error"] == nil {
+		t.Fatalf("应返回 JSON 错误体，实际 %v", body)
+	}
+}
+
+// TestParseChatRequestHasTools 守卫 tools/functions 的探测口径：
+// 空数组/null/非法类型都不算带工具（不然会误伤普通流式请求的兜底）。
+func TestParseChatRequestHasTools(t *testing.T) {
+	cases := []struct {
+		body string
+		want bool
+	}{
+		{`{"model":"m","messages":[]}`, false},
+		{`{"model":"m","tools":[],"messages":[]}`, false},
+		{`{"model":"m","tools":null,"messages":[]}`, false},
+		{`{"model":"m","tools":"bad","messages":[]}`, false},
+		{`{"model":"m","tools":{},"messages":[]}`, false},
+		{`{"model":"m","tools":[{"type":"function"}],"messages":[]}`, true},
+		{`{"model":"m","functions":[{"name":"f"}],"messages":[]}`, true},
+	}
+	for _, tc := range cases {
+		got, err := parseChatRequest([]byte(tc.body))
+		if err != nil {
+			t.Fatalf("解析 %s 失败: %v", tc.body, err)
+		}
+		if got.HasTools != tc.want {
+			t.Fatalf("%s: HasTools = %v，期望 %v", tc.body, got.HasTools, tc.want)
+		}
+	}
+}
+
 // TestChatEchoesAliasNotUpstreamID 守卫「出站模型名用客户端写的名字」。
 //
 // 上游帧里的 model 永远是内部 id（raccoon-chat-ml-5-5），客户端写的是 gpt-4o，

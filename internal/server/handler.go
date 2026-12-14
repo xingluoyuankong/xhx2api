@@ -561,19 +561,42 @@ type chatRequest struct {
 	Stream bool
 	// TurnTitle 用于积分对账（上游把它写进账单）。
 	TurnTitle string
+	// HasTools 表示请求带了工具定义（tools 或旧版 functions 非空）。
+	// task 兜底通道没有 tools 协议，带工具的请求不能降级过去——
+	// 否则客户端收到 200 纯文本、永远等不到 tool_calls，误以为模型拒绝调工具。
+	HasTools bool
 }
 
 // parseChatRequest 轻量解析（不重建 body，避免改变上游看到的字节）。
 func parseChatRequest(body []byte) (chatRequest, error) {
 	var probe struct {
-		Model  string `json:"model"`
-		Stream bool   `json:"stream"`
-		Title  string `json:"title"`
+		Model     string          `json:"model"`
+		Stream    bool            `json:"stream"`
+		Title     string          `json:"title"`
+		Tools     json.RawMessage `json:"tools"`
+		Functions json.RawMessage `json:"functions"`
 	}
 	if err := json.Unmarshal(body, &probe); err != nil {
 		return chatRequest{}, err
 	}
-	return chatRequest{Model: strings.TrimSpace(probe.Model), Stream: probe.Stream, TurnTitle: probe.Title}, nil
+	return chatRequest{
+		Model:     strings.TrimSpace(probe.Model),
+		Stream:    probe.Stream,
+		TurnTitle: probe.Title,
+		HasTools:  hasNonEmptyJSONArray(probe.Tools) || hasNonEmptyJSONArray(probe.Functions),
+	}, nil
+}
+
+// hasNonEmptyJSONArray 判断原始 JSON 是否为非空数组。
+// 用 RawMessage 而不是 []any 直接挂字段：tools 类型写错不该让整个请求
+// 在解析阶段就变成网关错误（交给上游按参数错误判更准）。
+func hasNonEmptyJSONArray(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '[' {
+		return false
+	}
+	var items []json.RawMessage
+	return json.Unmarshal(trimmed, &items) == nil && len(items) > 0
 }
 
 // rewriteModel 只改 model 字段，其余字节原样保留（数字精度、字段顺序都不动）。
@@ -812,7 +835,13 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// serveStream，租约记成功、不把账号打进 v2 的软冷却——否则紧接着
 			// 的非流式 v1 也会被这条冷却挡住。同账号只试一次，失败则继续原有
 			// 错误处理。
-			if req.Stream && !taskTried[a.UID] && streamTaskFallbackEligible(kind) {
+			//
+			// 请求带 tools 时不做兜底：task 通道没有工具协议（tools 定义无法
+			// 透传、上游也不会产出客户端可执行的 tool_calls），降级成纯文本会
+			// 让客户端拿到 200 却永远等不到工具调用，误以为模型拒绝调工具
+			// （2026-12-15 实测：带 get_weather 定义时模型答「环境未提供」）。
+			// 宁可暴露真实错误（429/503），让客户端换渠道或稍后重试。
+			if req.Stream && !req.HasTools && !taskTried[a.UID] && streamTaskFallbackEligible(kind) {
 				taskTried[a.UID] = true
 				tstream, tstatus, _, terr := h.cfg.Upstream.TaskStream(r.Context(), a, body, req.TurnTitle)
 				if terr == nil {

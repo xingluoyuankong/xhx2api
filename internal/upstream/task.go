@@ -262,11 +262,27 @@ func (c *Client) stopTaskSession(sessionID, token, uid string) {
 //
 // agent 会话只有单条 input 字符串（没有 messages/tools 参数），所以多轮历史
 // 用角色标签拼起来；单条 user 消息原样透传，避免改变用户意图。
+//
+// 工具历史要完整带上：assistant.tool_calls（name/arguments/id）和 tool 消息的
+// name/tool_call_id。之前只抽 content，content 为 null 的 assistant 消息会被
+// 整条跳过，于是「上一步调了什么工具、传了什么参数」在后续轮次全部丢失
+// （2026-12-15 实测：tool 结果文本还在、总结能用，但追问参数只能答不知道）。
+// 注意 tools 定义本身无法透传：agent 没有客户端工具的执行能力，这里不伪造。
 func taskPromptFromChat(body []byte) (string, error) {
+	type taskToolCall struct {
+		ID       string `json:"id"`
+		Function struct {
+			Name      string `json:"name"`
+			Arguments string `json:"arguments"`
+		} `json:"function"`
+	}
 	var payload struct {
 		Messages []struct {
-			Role    string `json:"role"`
-			Content any    `json:"content"`
+			Role       string         `json:"role"`
+			Content    any            `json:"content"`
+			Name       string         `json:"name"`
+			ToolCallID string         `json:"tool_call_id"`
+			ToolCalls  []taskToolCall `json:"tool_calls"`
 		} `json:"messages"`
 	}
 	if err := json.Unmarshal(body, &payload); err != nil {
@@ -285,12 +301,24 @@ func taskPromptFromChat(body []byte) (string, error) {
 	}
 	var b strings.Builder
 	for _, m := range payload.Messages {
+		role := strings.ToLower(strings.TrimSpace(m.Role))
 		text := strings.TrimSpace(contentText(m.Content))
-		if text == "" {
+		var calls strings.Builder
+		for _, tc := range m.ToolCalls {
+			args := strings.TrimSpace(tc.Function.Arguments)
+			if args == "" {
+				args = "{}"
+			}
+			fmt.Fprintf(&calls, "\n[工具调用] %s(%s)", tc.Function.Name, args)
+			if tc.ID != "" {
+				fmt.Fprintf(&calls, " id=%s", tc.ID)
+			}
+		}
+		if text == "" && calls.Len() == 0 {
 			continue
 		}
 		label := "用户"
-		switch strings.ToLower(strings.TrimSpace(m.Role)) {
+		switch role {
 		case "system", "developer":
 			label = "系统"
 		case "assistant":
@@ -301,8 +329,28 @@ func taskPromptFromChat(body []byte) (string, error) {
 		if b.Len() > 0 {
 			b.WriteString("\n\n")
 		}
-		b.WriteString("【" + label + "】\n")
-		b.WriteString(text)
+		if role == "tool" || role == "function" {
+			meta := make([]string, 0, 2)
+			if name := strings.TrimSpace(m.Name); name != "" {
+				meta = append(meta, "name="+name)
+			}
+			if id := strings.TrimSpace(m.ToolCallID); id != "" {
+				meta = append(meta, "tool_call_id="+id)
+			}
+			if len(meta) > 0 {
+				b.WriteString("【工具】(" + strings.Join(meta, ", ") + ")\n")
+			} else {
+				b.WriteString("【工具】\n")
+			}
+		} else {
+			b.WriteString("【" + label + "】\n")
+		}
+		if text != "" {
+			b.WriteString(text)
+		}
+		if calls.Len() > 0 {
+			b.WriteString(calls.String())
+		}
 	}
 	if strings.TrimSpace(b.String()) == "" {
 		return "", errors.New("对话请求没有文本内容")
@@ -454,8 +502,11 @@ func (s *taskStream) handleData(data string) {
 		s.mu.Unlock()
 		return
 	}
-	// 只转发正文增量；user_input_uuid / heartbeat / tool_calls / tool_result /
-	// follow_up_questions 等事件与 OpenAI chunk 无对应关系，直接忽略。
+	// 只转发正文增量；user_input_uuid / heartbeat / follow_up_questions 等事件
+	// 与 OpenAI chunk 无对应关系，直接忽略。tool_calls / tool_result 是 agent
+	// 在服务端自己跑的 bash 等内部工具循环（不是客户端 tools 协议），它执行完
+	// 后把结论写进后续的 generated 正文，所以这里只需忽略——客户端 tools 参数
+	// 本身无法透传，完整工具调用能力得等 v2 恢复。
 	if ev.Stage != "generated" || len(ev.Payload) == 0 {
 		return
 	}

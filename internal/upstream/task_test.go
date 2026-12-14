@@ -2,6 +2,7 @@ package upstream
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -206,5 +207,98 @@ func TestTaskPromptFromChat(t *testing.T) {
 	}
 	if _, err := taskPromptFromChat([]byte(`{"messages":[]}`)); err == nil {
 		t.Fatal("空 messages 应当报错")
+	}
+}
+
+// 多轮 tool 历史：assistant.tool_calls（content 为 null）不能被跳过，
+// tool 消息要带 name/tool_call_id，否则后续轮次不知道调了什么、传了什么。
+func TestTaskPromptFromChatToolHistory(t *testing.T) {
+	body := []byte(`{"messages":[
+		{"role":"user","content":"查北京和上海天气"},
+		{"role":"assistant","content":null,"tool_calls":[
+			{"id":"call_001","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"北京\"}"}},
+			{"id":"call_002","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"上海\"}"}}
+		]},
+		{"role":"tool","tool_call_id":"call_001","name":"get_weather","content":"晴，25℃"},
+		{"role":"tool","tool_call_id":"call_002","name":"get_weather","content":"小雨，19℃"},
+		{"role":"user","content":"刚才调了什么工具？"}
+	]}`)
+	got, err := taskPromptFromChat(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"【助手】",
+		`[工具调用] get_weather({"city":"北京"}) id=call_001`,
+		`[工具调用] get_weather({"city":"上海"}) id=call_002`,
+		"【工具】(name=get_weather, tool_call_id=call_001)\n晴，25℃",
+		"【工具】(name=get_weather, tool_call_id=call_002)\n小雨，19℃",
+		"【用户】\n刚才调了什么工具？",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("tool 历史缺少 %q：%q", want, got)
+		}
+	}
+
+	// 端到端：TaskStream 发往上游 /chat 的 payload.input 必须带上工具调用详情，
+	// 而不只是 tool 结果的文本。
+	var sentInput string
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /api/web/office/v3/agent/sessions", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"code":0,"data":{"session_id":"sid-tool"}}`)
+	})
+	mux.HandleFunc("POST /api/web/office/v3/agent/sessions/{sid}/chat", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Payload struct {
+				Input string `json:"input"`
+			} `json:"payload"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		sentInput = req.Payload.Input
+		w.Header().Set("Content-Type", "text/event-stream;charset=utf-8")
+		fmt.Fprint(w, `data:{"stage":"generated","payload":"ok","status":{"code":0}}`+"\n\n")
+		fmt.Fprint(w, `data:[DONE]`+"\n\n")
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	c := New()
+	c.SetAgentHosts(srv.URL+"/api/web/llm/v2", srv.URL+"/api/web/auth/v1")
+	c.SetAPIHosts(srv.URL+"/api/web/points/v1", srv.URL)
+	a := &auth.Auth{Data: auth.Data{UID: "u-tool", AccessToken: "tok"}}
+	stream, _, _, err := c.TaskStream(context.Background(), a, body, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.ReadAll(stream)
+	_ = stream.Close()
+	for _, want := range []string{
+		`[工具调用] get_weather({"city":"北京"}) id=call_001`,
+		"【工具】(name=get_weather, tool_call_id=call_001)\n晴，25℃",
+	} {
+		if !strings.Contains(sentInput, want) {
+			t.Fatalf("上游收到的 input 缺少 %q：%q", want, sentInput)
+		}
+	}
+
+	// content 为 null、只有 tool_calls 的单条 assistant 消息也不能判成「没有文本内容」。
+	onlyCalls := []byte(`{"messages":[{"role":"assistant","content":null,"tool_calls":[
+		{"id":"c1","type":"function","function":{"name":"f","arguments":"{}"}}]}]}`)
+	got, err = taskPromptFromChat(onlyCalls)
+	if err != nil {
+		t.Fatalf("只有 tool_calls 时不应报错：%v", err)
+	}
+	if !strings.Contains(got, `[工具调用] f({}) id=c1`) {
+		t.Fatalf("只有 tool_calls 时输出 = %q", got)
+	}
+
+	// 有正文又有 tool_calls：两者都要保留。
+	mixed := []byte(`{"messages":[{"role":"assistant","content":"我先查一下","tool_calls":[
+		{"id":"c2","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"北京\"}"}}]}]}`)
+	got, err = taskPromptFromChat(mixed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(got, "我先查一下") || !strings.Contains(got, `[工具调用] get_weather({"city":"北京"}) id=c2`) {
+		t.Fatalf("正文+tool_calls 输出 = %q", got)
 	}
 }
