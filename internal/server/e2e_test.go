@@ -39,6 +39,9 @@ type testEnv struct {
 	gateway  *httptest.Server
 	// chatHits 记录命中 chat 的次数（换号测试用）。
 	chatHits atomic.Int64
+	// chatV1Hits / chatV2Hits 区分非流式（v1）与流式（v2）各自打了哪个网关。
+	chatV1Hits atomic.Int64
+	chatV2Hits atomic.Int64
 	// imageHits / imageBody / imageHitsByModel 记录生图请求（防「把 model 转发给上游」）。
 	imageHits        atomic.Int64
 	imageMu          sync.Mutex
@@ -62,15 +65,29 @@ type testEnv struct {
 	reqLog *reqlog.Recorder
 }
 
-// setupEnv 建测试装置。fakeHandler 处理 /api/web/llm/v2/chat/completions。
+// setupEnv 建测试装置。fakeHandler 同时处理 chat 的 v2 与 v1 路径
+// （非流式走 v1、流式走 v2，见 upstream.chatURL）。
 func setupEnv(t *testing.T, fakeHandler http.HandlerFunc, uids ...string) *testEnv {
+	return setupEnvWith(t, fakeHandler, nil, uids...)
+}
+
+// setupEnvWith 与 setupEnv 相同，额外允许测试注册自己的假上游路由
+// （例如流式兜底的 task 通道接口）。
+func setupEnvWith(t *testing.T, fakeHandler http.HandlerFunc, extra func(*http.ServeMux), uids ...string) *testEnv {
 	t.Helper()
 	env := &testEnv{}
 	mux := http.NewServeMux()
-	mux.HandleFunc("/api/web/llm/v2/chat/completions", func(w http.ResponseWriter, r *http.Request) {
+	handleChat := func(w http.ResponseWriter, r *http.Request) {
 		env.chatHits.Add(1)
+		if r.URL.Path == "/api/web/llm/v1/chat/completions" {
+			env.chatV1Hits.Add(1)
+		} else {
+			env.chatV2Hits.Add(1)
+		}
 		fakeHandler(w, r)
-	})
+	}
+	mux.HandleFunc("/api/web/llm/v2/chat/completions", handleChat)
+	mux.HandleFunc("/api/web/llm/v1/chat/completions", handleChat)
 	mux.HandleFunc("/api/web/llm/v2/model_catalog", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{"code": 0, "data": map[string]any{"categories": []any{
 			map[string]any{"type": "对话", "models": []any{
@@ -167,6 +184,9 @@ func setupEnv(t *testing.T, fakeHandler http.HandlerFunc, uids ...string) *testE
 			"reward_points": 934, "topup_points": 0,
 		}})
 	})
+	if extra != nil {
+		extra(mux)
+	}
 	env.fake = httptest.NewServer(mux)
 	t.Cleanup(env.fake.Close)
 
@@ -317,6 +337,121 @@ func TestChatNonStream(t *testing.T) {
 	usage := obj["usage"].(map[string]any)
 	if usage["total_tokens"].(float64) != 19 {
 		t.Fatalf("usage = %v", usage)
+	}
+}
+
+// TestChatRoutesNonStreamToV1StreamToV2 守卫上游选路：非流式走 v1（不受 200109
+// 账号锁影响且不扣积分），流式走 v2（v1 的 SSE 只有一帧错误）。
+func TestChatRoutesNonStreamToV1StreamToV2(t *testing.T) {
+	env := setupEnv(t, sseChat("raccoon-8c4485", "ok"))
+
+	resp := env.post(t, "/v1/chat/completions", map[string]any{
+		"model": "raccoon-8c4485", "messages": []any{map[string]any{"role": "user", "content": "hi"}},
+	})
+	if resp.StatusCode != 200 {
+		t.Fatalf("非流式 HTTP %d", resp.StatusCode)
+	}
+	_ = readJSON(t, resp)
+	if env.chatV1Hits.Load() != 1 || env.chatV2Hits.Load() != 0 {
+		t.Fatalf("非流式应走 v1：v1=%d v2=%d", env.chatV1Hits.Load(), env.chatV2Hits.Load())
+	}
+
+	resp2 := env.post(t, "/v1/chat/completions", map[string]any{
+		"model": "raccoon-8c4485", "stream": true,
+		"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+	})
+	if resp2.StatusCode != 200 {
+		t.Fatalf("流式 HTTP %d", resp2.StatusCode)
+	}
+	_ = readSSE(t, resp2)
+	if env.chatV1Hits.Load() != 1 || env.chatV2Hits.Load() != 1 {
+		t.Fatalf("流式应走 v2：v1=%d v2=%d", env.chatV1Hits.Load(), env.chatV2Hits.Load())
+	}
+}
+
+// TestStreamFallsBackToTaskWhenV2Locked 守卫流式兜底：v2 返回账号级 200109
+// （classified as soft_rate）时，不直接失败也不冷却账号，而是把这次流切到
+// 网页工作台 agent 的 SSE（task 通道），并翻译成标准 OpenAI SSE 帧。
+func TestStreamFallsBackToTaskWhenV2Locked(t *testing.T) {
+	var sessions, chats, stops atomic.Int64
+	var taskInput atomic.Value
+	env := setupEnvWith(t, func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, 429, map[string]any{"error": map[string]any{
+			"code":    200109,
+			"message": "检测到异常调用或非官方客户端访问，账号已临时限制使用 [200109]",
+			"type":    "rate_limit_error",
+		}})
+	}, func(mux *http.ServeMux) {
+		mux.HandleFunc("POST /api/web/office/v3/agent/sessions", func(w http.ResponseWriter, r *http.Request) {
+			sessions.Add(1)
+			writeJSON(w, 200, map[string]any{"biz_code": "OK", "code": 0, "message": "success",
+				"data": map[string]any{"session_id": "sess-1"}})
+		})
+		mux.HandleFunc("POST /api/web/office/v3/agent/sessions/{sid}/chat", func(w http.ResponseWriter, r *http.Request) {
+			chats.Add(1)
+			raw, _ := io.ReadAll(r.Body)
+			taskInput.Store(string(raw))
+			w.Header().Set("Content-Type", "text/event-stream;charset=utf-8")
+			w.WriteHeader(200)
+			fmt.Fprint(w, `data:{"stage":"user_input_uuid","payload":"u","status":{"code":0,"message":""}}`+"\n\n")
+			fmt.Fprint(w, `data:{"stage":"generated","payload":"task","status":{"code":0,"message":""}}`+"\n\n")
+			fmt.Fprint(w, `data:{"stage":"heartbeat"}`+"\n\n")
+			fmt.Fprint(w, `data:{"stage":"generated","payload":"兜底","status":{"code":0,"message":""}}`+"\n\n")
+			fmt.Fprint(w, `data:[DONE]`+"\n\n")
+		})
+		mux.HandleFunc("POST /api/web/office/v3/agent/sessions/{sid}/stop", func(w http.ResponseWriter, r *http.Request) {
+			stops.Add(1)
+			writeJSON(w, 202, map[string]any{"code": 0, "data": map[string]any{"outcome": "stopping"}})
+		})
+	})
+
+	resp := env.post(t, "/v1/chat/completions", map[string]any{
+		"model": "raccoon-8c4485", "stream": true,
+		"messages": []any{map[string]any{"role": "user", "content": "你好"}},
+	})
+	if resp.StatusCode != 200 {
+		t.Fatalf("流式兜底 HTTP %d", resp.StatusCode)
+	}
+	if ct := resp.Header.Get("Content-Type"); !strings.Contains(ct, "text/event-stream") {
+		t.Fatalf("Content-Type = %q", ct)
+	}
+	var content strings.Builder
+	sawDone := false
+	for _, f := range readSSE(t, resp) {
+		if f[1] == "[DONE]" {
+			sawDone = true
+			continue
+		}
+		var chunk map[string]any
+		if err := json.Unmarshal([]byte(f[1]), &chunk); err != nil {
+			t.Fatalf("帧不是 JSON: %v", err)
+		}
+		choices, _ := chunk["choices"].([]any)
+		if len(choices) == 0 {
+			continue
+		}
+		delta, _ := choices[0].(map[string]any)["delta"].(map[string]any)
+		if text, _ := delta["content"].(string); text != "" {
+			content.WriteString(text)
+		}
+	}
+	if content.String() != "task兜底" {
+		t.Fatalf("兜底内容 = %q，期望 task兜底", content.String())
+	}
+	if !sawDone {
+		t.Fatal("缺少 [DONE]")
+	}
+	if sessions.Load() != 1 || chats.Load() != 1 {
+		t.Fatalf("task 通道调用次数不对：sessions=%d chats=%d", sessions.Load(), chats.Load())
+	}
+	if stops.Load() != 0 {
+		t.Fatalf("正常结束不该调 stop，实际 %d 次", stops.Load())
+	}
+	if env.chatV1Hits.Load() != 0 || env.chatV2Hits.Load() != 1 {
+		t.Fatalf("流式应先打 v2：v1=%d v2=%d", env.chatV1Hits.Load(), env.chatV2Hits.Load())
+	}
+	if in, _ := taskInput.Load().(string); !strings.Contains(in, "你好") {
+		t.Fatalf("task 输入没带上用户消息：%q", in)
 	}
 }
 

@@ -3,6 +3,8 @@
 // 协议事实（抓包 + 实测，2026-10）：
 //
 //	对话    POST {llm}/chat/completions        OpenAI 形状；SSE 是标准 data: 帧
+//	        （非流式打同源 /v1 基址，流式打配置基址；见 chatURL）
+//	task    POST {origin}/api/web/office/v3/agent/sessions[/{sid}/chat]  SSE（流式兜底，见 task.go）
 //	目录    GET  {llm}/model_catalog          data.categories[].models[]
 //	续期    POST {auth}/refresh               {"refresh_token":…} → 新 access/refresh
 //	用户    GET  {auth}/user_info             data.id / name
@@ -384,6 +386,12 @@ type Client struct {
 	// shortTimeout 是短请求的总超时。共享 client 上有一份（HTTP.Timeout），
 	// 按账号的 client 是临时造的，得单独记一份。
 	shortTimeout time.Duration
+
+	// taskMu/taskSlots 串行化同一账号的 running task（网页工作台 agent 通道）：
+	// 上游按账号只允许 1 个 running task，并发第二个会直接 400 1000006。
+	// 在客户端排队比让任务直接失败好；排队等待受请求 ctx 约束。
+	taskMu    sync.Mutex
+	taskSlots map[string]chan struct{}
 }
 
 type refreshFlight struct {
@@ -577,6 +585,24 @@ func (c *Client) llmBase() string {
 	c.hostMu.RLock()
 	defer c.hostMu.RUnlock()
 	return c.llm
+}
+
+// chatURL 返回本次对话要打的上游地址：非流式走 v1 网关，流式留在配置基址（默认 v2）。
+//
+// 2026-12-15 实测：v1 非流式（.../llm/v1/chat/completions）不受账号级 200109 锁影响、
+// 不扣积分，返回标准 OpenAI chat.completion（tools / usage / reasoning_content 都正常）；
+// 但 v1 的 SSE 是坏的（200 只回一帧 invalid upstream stream response），所以流式不能切。
+// 用请求体的 stream 字段判定而不是另加参数：v1/v2 的分歧本质就是「要不要 SSE」。
+// 基址不以 /v2 结尾（测试或自建代理）时保持原样，不猜路径。
+func (c *Client) chatURL(body []byte) string {
+	base := c.llmBase()
+	var probe struct {
+		Stream bool `json:"stream"`
+	}
+	if json.Unmarshal(body, &probe) == nil && !probe.Stream && strings.HasSuffix(base, "/v2") {
+		base = strings.TrimSuffix(base, "/v2") + "/v1"
+	}
+	return base + ChatPath
 }
 
 func (c *Client) authBase() string {
@@ -1019,6 +1045,8 @@ func (c *Client) GetUserInfo(ctx context.Context, a *auth.Auth) (uid, nickname, 
 
 // ChatStream 把 OpenAI 请求体发给小浣熊的 chat/completions。
 //
+// 非流式走 v1 网关、流式走配置基址（默认 v2），选路见 chatURL
+// （v1 非流式绕 200109 且不扣分，但 v1 的 SSE 是坏的）。
 // 上游就是 OpenAI 形状：body 原样转发（model 已由 handler 定成规范 id），
 // 返回未读的 SSE 响应体供 Stream/Aggregate 消费；非 2xx 时返回分类后的 *Error。
 //
@@ -1026,7 +1054,7 @@ func (c *Client) GetUserInfo(ctx context.Context, a *auth.Auth) (uid, nickname, 
 // 积分流水的 event_name（「任务消耗 · <title>」），于是每一笔扣费都能反查到是
 // 哪一次请求——积分对账完全靠它。
 func (c *Client) ChatStream(ctx context.Context, a *auth.Auth, body []byte, turnTitle string) (io.ReadCloser, int, []byte, error) {
-	url := c.llmBase() + ChatPath
+	url := c.chatURL(body)
 	// 派生一个可取消的 ctx：流内空闲看门狗靠它把卡死的流掐断。
 	reqCtx, cancel := context.WithCancel(withAccount(ctx, a.UID))
 	handedOff := false

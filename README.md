@@ -365,14 +365,15 @@ wire_api = "responses"
 
 ## 积分怎么来（2026-10-26 实测）
 
-上游是**发放制，不是任务制**——没有「做任务换积分」，也没有邀请返利。全部来源：
+上游积分以**发放制**为主（没有邀请返利）；2026-12-09（v1.3.0）起每日 300 改为**手动领取**（需过阿里云验证码），2026-12-14 起另有「21 天打卡挑战」活动任务。全部来源：
 
 | 来源 | 金额 | 触发 | 能否自动化 |
 |---|---|---|---|
 | 新人注册礼包 | 3000 | 注册即发 | 不用管 |
 | 桌面端登录奖励 | 3000 | 一次性，`desktop/v1/login/points/grant` | ✅ 入池即领（幂等） |
 | 移动端登录奖励 | 3000 | 一次性，`mobile/v1/login/points/grant` | ✅ 入池即领（幂等） |
-| 每日积分 | 300/日 | 上游按天发放（**时点不固定**，实测有 00:00 / 09:25 / 13:30 等），有效期 7 天 | 只能靠保活 + 已绑可信设备 |
+| 每日积分 | 300/日 | 2026-12-09 起**手动领取**：`points/v2/daily-claim/prepare` → 阿里云验证码 2.0（滑块）→ `points/v2/daily-claim`；`setting_info.daily_point_claim.status=claimable`；有效期 7 天 | 需真浏览器拖滑块（纯 HTTP 无痕票恒 `1000201 captcha_invalid`） |
+| 冬季 21 天打卡挑战 | 抽奖/活动奖励 | `2026-winter` 活动（12-14~2-28）：每日 `activity_cases` 案例任务（首轮免积分）→ agent 完成后 `activity_cases/local_turns/complete` 记打卡 | 客户端手动打卡，任务本身消耗 agent 轮次 |
 | 会员/加油包/兑换码 | 付费 | 商城 | 不涉及 |
 
 所以**一个新号进池立刻值 9000 分**（注册 3000 + 桌面端 3000 + 移动端 3000）。
@@ -688,9 +689,11 @@ go run ./cmd/livecheck -base ... -key ... -all-models
   调用退化。需要时可以显式设 `prompt.mode=custom`。
 - **不做会话存储**：三个协议都无状态，`previous_response_id` / `store` 由客户端维护。
 - **不换算金额**：只记 token。积分单价没有可信公开表，编一个数字出来只会误导对账。
-- **签到 ≠ 调接口发分**：每日积分由上游按天发放（时点不固定，实测 00:00 / 00:21 /
-  09:25 / 13:30 / 14:36 都出现过），`desktop/v1/login/points/grant` 恒回
-  `granted:false`，调完流水一条不涨——它是纯幂等空操作，不是发分入口。所以
+- **签到 ≠ 调接口发分**：`desktop/v1/login/points/grant` 恒回 `granted:false`，调完
+  流水一条不涨——它是纯幂等空操作，不是发分入口。2026-12-09 起每日 300 改为客户端
+  **手动领取**（`points/v2/daily-claim/prepare` → 阿里云滑块验证码 → `/daily-claim`，
+  无痕票直接调恒回 `1000201 captcha_invalid`），2026-12-14 起另有冬季 21 天打卡挑战
+  （`activity_cases` 任务 + `local_turns/complete` 登记）。所以
   「签到成功」只能以 `bills` 流水里当天有 `daily_grant` 为准，并且**要查
   `type=income`**：上游 `paging.offset` 无效，`type=all` 只有最近 100 条，重度账号
   1~1.5 天就把窗口填满，会把历史发放记录挤掉、误判成「从未获得」。

@@ -768,6 +768,8 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// 上游系统性截断时，3 次重试就是 3 倍成本换同一个失败。
 	truncatedRetried := false
 	excluded := map[string]bool{}
+	// taskTried 记录已经尝试过 task 流式兜底的账号（每个账号每次请求只兜一次）。
+	taskTried := map[string]bool{}
 	for attempt := 0; attempt < h.cfg.MaxRotate; attempt++ {
 		if tr != nil {
 			tr.attempts = attempt + 1
@@ -804,6 +806,22 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		if cerr != nil {
 			kind := classifyErr(cerr, status, string(rawErr))
 			msg := cerr.Error()
+			// 流式兜底：v2 流在首字节前失败且属于通道/限流类问题时，改走网页
+			// 工作台 agent 的 running-task SSE（另一套服务，账号被 200109 锁住
+			// v2 时它仍可用）。task 复用当前账号租约：成功就按正常流交给
+			// serveStream，租约记成功、不把账号打进 v2 的软冷却——否则紧接着
+			// 的非流式 v1 也会被这条冷却挡住。同账号只试一次，失败则继续原有
+			// 错误处理。
+			if req.Stream && !taskTried[a.UID] && streamTaskFallbackEligible(kind) {
+				taskTried[a.UID] = true
+				tstream, tstatus, _, terr := h.cfg.Upstream.TaskStream(r.Context(), a, body, req.TurnTitle)
+				if terr == nil {
+					log.Printf("INFO: [chat] uid=%s model=%s v2 流式失败（%s），已回退 task SSE", a.UID, model, kind)
+					h.serveStream(w, r, tstream, clientModel, model, lease, time.Since(callStart), tr)
+					return
+				}
+				log.Printf("WARN: [chat] uid=%s model=%s v2 流式失败（%s），task 兜底也失败(http %d): %v", a.UID, model, kind, tstatus, terr)
+			}
 			// 输出额度超出上游区间：报错里给了 [lo, hi]，收进区间再重试。
 			// 只收不发明额度，同号重试、不吃惩罚——这是客户端填大了或填了
 			// 负数（当「不限」用），不是账号有问题。
@@ -1124,6 +1142,20 @@ func classifyErr(err error, status int, body string) pool.ErrKind {
 // 32 分钟~1.1 小时，此后 75% 的请求变成 503「没有可用账号」。
 // 与生图（imageRateRetryDelay）同策：先原地等，别换号别罚号。
 const chatRateRetryDelay = 2 * time.Second
+
+// streamTaskFallbackEligible 判断 v2 流式失败后是否值得用 task SSE 兜底。
+//
+// soft_rate / server / gateway / busy / not_found 可能是 v2 通道自身不可用
+// （如账号级 200109 锁出成 429），task 走另一套服务仍可能成功；client（参数
+// 错）、plan_limit（积分不足）、session_dead（登录失效）打 task 只会得到
+// 同样的错，还白扣一次积分。
+func streamTaskFallbackEligible(kind pool.ErrKind) bool {
+	switch kind {
+	case "soft_rate", "server", "gateway", "busy", "not_found":
+		return true
+	}
+	return false
+}
 
 func shouldRotate(kind pool.ErrKind) bool {
 	switch kind {

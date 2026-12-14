@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -496,6 +497,60 @@ func TestChatStreamNonStreamJSONWrapped(t *testing.T) {
 	}
 	if status != 200 {
 		t.Fatalf("status = %d", status)
+	}
+}
+
+// TestChatStreamRoutesNonStreamToV1 守卫「非流式走 v1、流式走 v2」。
+//
+// v1 非流式不受账号级 200109 锁影响且不扣积分；但 v1 的 SSE 是坏的（200 只有
+// 一帧 invalid upstream stream response），流式必须留在 v2。
+func TestChatStreamRoutesNonStreamToV1(t *testing.T) {
+	var v1Hits, v2Hits atomic.Int64
+	mux := http.NewServeMux()
+	mux.HandleFunc("/llm/v1/chat/completions", func(w http.ResponseWriter, r *http.Request) {
+		v1Hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"id":"c1","object":"chat.completion","model":"sn-test","choices":[{"index":0,"message":{"role":"assistant","content":"from-v1"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":2,"total_tokens":3}}`)
+	})
+	mux.HandleFunc("/llm/v2/chat/completions", func(w http.ResponseWriter, r *http.Request) {
+		v2Hits.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, `data: {"id":"c2","object":"chat.completion.chunk","created":1,"model":"sn-test","choices":[{"index":0,"delta":{"content":"from-v2"},"finish_reason":"stop"}]}`+"\n\ndata: [DONE]\n\n")
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	c := New()
+	c.SetAgentHosts(srv.URL+"/llm/v2", srv.URL+"/auth")
+	a := &auth.Auth{Data: auth.Data{UID: "u", AccessToken: "tok"}}
+
+	stream, _, _, err := c.ChatStream(context.Background(), a, []byte(`{"model":"m"}`), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	obj, err := Aggregate(stream, "client")
+	_ = stream.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	msg := obj["choices"].([]any)[0].(map[string]any)["message"].(map[string]any)
+	if msg["content"] != "from-v1" {
+		t.Fatalf("content = %v，非流式应走 v1", msg["content"])
+	}
+	if v1Hits.Load() != 1 || v2Hits.Load() != 0 {
+		t.Fatalf("非流式路由错：v1=%d v2=%d", v1Hits.Load(), v2Hits.Load())
+	}
+
+	stream, _, _, err = c.ChatStream(context.Background(), a, []byte(`{"model":"m","stream":true}`), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = io.ReadAll(stream)
+	_ = stream.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v1Hits.Load() != 1 || v2Hits.Load() != 1 {
+		t.Fatalf("流式路由错：v1=%d v2=%d", v1Hits.Load(), v2Hits.Load())
 	}
 }
 
