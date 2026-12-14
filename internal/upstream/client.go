@@ -356,6 +356,8 @@ type Client struct {
 	auth   string
 	points string
 	origin string
+	// community 是社区域名（活动日历/规则同意，默认从 origin 派生 community.<host>）。
+	community string
 
 	identMu       sync.RWMutex
 	userAgent     string
@@ -525,6 +527,13 @@ func (c *Client) SetAPIHosts(points, origin string) {
 	defer c.hostMu.Unlock()
 	c.points = orDefault(strings.TrimRight(strings.TrimSpace(points), "/"), PointsBase)
 	c.origin = orDefault(strings.TrimRight(strings.TrimSpace(origin), "/"), Origin)
+}
+
+// SetCommunityBase 覆盖社区域名（默认按 origin 派生 community.<host>；测试/预发用）。
+func (c *Client) SetCommunityBase(base string) {
+	c.hostMu.Lock()
+	defer c.hostMu.Unlock()
+	c.community = strings.TrimRight(strings.TrimSpace(base), "/")
 }
 
 // SetPersistHook 注入续期后的落盘动作。
@@ -1054,7 +1063,18 @@ func (c *Client) GetUserInfo(ctx context.Context, a *auth.Auth) (uid, nickname, 
 // 积分流水的 event_name（「任务消耗 · <title>」），于是每一笔扣费都能反查到是
 // 哪一次请求——积分对账完全靠它。
 func (c *Client) ChatStream(ctx context.Context, a *auth.Auth, body []byte, turnTitle string) (io.ReadCloser, int, []byte, error) {
-	url := c.chatURL(body)
+	return c.chatStream(ctx, a, body, turnTitle, nil)
+}
+
+// chatStream 是 ChatStream 的实现，extraHeaders 用于追加请求头：
+// 活动打卡 turn 需要 X-RACCOON-Session-ID / X-RACCOON-Turn-ID 把这次 v2 调用
+// 关联到 local_turns 登记的（session, turn），否则 complete 认定首轮未完成。
+func (c *Client) chatStream(ctx context.Context, a *auth.Auth, body []byte, turnTitle string, extraHeaders map[string]string) (io.ReadCloser, int, []byte, error) {
+	return c.chatStreamAt(ctx, a, c.chatURL(body), body, turnTitle, extraHeaders)
+}
+
+// chatStreamAt 往指定 URL 发 chat 请求（活动打卡要强制走 v2 才能带关联头）。
+func (c *Client) chatStreamAt(ctx context.Context, a *auth.Auth, url string, body []byte, turnTitle string, extraHeaders map[string]string) (io.ReadCloser, int, []byte, error) {
 	// 派生一个可取消的 ctx：流内空闲看门狗靠它把卡死的流掐断。
 	reqCtx, cancel := context.WithCancel(withAccount(ctx, a.UID))
 	handedOff := false
@@ -1081,6 +1101,9 @@ func (c *Client) ChatStream(ctx context.Context, a *auth.Auth, body []byte, turn
 	}
 	if token := a.JWT(); token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	for key, value := range extraHeaders {
+		req.Header.Set(key, value)
 	}
 
 	resp, err := c.clientFor(reqCtx, kindStream, url).Do(req)

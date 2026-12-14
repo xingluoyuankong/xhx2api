@@ -467,3 +467,32 @@ func TestSaveConfigDropsDeprecatedImagesModel(t *testing.T) {
 		t.Fatalf("api_key 丢了:\n%s", raw)
 	}
 }
+
+// 新增调度字段：缺省时默认开启智能领取/冬季打卡，显式 false 必须能关掉。
+func TestScheduleDailyClaimAndWinterDefaults(t *testing.T) {
+	cfg, err := ParseConfig([]byte(`{}`))
+	if err != nil {
+		t.Fatalf("ParseConfig: %v", err)
+	}
+	if !cfg.Schedule.DailyClaimEnabled || !cfg.Schedule.WinterCheckinEnabled {
+		t.Fatalf("新功能默认应开启: %+v", cfg.Schedule)
+	}
+	if len(cfg.Schedule.WinterCheckinHours) != 2 || cfg.Schedule.WinterCheckinHours[0] != 9 || cfg.Schedule.WinterCheckinHours[1] != 15 {
+		t.Fatalf("冬季打卡默认小时应为 [9 15]，实得 %v", cfg.Schedule.WinterCheckinHours)
+	}
+
+	cfg, err = ParseConfig([]byte(`{"schedule":{"daily_claim_enabled":false,"winter_checkin_enabled":false,"winter_checkin_hours":[8],"browser_path":"/usr/bin/chromium"}}`))
+	if err != nil {
+		t.Fatalf("ParseConfig override: %v", err)
+	}
+	if cfg.Schedule.DailyClaimEnabled || cfg.Schedule.WinterCheckinEnabled {
+		t.Fatalf("显式 false 应关掉新功能: %+v", cfg.Schedule)
+	}
+	if len(cfg.Schedule.WinterCheckinHours) != 1 || cfg.Schedule.WinterCheckinHours[0] != 8 || cfg.Schedule.BrowserPath != "/usr/bin/chromium" {
+		t.Fatalf("覆盖值不对: %+v", cfg.Schedule)
+	}
+
+	if _, err := ParseConfig([]byte(`{"schedule":{"winter_checkin_hours":[25]}}`)); err == nil {
+		t.Fatal("非法小时应被校验拒绝")
+	}
+}

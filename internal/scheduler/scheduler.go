@@ -20,16 +20,29 @@ package scheduler
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
+	"net/http"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/rsfree/xhx2api/internal/auth"
+	"github.com/rsfree/xhx2api/internal/captcha"
 	"github.com/rsfree/xhx2api/internal/pool"
 	"github.com/rsfree/xhx2api/internal/upstream"
 )
+
+// mintCaptchaParam 是验证码铸造入口（生产走无头浏览器，测试可替换成桩）。
+var mintCaptchaParam = func(ctx context.Context, browserPath string) (string, error) {
+	return captcha.Mint(ctx, captcha.Options{
+		ChromePath: browserPath,
+		SceneID:    upstream.DailyClaimSceneID,
+		Prefix:     upstream.DailyClaimPrefix,
+		Timeout:    90 * time.Second,
+	})
+}
 
 // Config 是调度参数（面板可热改）。
 type Config struct {
@@ -52,6 +65,15 @@ type Config struct {
 	NewAccountGraceDays int
 	// Concurrency 单轮任务并发账号数（默认 2，避免同一出口瞬间打多个账号）。
 	Concurrency int
+	// DailyClaimEnabled 开启「每日 300 积分自动领取」（2026-12-09 起改为手动领取，
+	// 需要无头浏览器过阿里云滑块验证码；关掉后签到退化回旧的流水观测口径）。
+	DailyClaimEnabled bool
+	// BrowserPath 无头浏览器路径（空 = 自动查找 chromium / chrome）。
+	BrowserPath string
+	// WinterCheckinEnabled 开启「冬季打卡挑战自动跑」（当天案例 + 登记 turn + 结算）。
+	WinterCheckinEnabled bool
+	// WinterCheckinHours 打卡检查小时（默认 9 / 15 两档，失败了下午还能补一次）。
+	WinterCheckinHours []int
 }
 
 // Scheduler 是周期任务执行器。
@@ -109,6 +131,9 @@ func normalize(cfg Config) Config {
 	}
 	if cfg.Concurrency <= 0 {
 		cfg.Concurrency = 2
+	}
+	if len(cfg.WinterCheckinHours) == 0 {
+		cfg.WinterCheckinHours = []int{9, 15}
 	}
 	return cfg
 }
@@ -198,6 +223,9 @@ func (s *Scheduler) runDueJobs(ctx context.Context, now time.Time) {
 	if cfg.KeepaliveEnabled && containsInt(cfg.KeepaliveHours, hour) && s.markIfNew("keepalive", hourKey) {
 		go s.keepaliveAll(ctx)
 	}
+	if cfg.WinterCheckinEnabled && containsInt(cfg.WinterCheckinHours, hour) && s.markIfNew("winter", hourKey) {
+		go s.winterAll(ctx)
+	}
 }
 
 // markIfNew 同一次「小时键」只允许跑一次；返回 true 表示本次应当执行。
@@ -250,6 +278,19 @@ func (s *Scheduler) CheckinAccount(ctx context.Context, a *auth.Auth) CheckinOut
 		out.Message = "今日每日积分已到账"
 		_ = a.SaveAtomic()
 		return out
+	}
+	// 新版（2026-12-09 起）：每日 300 改成手动领取，先走 daily-claim 自动领。
+	// 老上游没有 daily_point_claim 字段时返回 ok=false，继续走下面的旧口径。
+	if s.Config().DailyClaimEnabled {
+		if oc, done := s.tryDailyClaim(ctx, a); done {
+			if oc.Credits == 0 {
+				oc.Credits = out.Credits
+			}
+			if oc.Nickname == "" {
+				oc.Nickname = out.Nickname
+			}
+			return oc
+		}
 	}
 	// 未到账：先补一次登录领取（幂等），再以流水复核。
 	granted, claimErr := s.up.CheckinClaim(ctx, a)
@@ -331,6 +372,100 @@ func (s *Scheduler) CheckinAccount(ctx context.Context, a *auth.Auth) CheckinOut
 	out.Status = "pending"
 	out.Message = "上游今日尚未发放，稍后再试"
 	return out
+}
+
+// tryDailyClaim 走新版「每日 300 手动领取」：setting_info → prepare → 无头浏览器
+// 过阿里云滑块验证码 → daily-claim。
+//
+// 返回 done=true 表示已经得出结论（成功或失败），调用方直接采用；
+// done=false 表示上游没有这套接口 / 没开启，调用方退回旧的流水+设备判定口径。
+func (s *Scheduler) tryDailyClaim(ctx context.Context, a *auth.Auth) (CheckinOutcome, bool) {
+	out := CheckinOutcome{UID: a.UID, Nickname: a.Snapshot().Nickname}
+	state, err := s.up.DailyClaimState(ctx, a)
+	if err != nil {
+		// 老上游没有这个接口/字段（404 / 缺字段）——不是失败，交回旧逻辑；
+		// 网络/服务错误则如实报失败，别拿旧口径（可能误判 ineligible）顶包。
+		if errors.Is(err, upstream.ErrDailyClaimUnsupported) {
+			return out, false
+		}
+		var ue *upstream.Error
+		if errors.As(err, &ue) && (ue.Status == http.StatusNotFound || ue.Kind == upstream.ErrNotFound) {
+			return out, false
+		}
+		out.Status = "failed"
+		out.Message = "查询每日领取状态失败：" + err.Error()
+		return out, true
+	}
+	if !state.Enabled {
+		return out, false
+	}
+	if state.Status == "claimed" {
+		a.MarkCheckedIn()
+		_ = a.SaveAtomic()
+		out.Status = "ok"
+		out.Message = "今日每日积分已领取（claim 状态 claimed）"
+		out.Credits = s.refreshCredits(ctx, a)
+		return out, true
+	}
+	if state.Status != "claimable" {
+		return out, false
+	}
+
+	// claimable：prepare → 过验证码 → 提交。验证码票据被拒时换一张重试一次。
+	const maxAttempts = 2
+	var lastErr error
+	var lastPoints int64
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		token, points, perr := s.up.DailyClaimPrepare(ctx, a)
+		if perr != nil {
+			lastErr = fmt.Errorf("申请领取失败：%w", perr)
+			break
+		}
+		lastPoints = points
+		param, cerr := mintCaptchaParam(ctx, s.Config().BrowserPath)
+		if cerr != nil {
+			lastErr = fmt.Errorf("验证码失败：%w", cerr)
+			break
+		}
+		status, serr := s.up.DailyClaimSubmit(ctx, a, token, param)
+		if serr == nil && (status == "claimed" || status == "success" || status == "ok") {
+			a.MarkCheckedIn()
+			_ = a.SaveAtomic()
+			if lastPoints <= 0 {
+				lastPoints = state.Points
+			}
+			out.Status = "ok"
+			out.Message = fmt.Sprintf("每日积分自动领取成功（+%d 分）", lastPoints)
+			out.Credits = s.refreshCredits(ctx, a)
+			return out, true
+		}
+		if serr != nil {
+			lastErr = serr
+			if upstream.IsCaptchaInvalid(serr) && attempt < maxAttempts {
+				continue
+			}
+			break
+		}
+		lastErr = fmt.Errorf("领取返回未知状态 %q", status)
+		break
+	}
+	out.Status = "failed"
+	if lastErr != nil {
+		out.Message = "每日积分自动领取失败：" + lastErr.Error()
+	} else {
+		out.Message = "每日积分自动领取失败：未知错误"
+	}
+	return out, true
+}
+
+// refreshCredits 领取后回读余额（失败返回 0，调用方保留旧值）。
+func (s *Scheduler) refreshCredits(ctx context.Context, a *auth.Auth) int64 {
+	usage, err := s.up.UserEntUsageDetail(ctx, a)
+	if err != nil {
+		return 0
+	}
+	s.pool.NoteCredits(a.UID, usage.Remain)
+	return usage.Remain
 }
 
 // deviceBindGrace 是「刚绑上设备」的宽限期。
@@ -509,6 +644,110 @@ func (s *Scheduler) CheckinOne(ctx context.Context, uid string) (CheckinOutcome,
 		s.pool.NoteCheckedIn(uid, time.Now())
 	}
 	return out, nil
+}
+
+// ---------------------------------------------------------------------------
+// 冬季打卡挑战（2026-winter）
+
+// WinterOutcome 是单账号冬季打卡结果。
+type WinterOutcome struct {
+	UID      string `json:"uid"`
+	Nickname string `json:"nickname"`
+	Status   string `json:"status"` // ok / already / skipped / pending / failed
+	Message  string `json:"message"`
+	Date     string `json:"date,omitempty"`
+	CaseName string `json:"case_name,omitempty"`
+}
+
+// WinterAccount 对单个账号执行当日冬季打卡。
+func (s *Scheduler) WinterAccount(ctx context.Context, a *auth.Auth) WinterOutcome {
+	out := WinterOutcome{UID: a.UID, Nickname: a.Snapshot().Nickname}
+	res := s.up.RunWinterCheckin(ctx, a)
+	out.Status = res.Status
+	out.Message = res.Message
+	out.Date = res.Date
+	out.CaseName = res.CaseName
+	return out
+}
+
+// winterAll 对全池账号跑一轮冬季打卡。
+func (s *Scheduler) winterAll(ctx context.Context) JobResult {
+	started := time.Now()
+	result := JobResult{Job: "winter", StartedAt: started}
+	uids := s.pool.UIDs()
+	cfg := s.Config()
+	run := make(chan string, len(uids))
+	for _, uid := range uids {
+		run <- uid
+	}
+	close(run)
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	for i := 0; i < cfg.Concurrency; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for uid := range run {
+				if ctx.Err() != nil {
+					return
+				}
+				entry, ok := s.pool.Get(uid)
+				if !ok {
+					continue
+				}
+				if entry.Disabled && !cfg.IncludeDisabled {
+					mu.Lock()
+					result.Skipped++
+					mu.Unlock()
+					continue
+				}
+				a := s.pool.AuthByUID(uid)
+				if a == nil {
+					continue
+				}
+				// 冬季打卡要跑一次 agent 对话（可能几十秒），单号设上限避免卡住整轮。
+				itemCtx, cancel := context.WithTimeout(ctx, 8*time.Minute)
+				outcome := s.WinterAccount(itemCtx, a)
+				cancel()
+				mu.Lock()
+				switch outcome.Status {
+				case "ok", "already":
+					result.OK++
+				case "skipped", "pending":
+					result.Skipped++
+				default:
+					result.Failed++
+				}
+				who := outcome.Nickname
+				if who == "" {
+					who = uid
+				}
+				result.Details = append(result.Details,
+					fmt.Sprintf("%s(%s): %s — %s", who, uid, outcome.Status, outcome.Message))
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+	result.EndedAt = time.Now()
+	s.recordResult(result)
+	if result.OK > 0 || result.Failed > 0 || result.Skipped > 0 {
+		log.Printf("[scheduler] 冬季打卡完成：成功 %d / 跳过 %d / 失败 %d（%s）",
+			result.OK, result.Skipped, result.Failed, result.EndedAt.Sub(result.StartedAt).Round(time.Second))
+	}
+	return result
+}
+
+// WinterCheckinAll 供面板手动触发。
+func (s *Scheduler) WinterCheckinAll(ctx context.Context) JobResult { return s.winterAll(ctx) }
+
+// WinterCheckinOne 供面板手动触发单号冬季打卡。
+func (s *Scheduler) WinterCheckinOne(ctx context.Context, uid string) (WinterOutcome, error) {
+	a := s.pool.AuthByUID(uid)
+	if a == nil {
+		return WinterOutcome{}, fmt.Errorf("账号 %s 不存在", uid)
+	}
+	return s.WinterAccount(ctx, a), nil
 }
 
 // ---------------------------------------------------------------------------

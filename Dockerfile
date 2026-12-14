@@ -14,11 +14,13 @@ RUN CGO_ENABLED=0 go build -trimpath \
 
 FROM alpine:3.20
 # tzdata：签到/「今天」的判断按东八区，缺 tzdata 会静默回落 UTC；
-# ca-certificates：上游 HTTPS；wget：healthcheck。
-RUN apk add --no-cache ca-certificates tzdata wget \
+# ca-certificates：上游 HTTPS；wget：healthcheck；
+# chromium：每日 300 积分领取要过阿里云滑块验证码（internal/captcha 用无头 Chrome，
+#   纯 HTTP 拿到的无痕票据上游一律 1000201 captcha_invalid，必须真跑浏览器拖滑块）。
+RUN apk add --no-cache ca-certificates tzdata wget chromium \
  && adduser -D -u 10001 app \
- && mkdir -p /app/auths /app/data \
- && chown -R app:app /app
+ && mkdir -p /app/auths /app/data /home/app \
+ && chown -R app:app /app /home/app
 WORKDIR /app
 COPY --from=build /out/xhx2api /app/xhx2api
 # 镜像不带真实配置：放样例作为默认（生产由挂载卷的 /app/config.json 覆盖）。

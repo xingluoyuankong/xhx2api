@@ -181,6 +181,10 @@ func main() {
 		BalanceRefreshMinutes: cfg.Schedule.BalanceRefreshMinutes,
 		IncludeDisabled:       cfg.Schedule.IncludeDisabledInTasks,
 		NewAccountGraceDays:   cfg.Schedule.NewAccountGraceDays, Concurrency: cfg.Schedule.Concurrency,
+		DailyClaimEnabled:    cfg.Schedule.DailyClaimEnabled,
+		BrowserPath:          cfg.Schedule.BrowserPath,
+		WinterCheckinEnabled: cfg.Schedule.WinterCheckinEnabled,
+		WinterCheckinHours:   cfg.Schedule.WinterCheckinHours,
 	})
 
 	// 面板。
@@ -359,6 +363,12 @@ func applyHotConfig(c *Config, live *livecfg.Holder, p *pool.Pool, up *upstream.
 			sc.NewAccountGraceDays = c.Schedule.NewAccountGraceDays
 			if c.Schedule.Concurrency > 0 {
 				sc.Concurrency = c.Schedule.Concurrency
+			}
+			sc.DailyClaimEnabled = c.Schedule.DailyClaimEnabled
+			sc.BrowserPath = c.Schedule.BrowserPath
+			sc.WinterCheckinEnabled = c.Schedule.WinterCheckinEnabled
+			if len(c.Schedule.WinterCheckinHours) > 0 {
+				sc.WinterCheckinHours = c.Schedule.WinterCheckinHours
 			}
 		})
 	}

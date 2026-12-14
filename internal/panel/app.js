@@ -711,9 +711,10 @@
     const results = o.scheduler.results || {};
     const rows = [
       ["签到时点", (cfg.CheckinHours || []).map((h) => h + ":00").join(" / ") + (cfg.CheckinEnabled ? "" : "（已关闭）")],
-      // 说清楚「签到」到底做什么：它不是发分入口（grant 恒幂等空操作），
-      // 而是观测当天有没有 daily_grant 到账。不写这句会被当成「点了就该加分」。
-      ["签到做什么", "观测当日 daily_grant 是否到账（发放由上游按天触发，时点不固定）"],
+      // 2026-12-09 起每日 300 改成手动领取：签到动作=自动领取（浏览器过阿里云滑块）+ 复核 daily_grant。
+      ["签到做什么", "自动领取每日 300（需无头浏览器过阿里云滑块），再复核当日 daily_grant 是否到账" +
+        (cfg.DailyClaimEnabled === false ? "（自动领取已关闭，仅观测流水）" : "")],
+      ["冬季打卡", ((cfg.WinterCheckinHours || []).map((h) => h + ":00").join(" / ") || "—") + (cfg.WinterCheckinEnabled ? "" : "（已关闭）")],
       ["保活时点", ((cfg.KeepaliveHours || []).length >= 24 ? "每小时" : (cfg.KeepaliveHours || []).map((h) => h + ":00").join(" / ")) + (cfg.KeepaliveEnabled ? "" : "（已关闭）")],
       ["余额刷新", (cfg.BalanceRefreshMinutes || 0) + " 分钟一次"],
       ["含已禁用账号", cfg.IncludeDisabled ? "是" : "否"],
@@ -721,7 +722,7 @@
     ];
     const resultRows = Object.keys(results).map((job) => {
       const r = results[job];
-      const name = { checkin: "签到", keepalive: "保活", balance: "余额" }[job] || job;
+      const name = { checkin: "签到", winter: "冬季打卡", keepalive: "保活", balance: "余额" }[job] || job;
       return [name + " 最近一次", `${r.ok || 0} 成功 / ${r.skipped || 0} 跳过 / ${r.failed || 0} 失败 · ${fmtTime(r.ended_at)}`];
     });
     box.innerHTML = rows.concat(resultRows).map(([k, v]) =>
@@ -973,9 +974,13 @@
       title: "定时任务",
       fields: [
         { path: "schedule.checkin_enabled", label: "开启签到", type: "bool" },
+        { path: "schedule.daily_claim_enabled", label: "自动领每日积分", type: "bool", hint: "每日 300 改为手动领取（需浏览器过阿里云滑块）；关掉只观测流水" },
+        { path: "schedule.winter_checkin_enabled", label: "自动冬季打卡", type: "bool", hint: "每天自动跑活动案例并结算打卡" },
         { path: "schedule.keepalive_enabled", label: "开启保活", type: "bool" },
         { path: "schedule.balance_refresh_enabled", label: "定时刷余额", type: "bool" },
         { path: "schedule.checkin_hours", label: "签到小时", type: "list", hint: "逗号分隔，如 9" },
+        { path: "schedule.winter_checkin_hours", label: "冬季打卡小时", type: "list", hint: "逗号分隔，默认 9,15（失败了下午还能补一次）" },
+        { path: "schedule.browser_path", label: "无头浏览器路径", hint: "每日领积分过验证码用；留空自动查找 chromium / Chrome" },
         { path: "schedule.keepalive_hours", label: "保活小时", type: "list", hint: "默认 0-23 每小时检查一次；间隔必须小于 6h 续期窗口，收窄会漏号" },
         { path: "schedule.concurrency", label: "任务并发", type: "number" },
         { path: "schedule.balance_refresh_minutes", label: "刷余额间隔（分钟）", type: "number" },
@@ -1524,7 +1529,7 @@
   $$("[data-action]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const action = btn.dataset.action;
-      const names = { checkin_all: "全部签到", keepalive_all: "保活续期", balance_all: "刷新余额", bind_device_all: "补绑可信设备" };
+      const names = { checkin_all: "全部签到", winter_all: "冬季打卡", keepalive_all: "保活续期", balance_all: "刷新余额", bind_device_all: "补绑可信设备" };
       if (!confirm(`执行「${names[action] || action}」？账号多时可能需要一两分钟。`)) return;
       btn.disabled = true;
       const old = btn.textContent;

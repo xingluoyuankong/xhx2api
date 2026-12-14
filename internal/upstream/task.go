@@ -65,27 +65,57 @@ func (c *Client) TaskStream(ctx context.Context, a *auth.Auth, body []byte, turn
 		}
 	}()
 
-	token := a.JWT()
+	sessionID, status, raw, err := c.taskCreateSession(ctx, a)
+	if err != nil {
+		return nil, status, raw, err
+	}
+	streamBody, cancel, status, raw, err := c.taskOpenChat(ctx, a, sessionID, input)
+	if err != nil {
+		return nil, status, raw, err
+	}
+	stream := &taskStream{
+		c:         c,
+		uid:       a.UID,
+		token:     a.JWT(),
+		sessionID: sessionID,
+		body:      streamBody,
+		cancel:    cancel,
+		id:        newResponseID(),
+		created:   time.Now().Unix(),
+	}
+	slotHeld = false // 归 stream.Close 释放
+	return stream, status, nil, nil
+}
+
+// taskCreateSession 建一个 agent 会话并返回 session_id。
+func (c *Client) taskCreateSession(ctx context.Context, a *auth.Auth) (string, int, []byte, error) {
 	base := c.originBase() + TaskSessionsPath
-	// 建会话是普通短请求：超时/重试交给 do()，错误按信封拆。
 	headers := map[string]string{
 		"Accept":        "application/json",
 		"User-Agent":    taskWebUA,
-		"Authorization": "Bearer " + token,
+		"Authorization": "Bearer " + a.JWT(),
 	}
 	resp, err := c.doJSON(ctx, a, http.MethodPost, base, map[string]any{"agent_type": TaskAgentType}, headers)
 	if err != nil {
-		return nil, 502, nil, err
+		return "", 502, nil, err
 	}
 	data, err := payloadOf(resp, "创建任务会话")
 	if err != nil {
-		return nil, resp.Status, resp.Body, err
+		return "", resp.Status, resp.Body, err
 	}
 	sessionID := text(data, "session_id", "sessionId")
 	if sessionID == "" {
-		return nil, 502, resp.Body, &Error{Kind: ErrServer, Status: 502, Msg: "任务会话响应缺少 session_id"}
+		return "", 502, resp.Body, &Error{Kind: ErrServer, Status: 502, Msg: "任务会话响应缺少 session_id"}
 	}
+	return sessionID, resp.Status, nil, nil
+}
 
+// taskOpenChat 发起 /sessions/{sid}/chat 并校验响应是 SSE，返回带空闲看门狗的 body。
+//
+// 返回的 cancel 必须由调用方在结束时调用；body.Close 时也会取消上游请求。
+func (c *Client) taskOpenChat(ctx context.Context, a *auth.Auth, sessionID, input string) (io.ReadCloser, context.CancelFunc, int, []byte, error) {
+	token := a.JWT()
+	base := c.originBase() + TaskSessionsPath
 	chatBody, _ := json.Marshal(map[string]any{
 		"input_type":           "query",
 		"payload":              map[string]any{"input": input},
@@ -99,7 +129,7 @@ func (c *Client) TaskStream(ctx context.Context, a *auth.Auth, body []byte, turn
 	req, rerr := http.NewRequestWithContext(reqCtx, http.MethodPost, chatURL, bytes.NewReader(chatBody))
 	if rerr != nil {
 		cancel()
-		return nil, 500, nil, &Error{Kind: ErrServer, Status: 500, Msg: "构造任务对话请求失败"}
+		return nil, nil, 500, nil, &Error{Kind: ErrServer, Status: 500, Msg: "构造任务对话请求失败"}
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "text/event-stream")
@@ -113,18 +143,18 @@ func (c *Client) TaskStream(ctx context.Context, a *auth.Auth, body []byte, turn
 	if derr != nil {
 		cancel()
 		if ctx.Err() != nil {
-			return nil, 499, nil, &Error{Kind: ErrClient, Status: 499, Msg: "客户端已断开"}
+			return nil, nil, 499, nil, &Error{Kind: ErrClient, Status: 499, Msg: "客户端已断开"}
 		}
 		if isTimeoutErr(derr) {
-			return nil, 504, nil, &Error{Kind: ErrGateway, Status: 504, Msg: c.timeoutMessage()}
+			return nil, nil, 504, nil, &Error{Kind: ErrGateway, Status: 504, Msg: c.timeoutMessage()}
 		}
-		return nil, 502, nil, &Error{Kind: ErrServer, Status: 502, Msg: "无法连接任务通道，请检查网络或代理设置"}
+		return nil, nil, 502, nil, &Error{Kind: ErrServer, Status: 502, Msg: "无法连接任务通道，请检查网络或代理设置"}
 	}
 	if streamResp.StatusCode < 200 || streamResp.StatusCode >= 300 {
 		raw, _ := io.ReadAll(io.LimitReader(streamResp.Body, 1<<20))
 		_ = streamResp.Body.Close()
 		cancel()
-		return nil, streamResp.StatusCode, raw, taskHTTPError(streamResp.StatusCode, raw)
+		return nil, nil, streamResp.StatusCode, raw, taskHTTPError(streamResp.StatusCode, raw)
 	}
 	if ct := streamResp.Header.Get("Content-Type"); !strings.Contains(ct, "event-stream") {
 		// HTTP 200 但非 SSE：多半是信封错误（余额不足/参数错），不能当流往下走。
@@ -133,7 +163,7 @@ func (c *Client) TaskStream(ctx context.Context, a *auth.Auth, body []byte, turn
 		cancel()
 		if len(raw) > 0 {
 			if ev := parseSSELine(string(raw)); ev.Kind == sseError {
-				return nil, ev.Status, raw, &Error{Kind: ev.Class, Status: ev.Status, Msg: orDefault(ev.Message, ev.Raw)}
+				return nil, nil, ev.Status, raw, &Error{Kind: ev.Class, Status: ev.Status, Msg: orDefault(ev.Message, ev.Raw)}
 			}
 			var env struct {
 				Code    int    `json:"code"`
@@ -144,24 +174,13 @@ func (c *Client) TaskStream(ctx context.Context, a *auth.Auth, body []byte, turn
 				if env.Code == 1000006 {
 					kind = ErrBusy
 				}
-				return nil, 502, raw, &Error{Kind: kind, Status: 502, Msg: orDefault(env.Message, "任务通道返回错误")}
+				return nil, nil, 502, raw, &Error{Kind: kind, Status: 502, Msg: orDefault(env.Message, "任务通道返回错误")}
 			}
 		}
-		return nil, 502, raw, &Error{Kind: ErrServer, Status: 502, Msg: "任务通道未返回 SSE 流"}
+		return nil, nil, 502, raw, &Error{Kind: ErrServer, Status: 502, Msg: "任务通道未返回 SSE 流"}
 	}
-
-	stream := &taskStream{
-		c:         c,
-		uid:       a.UID,
-		token:     token,
-		sessionID: sessionID,
-		body:      newIdleBody(streamResp.Body, c.IdleTimeout(), cancel),
-		cancel:    cancel,
-		id:        newResponseID(),
-		created:   time.Now().Unix(),
-	}
-	slotHeld = false // 归 stream.Close 释放
-	return stream, streamResp.StatusCode, nil, nil
+	body := newIdleBody(streamResp.Body, c.IdleTimeout(), cancel)
+	return body, cancel, streamResp.StatusCode, nil, nil
 }
 
 // taskHTTPError 把任务通道的 HTTP 错误转成分类后的 *Error。

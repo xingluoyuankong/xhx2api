@@ -66,7 +66,11 @@
     "balance_refresh_minutes": 5,
     "include_disabled_in_tasks": false,
     "new_account_grace_days": 3,
-    "concurrency": 2
+    "concurrency": 2,
+    "daily_claim_enabled": true,
+    "browser_path": "",
+    "winter_checkin_enabled": true,
+    "winter_checkin_hours": [9, 15]
   },
   "session_sticky": {
     "enabled": true,

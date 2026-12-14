@@ -150,6 +150,7 @@ func (p *Panel) routes() {
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/points/claim", p.withAuth(p.pointsClaim))
 
 	p.mux.HandleFunc("POST /panel/api/checkin_all", p.withAuth(p.checkinAll))
+	p.mux.HandleFunc("POST /panel/api/winter_all", p.withAuth(p.winterAll))
 	p.mux.HandleFunc("POST /panel/api/keepalive_all", p.withAuth(p.keepaliveAll))
 	p.mux.HandleFunc("POST /panel/api/balance_all", p.withAuth(p.balanceAll))
 
@@ -793,7 +794,9 @@ func (p *Panel) accountCheckin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	uid := r.PathValue("uid")
-	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
+	// 每日领取要起无头浏览器过滑块（正常 4-10s，慢机器/重试可能更久），
+	// 60s 会把「浏览器刚起来」误报成超时；给足 150s。
+	ctx, cancel := context.WithTimeout(r.Context(), 150*time.Second)
 	defer cancel()
 	outcome, err := p.cfg.Scheduler.CheckinOne(ctx, uid)
 	if err != nil {
@@ -957,6 +960,17 @@ func (p *Panel) checkinAll(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
 	writeJSON(w, http.StatusOK, p.cfg.Scheduler.CheckinAll(ctx))
+}
+
+// winterAll 手动触发一轮冬季打卡（每号会跑一次 agent 对话，可能耗时几分钟）。
+func (p *Panel) winterAll(w http.ResponseWriter, r *http.Request) {
+	if p.cfg.Scheduler == nil {
+		writeErr(w, http.StatusNotImplemented, "调度器未启用")
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Minute)
+	defer cancel()
+	writeJSON(w, http.StatusOK, p.cfg.Scheduler.WinterCheckinAll(ctx))
 }
 
 func (p *Panel) keepaliveAll(w http.ResponseWriter, r *http.Request) {

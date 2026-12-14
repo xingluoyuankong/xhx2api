@@ -123,6 +123,15 @@ type Config struct {
 		NewAccountGraceDays int `json:"new_account_grace_days"`
 		// Concurrency 单轮任务并发账号数。
 		Concurrency int `json:"concurrency"`
+		// DailyClaimEnabled 开启每日 300 积分自动领取（2026-12-09 起改为手动领取，
+		// 需要无头浏览器过阿里云滑块验证码；关掉后退回旧的流水观测口径）。
+		DailyClaimEnabled bool `json:"daily_claim_enabled"`
+		// BrowserPath 无头浏览器可执行文件路径（空 = 自动查找 chromium / chrome）。
+		BrowserPath string `json:"browser_path"`
+		// WinterCheckinEnabled 开启冬季打卡挑战自动跑（每日案例）。
+		WinterCheckinEnabled bool `json:"winter_checkin_enabled"`
+		// WinterCheckinHours 冬季打卡检查小时（逗号分隔；默认 9,15）。
+		WinterCheckinHours []int `json:"winter_checkin_hours"`
 	} `json:"schedule"`
 
 	SessionSticky struct {
@@ -378,6 +387,9 @@ func defaults() *Config {
 	c.Schedule.BalanceRefreshMinutes = 5
 	c.Schedule.NewAccountGraceDays = 3
 	c.Schedule.Concurrency = 2
+	c.Schedule.DailyClaimEnabled = true
+	c.Schedule.WinterCheckinEnabled = true
+	c.Schedule.WinterCheckinHours = []int{9, 15}
 	c.SessionSticky.Enabled = true
 	c.SessionSticky.TTL = "30m"
 	c.SessionSticky.GCInterval = "5m"
@@ -698,6 +710,9 @@ func applyDefaults(c *Config) {
 	if c.Schedule.Concurrency <= 0 {
 		c.Schedule.Concurrency = d.Schedule.Concurrency
 	}
+	if len(c.Schedule.WinterCheckinHours) == 0 {
+		c.Schedule.WinterCheckinHours = d.Schedule.WinterCheckinHours
+	}
 	if c.SessionSticky.TTL == "" {
 		c.SessionSticky.TTL = d.SessionSticky.TTL
 	}
@@ -768,7 +783,7 @@ func (c *Config) validate() error {
 			return fmt.Errorf("%s 不是合法时长（如 60s / 10m / 2h）：%q", name, raw)
 		}
 	}
-	for _, h := range append(append([]int{}, c.Schedule.CheckinHours...), c.Schedule.KeepaliveHours...) {
+	for _, h := range append(append(append([]int{}, c.Schedule.CheckinHours...), c.Schedule.KeepaliveHours...), c.Schedule.WinterCheckinHours...) {
 		if h < 0 || h > 23 {
 			return fmt.Errorf("schedule 小时必须在 0-23 之间（当前 %d）", h)
 		}
