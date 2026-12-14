@@ -362,7 +362,10 @@
           <button class="btn primary" id="btn-sms-login">登录</button>
         </div>
         <div class="field-row">
-          <input type="text" id="sms-inviter" placeholder="邀请人 uid（选填，纯数字）" inputmode="numeric">
+          <input type="text" id="sms-invite-code" placeholder="邀请码（选填，好友邀请链接里的 code）" autocomplete="off">
+        </div>
+        <div class="field-row">
+          <input type="text" id="sms-inviter" placeholder="邀请人 uid（旧归因字段，选填，纯数字）" inputmode="numeric">
         </div>
         <div class="field-row">
           <label class="hint" for="sms-channel" style="white-space:nowrap">登录通道</label>
@@ -371,6 +374,8 @@
             <option value="desktop">桌面端（会带回 refresh_token）</option>
           </select>
         </div>
+        <p class="hint"><b>邀请活动</b>：填好友邀请链接里的 <code>code</code>（32 位），好友注册你得 1500 分，
+          完成后续任务再得 1500 分（最多 20 人）；旧的「邀请人 uid」只是归属字段，不给积分。</p>
         <p class="hint">两条通道的验证码不通用，发码用哪条、验码就得用哪条（这里会自动配对）。
           桌面端通道额外带回 <code>refresh_token</code>，票到期前可自动续期。</p>
         <p class="hint"><b>可信设备与通道无关</b>：导入后在账号池点「补绑设备」即可，

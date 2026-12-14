@@ -96,6 +96,7 @@ type smsPending struct {
 	verificationID string // IAM 通道才有
 	via            string // "iam" / "desktop"
 	inviter        string
+	inviteCode     string // 邀请活动码，发码时没传也要在验码时补上
 	at             time.Time
 }
 

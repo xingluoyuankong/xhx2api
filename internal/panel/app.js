@@ -254,6 +254,8 @@
         if (phone) $("#sms-phone").value = phone;
         const inviter = params.get("inviter");
         if (inviter) $("#sms-inviter").value = inviter;
+        const inviteCode = params.get("invite_code");
+        if (inviteCode && $("#sms-invite-code")) $("#sms-invite-code").value = inviteCode;
         openModal("modal-import");
         switchImportMode(wantImport);
       }
@@ -1909,14 +1911,15 @@
     const phone = $("#sms-phone").value.trim();
     if (!phone) throw new Error("先填手机号");
     if (!captchaParam) throw new Error("没拿到人机验证票据");
-    // 邀请人要在发码时就带上：上游两条登录通道的验证码不通用，
-    // 带归因就必须从发码起就走桌面端通道，否则验码必然失败。
+    // 旧的邀请人 uid 只有桌面端通道认，发码就要选对通道（两条通道验证码不通用）；
+    // 邀请码 invite_code 不挑通道，登录时随 iam/confirm 归因体提交。
     const r = await api("/panel/api/login/sms/send", {
       method: "POST",
       body: {
         phone,
         captcha_param: captchaParam,
         inviter_user_id: ($("#sms-inviter").value || "").trim(),
+        invite_code: (($("#sms-invite-code") && $("#sms-invite-code").value) || "").trim(),
         // 默认 iam：这条通道已验证可用。可信设备不靠通道创建，
         // 导入后由「补绑设备」显式调 /devices_current_bind 完成。
         login_via: (($("#sms-channel") && $("#sms-channel").value) || "iam"),
@@ -1956,6 +1959,7 @@
           phone, code,
           verification_id: state.sms.verificationID || "",
           inviter_user_id: ($("#sms-inviter").value || "").trim(),
+          invite_code: (($("#sms-invite-code") && $("#sms-invite-code").value) || "").trim(),
           login_via: (($("#sms-channel") && $("#sms-channel").value) || "iam"),
         },
       });

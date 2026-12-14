@@ -172,6 +172,9 @@ func (p *Panel) smsSend(w http.ResponseWriter, r *http.Request) {
 		// 官方客户端走的那条，设备是在它的登录流程里建的。
 		LoginVia      string `json:"login_via"`
 		InviterUserID string `json:"inviter_user_id"`
+		// InviteCode 是邀请活动码（好友邀请链接里的 code），记在 pending 里，
+		// 验码时前端没再填也能带上。
+		InviteCode string `json:"invite_code"`
 	}
 	if err := decodeJSON(r, &payload); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
@@ -179,8 +182,9 @@ func (p *Panel) smsSend(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
-	// 要记邀请归因时必须走桌面端通道，发码也得跟着走同一条，
-	// 否则验证码对不上（两条通道的码不通用）。
+	// 旧的邀请人 uid 只有桌面端通道认，发码也得跟着走同一条，
+	// 否则验证码对不上（两条通道的码不通用）；邀请码 invite_code
+	// 不走登录 body，而是随之后 iam/confirm 的归因体提交，所以不挑通道。
 	//
 	// 用户显式要求 desktop 时同样走桌面端：那条通道是官方客户端的登录路径，
 	// 设备（trusted_device）在它的流程里创建；IAM 通道不建。
@@ -193,7 +197,9 @@ func (p *Panel) smsSend(w http.ResponseWriter, r *http.Request) {
 	}
 	p.rememberSms(payload.Phone, smsPending{
 		verificationID: res.VerificationID, via: res.Via,
-		inviter: strings.TrimSpace(payload.InviterUserID), at: time.Now(),
+		inviter:    strings.TrimSpace(payload.InviterUserID),
+		inviteCode: strings.TrimSpace(payload.InviteCode),
+		at:         time.Now(),
 	})
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok": true, "sent": res.Sent, "captcha_ok": res.CaptchaOK,
@@ -208,9 +214,12 @@ func (p *Panel) smsLogin(w http.ResponseWriter, r *http.Request) {
 		NationCode     string `json:"nation_code"`
 		Code           string `json:"code"`
 		VerificationID string `json:"verification_id"`
-		// InviterUserID 选填：注册时记到某个账号名下（上游的归因字段，
-		// 实测**没有积分奖励**，纯归属记录）。留空 = 自然流量。
+		// InviterUserID 是旧归因字段（纯数字 uid）：只有桌面端通道认，
+		// 实测不落库也不给分，仅为兼容旧链接保留。
 		InviterUserID string `json:"inviter_user_id"`
+		// InviteCode 是邀请活动码：好友注册邀请人得 1500，完成后续任务
+		// 再得 1500；随 iam/confirm 的归因体提交给上游。
+		InviteCode string `json:"invite_code"`
 	}
 	if err := decodeJSON(r, &payload); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
@@ -226,9 +235,13 @@ func (p *Panel) smsLogin(w http.ResponseWriter, r *http.Request) {
 	if inviter == "" {
 		inviter = pending.inviter
 	}
+	inviteCode := strings.TrimSpace(payload.InviteCode)
+	if inviteCode == "" {
+		inviteCode = pending.inviteCode
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
 	defer cancel()
-	account, err := p.cfg.Upstream.LoginWithSms(ctx, payload.NationCode, payload.Phone, payload.Code, verificationID, inviter)
+	account, err := p.cfg.Upstream.LoginWithSms(ctx, payload.NationCode, payload.Phone, payload.Code, verificationID, inviter, inviteCode)
 	if err != nil {
 		msg := err.Error()
 		// 验证码 5 分钟有效：超时之后填对了也只会得到「不正确」，
@@ -264,7 +277,8 @@ func smsStatus(err error) int {
 	switch {
 	case errors.Is(err, upstream.ErrCaptchaRejected),
 		errors.Is(err, upstream.ErrSmsCodeRejected),
-		errors.Is(err, upstream.ErrPhoneRejected):
+		errors.Is(err, upstream.ErrPhoneRejected),
+		errors.Is(err, upstream.ErrInviteCodeRejected):
 		return http.StatusBadRequest
 	}
 	return http.StatusBadGateway

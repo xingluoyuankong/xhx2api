@@ -5,6 +5,7 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -192,9 +193,124 @@ func TestLoginWithSmsRejectsBadInviter(t *testing.T) {
 	c := New()
 	c.SetAgentHosts("http://127.0.0.1:1", "http://127.0.0.1:1/api/web/auth/v1")
 	c.SetAPIHosts("http://127.0.0.1:1", "http://127.0.0.1:1")
-	_, err := c.LoginWithSms(context.Background(), "86", "13800000000", "123456", "", "abc")
+	_, err := c.LoginWithSms(context.Background(), "86", "13800000000", "123456", "", "abc", "")
 	if err == nil || !errors.Is(err, ErrPhoneRejected) {
 		t.Fatalf("非数字邀请人应当被本地拒绝，得到 %v", err)
+	}
+}
+
+// TestNormalizeInviteCode 守卫邀请码口径：与官方网页端一致，拒空白/控制字符/整条链接。
+func TestNormalizeInviteCode(t *testing.T) {
+	if got, err := normalizeInviteCode("  "); err != nil || got != "" {
+		t.Fatalf("空邀请码应当当未填处理，得到 %q, %v", got, err)
+	}
+	const valid = "4a4eb031d85b4238b148633d3cb565f4"
+	if got, err := normalizeInviteCode("  " + valid + " "); err != nil || got != valid {
+		t.Fatalf("合法邀请码应通过并 trim，得到 %q, %v", got, err)
+	}
+	for _, bad := range []string{
+		"https://xiaohuanxiong.com/events/refer?code=" + valid,
+		"bad code",
+		"line\nbreak",
+	} {
+		if _, err := normalizeInviteCode(bad); !errors.Is(err, ErrInviteCodeRejected) {
+			t.Fatalf("邀请码 %q 应当报 ErrInviteCodeRejected，得到 %v", bad, err)
+		}
+	}
+}
+
+// TestLoginWithSmsSendsInviteAttributionOnConfirm 守住邀请码的提交位置：
+// 不在登录 body，而在首次 /iam/confirm 的归因快照 body 里（官方网页端口径）。
+// 漏掉这一步就算登录成功，新号也会记成自然流量、邀请人拿不到 1500+1500。
+func TestLoginWithSmsSendsInviteAttributionOnConfirm(t *testing.T) {
+	fakeJWT := "eyJhbGciOiJIUzI1NiJ9." + base64.RawURLEncoding.EncodeToString(
+		[]byte(`{"sub":"pu-01a18645","exp":1795846062}`)) + ".sig"
+	const code = "4a4eb031d85b4238b148633d3cb565f4"
+
+	var loginBody, confirmBody map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/iam/v1/auth/login/sms":
+			_ = json.NewDecoder(r.Body).Decode(&loginBody)
+			fmt.Fprintf(w, `{"code":"OK","message":"success","data":{"access_token":%q}}`, fakeJWT)
+		case "/api/web/auth/v1/iam/confirm":
+			_ = json.NewDecoder(r.Body).Decode(&confirmBody)
+			fmt.Fprint(w, `{"code":0,"message":"success"}`)
+		case "/api/web/auth/v1/user_info":
+			fmt.Fprint(w, `{"code":0,"message":"success","data":{"id":"7815106","name":"RaccoonEmily","trusted_device":{"bound":true,"device_bind_state":"bound"}}}`)
+		default:
+			t.Errorf("意外端点: %s", r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+
+	c := New()
+	c.SetAgentHosts(srv.URL, srv.URL+"/api/web/auth/v1")
+	c.SetAPIHosts(srv.URL, srv.URL)
+
+	a, err := c.LoginWithSms(context.Background(), "86", "13800000000", "123456", "v-1", "", code)
+	if err != nil {
+		t.Fatalf("登录失败: %v", err)
+	}
+	if a.UID != "7815106" {
+		t.Fatalf("uid 应纠正为数字，实际 %q", a.UID)
+	}
+	if _, leaked := loginBody["invite_code"]; leaked {
+		t.Fatalf("邀请码不应放在 IAM 登录 body: %v", loginBody)
+	}
+	if confirmBody["invite_code"] != code {
+		t.Fatalf("iam/confirm 没带邀请码: %v", confirmBody)
+	}
+	if confirmBody["registration_entry"] != "register" {
+		t.Fatalf("registration_entry 应为 register: %v", confirmBody)
+	}
+	inner, _ := confirmBody["registration_attribution"].(map[string]any)
+	if inner == nil || inner["registration_source"] != "web" {
+		t.Fatalf("缺 registration_attribution.registration_source=web: %v", confirmBody)
+	}
+}
+
+// TestLoginWithLegacySmsSendsInviteAttributionOnConfirm 守住旧桌面端通道：
+// inviter_user_id 仍在 login_with_sms 里（兼容旧字段），invite_code 仍走 confirm。
+func TestLoginWithLegacySmsSendsInviteAttributionOnConfirm(t *testing.T) {
+	fakeJWT := "eyJhbGciOiJIUzI1NiJ9." + base64.RawURLEncoding.EncodeToString(
+		[]byte(`{"sub":"pu-01a18645","exp":1795846062}`)) + ".sig"
+	const code = "4a4eb031d85b4238b148633d3cb565f4"
+
+	var smsBody, confirmBody map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/web/auth/v1/login_with_sms":
+			_ = json.NewDecoder(r.Body).Decode(&smsBody)
+			fmt.Fprintf(w, `{"code":0,"message":"success","data":{"access_token":%q,"refresh_token":"r-1"}}`, fakeJWT)
+		case "/api/web/auth/v1/iam/confirm":
+			_ = json.NewDecoder(r.Body).Decode(&confirmBody)
+			fmt.Fprint(w, `{"code":0,"message":"success"}`)
+		case "/api/web/auth/v1/user_info":
+			fmt.Fprint(w, `{"code":0,"message":"success","data":{"id":"7815106","name":"RaccoonEmily","trusted_device":{"bound":true,"device_bind_state":"bound"}}}`)
+		default:
+			t.Errorf("意外端点: %s", r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+
+	c := New()
+	c.SetAgentHosts(srv.URL, srv.URL+"/api/web/auth/v1")
+	c.SetAPIHosts(srv.URL, srv.URL)
+
+	if _, err := c.LoginWithSms(context.Background(), "86", "13800000000", "123456", "", "12345", code); err != nil {
+		t.Fatalf("桌面端登录失败: %v", err)
+	}
+	if smsBody["inviter_user_id"] != "12345" {
+		t.Fatalf("旧 inviter_user_id 应仍随 login_with_sms 发送: %v", smsBody)
+	}
+	if _, leaked := smsBody["invite_code"]; leaked {
+		t.Fatalf("invite_code 不应放进 login_with_sms: %v", smsBody)
+	}
+	if confirmBody["invite_code"] != code || confirmBody["inviter_user_id"] != "12345" {
+		t.Fatalf("桌面端通道的 confirm 归因体不对: %v", confirmBody)
 	}
 }
 
@@ -284,7 +400,7 @@ func TestLoginWithSmsConfirmsIAMBeforeProfile(t *testing.T) {
 	c.SetAgentHosts(srv.URL, srv.URL+"/api/web/auth/v1")
 	c.SetAPIHosts(srv.URL, srv.URL)
 
-	a, err := c.LoginWithSms(context.Background(), "86", "13800000000", "123456", "v-1", "")
+	a, err := c.LoginWithSms(context.Background(), "86", "13800000000", "123456", "v-1", "", "")
 	if err != nil {
 		t.Fatalf("登录失败: %v", err)
 	}

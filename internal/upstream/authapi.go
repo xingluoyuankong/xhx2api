@@ -7,7 +7,9 @@
 //	POST {auth}/login_with_sms  {nation_code, phone(密文), sms_code, utm_source, inviter_user_id}
 //
 // 另有网页端在用的 IAM 通道（见 IamBase）：/sms/send + /auth/login/sms，
-// 单据更干净（verification_id），但**不支持邀请归因字段**。
+// 单据更干净（verification_id）。**邀请归因不在登录 body 里**：官方网页端把
+// ?invite_code= 等归因做成快照，在首次 `iam/confirm`（200901 要求确认时）
+// 作为请求体提交（2026-12-15 从 1.3.2 app.asar 的 66058/87461 模块解出）。
 //
 //	POST {auth}/login_with_password {nation_code, phone(密文), password(密文)}
 //	GET  {auth}/user_info       → {id, name, phone, ...}
@@ -44,6 +46,7 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/rsfree/xhx2api/internal/auth"
 )
@@ -85,6 +88,8 @@ var (
 	ErrSmsCodeRejected = errors.New("短信验证码不正确或已过期")
 	// ErrPhoneRejected 手机号本身不被接受（格式/未注册等）。
 	ErrPhoneRejected = errors.New("手机号不被接受")
+	// ErrInviteCodeRejected 邀请码格式不对（空串 = 未填，不算错）。
+	ErrInviteCodeRejected = errors.New("邀请码格式无效")
 )
 
 // EncryptCredential 复刻网页端的 `encryptCredential(value, publicKey)`。
@@ -119,6 +124,45 @@ func EncryptCredential(plain, key string) (string, error) {
 // EncryptCredentialDefault 用内置密钥加密。
 func EncryptCredentialDefault(plain string) (string, error) {
 	return EncryptCredential(plain, CredentialKey)
+}
+
+// normalizeInviteCode 校验邀请码。口径对齐官方网页端的归因构造：
+// 非空、≤2048、不含空白/控制字符、不含 "://"（整条链接不是 code）。
+func normalizeInviteCode(raw string) (string, error) {
+	code := strings.TrimSpace(raw)
+	if code == "" {
+		return "", nil
+	}
+	if len(code) > 2048 || strings.Contains(code, "://") {
+		return "", fmt.Errorf("%w: 应填邀请链接里的 code，不是整条链接", ErrInviteCodeRejected)
+	}
+	for _, r := range code {
+		if unicode.IsSpace(r) || r < 0x20 || r == 0x7f {
+			return "", fmt.Errorf("%w: 不能包含空白或控制字符", ErrInviteCodeRejected)
+		}
+	}
+	return code, nil
+}
+
+// registrationAttribution 构造官方网页端的注册归因快照（buildAttribution 产物）。
+// 真正提交点是首次 /iam/confirm 的请求体，不是 login_with_sms。
+func registrationAttribution(inviteCode, inviterUserID string) map[string]any {
+	if inviteCode == "" && inviterUserID == "" {
+		return nil
+	}
+	body := map[string]any{
+		"registration_entry": "register",
+		"registration_attribution": map[string]any{
+			"registration_source": "web",
+		},
+	}
+	if inviteCode != "" {
+		body["invite_code"] = inviteCode
+	}
+	if inviterUserID != "" {
+		body["inviter_user_id"] = inviterUserID
+	}
+	return body
 }
 
 // SmsSendResult 是 send_sms 的结果。
@@ -200,7 +244,7 @@ func (c *Client) SendSmsCode(ctx context.Context, nationCode, phone, captchaPara
 // 返回的 auth.Auth 里 UID 已经用 user_info 纠正成 office 域的数字 id
 // （token 里的 sub 是 pu-… 的 IAM 主体，直接当 uid 会让同一个号在池子里出现两行）。
 // 如果上游只给了 IAM 票，RefreshToken 为空——这类票本来就不能续期。
-func (c *Client) LoginWithSms(ctx context.Context, nationCode, phone, code, verificationID, inviterUserID string) (*auth.Auth, error) {
+func (c *Client) LoginWithSms(ctx context.Context, nationCode, phone, code, verificationID, inviterUserID, inviteCode string) (*auth.Auth, error) {
 	nation, err := normalizeNation(nationCode)
 	if err != nil {
 		return nil, err
@@ -218,14 +262,18 @@ func (c *Client) LoginWithSms(ctx context.Context, nationCode, phone, code, veri
 			return nil, fmt.Errorf("%w: 验证码应为 6 位数字", ErrSmsCodeRejected)
 		}
 	}
+	invite, err := normalizeInviteCode(inviteCode)
+	if err != nil {
+		return nil, err
+	}
 	encrypted, err := EncryptCredentialDefault(phone)
 	if err != nil {
 		return nil, err
 	}
-	// 带邀请人时**不能**走 IAM：它没有归因字段，注册会记成自然流量。
-	// 这时优先走桌面端通道（它认 inviter_user_id），哪怕稍微旧一点。
-	wantAttribution := strings.TrimSpace(inviterUserID) != ""
-	if strings.TrimSpace(verificationID) != "" && !wantAttribution {
+	// 旧的邀请人 uid 只有桌面端 login_with_sms 认（IAM 没这个字段），
+	// 填了就从发码起走桌面端；邀请码走 confirm 归因体，不挑通道。
+	forceLegacy := strings.TrimSpace(inviterUserID) != ""
+	if strings.TrimSpace(verificationID) != "" && !forceLegacy {
 		if data, ierr := c.iamCall(ctx, IamSmsLoginPath, map[string]string{
 			"nation_code":       nation,
 			"phone":             encrypted,
@@ -239,7 +287,8 @@ func (c *Client) LoginWithSms(ctx context.Context, nationCode, phone, code, veri
 			// 不确认的 IAM 票后面每个请求都是 400 iam_confirm_required，
 			// 与其把一张废票写进池子（uid 还会停在 pu-…），不如在这里说清。
 			// 端点不存在时降级继续（老站点没有这一步）。
-			if cerr := c.ConfirmIAM(ctx, access); cerr != nil && !isEndpointMissing(cerr) {
+			// 归因（invite_code）必须随首次 confirm 提交，否则注册落自然流量。
+			if cerr := c.confirmIAM(ctx, access, registrationAttribution(invite, "")); cerr != nil && !isEndpointMissing(cerr) {
 				return nil, fmt.Errorf("IAM 会话确认失败: %w", cerr)
 			}
 			return c.finishLogin(ctx, &auth.Auth{Data: auth.Data{
@@ -252,8 +301,7 @@ func (c *Client) LoginWithSms(ctx context.Context, nationCode, phone, code, veri
 			return nil, ierr
 		}
 	}
-	// 桌面端通道支持邀请归因字段，IAM 不支持（它的 body 只有四个字段，
-	// 多塞会被严格校验拒），所以归因只在回落路径上生效。
+	// 桌面端通道才认 inviter_user_id（旧归因字段）；IAM 的登录 body 只有四个字段。
 	inviter := strings.TrimSpace(inviterUserID)
 	if inviter != "" {
 		digits := true
@@ -288,6 +336,13 @@ func (c *Client) LoginWithSms(ctx context.Context, nationCode, phone, code, veri
 		ExpiresAt:    auth.JWTExpiry(access),
 		UID:          auth.JWTUserID(access),
 	}}
+	// 桌面端拿到的同样可能是未确认 IAM 票；先把归因随 confirm 发掉。
+	// 失败不拦登录：GetUserInfo 遇到 200901 还会用空 body 再确认一次。
+	if attribution := registrationAttribution(invite, inviter); attribution != nil {
+		if cerr := c.confirmIAM(ctx, access, attribution); cerr != nil && !isEndpointMissing(cerr) {
+			log.Printf("[login] 带归因的 IAM 确认失败（不阻断登录）: %v", cerr)
+		}
+	}
 	return c.finishLogin(ctx, account)
 }
 
@@ -296,11 +351,20 @@ func (c *Client) LoginWithSms(ctx context.Context, nationCode, phone, code, veri
 // 幂等：已确认的票重复调用仍返回 {"code":0}（2026-10-29 实测连打三次）。
 // 上游把失败也放在 HTTP 400 + 信封 code=200901 里，所以状态码和 code 都要判。
 func (c *Client) ConfirmIAM(ctx context.Context, token string) error {
+	return c.confirmIAM(ctx, token, nil)
+}
+
+// confirmIAM 带注册归因请求体：官方网页端在首次 confirm 时把 invite_code 等
+// 归因快照放在 body 里（注册奖励/邀请归因靠它落库）；普通补确认传空对象。
+func (c *Client) confirmIAM(ctx context.Context, token string, body map[string]any) error {
 	token = stripBearerToken(token)
 	if token == "" {
 		return &Error{Kind: ErrClient, Status: 400, Msg: "token 为空"}
 	}
-	resp, err := c.doJSON(ctx, nil, http.MethodPost, c.authBase()+IamConfirmPath, map[string]any{},
+	if body == nil {
+		body = map[string]any{}
+	}
+	resp, err := c.doJSON(ctx, nil, http.MethodPost, c.authBase()+IamConfirmPath, body,
 		map[string]string{"Accept": "application/json", "Authorization": "Bearer " + token})
 	if err != nil {
 		return err
