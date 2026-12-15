@@ -161,7 +161,7 @@ func parseSSELine(data string) sseEvent {
 		}
 		class := classifyErrorText(raw)
 		return sseEvent{Kind: sseError, Status: statusOfError(chunk, errObj), Class: class,
-			Raw: truncate(raw, 500), Message: messageOf(class),
+			Raw: capErrorText(raw), Message: messageOf(class),
 			RetryAfterSecs: retryAfterOf(raw), ServiceUnavailable: queueUnavailable(raw)}
 	}
 	if code, ok := intOf(chunk["code"]); ok && code != 0 {
@@ -174,7 +174,7 @@ func parseSSELine(data string) sseEvent {
 		if msg == "" {
 			msg = messageOf(class)
 		}
-		return sseEvent{Kind: sseError, Status: status, Class: class, Raw: truncate(trimmed, 500),
+		return sseEvent{Kind: sseError, Status: status, Class: class, Raw: capErrorText(trimmed),
 			Message: msg, RetryAfterSecs: retryAfterOf(trimmed), ServiceUnavailable: queueUnavailable(trimmed)}
 	}
 	return sseEvent{Kind: sseChunk, Chunk: chunk}
@@ -595,7 +595,9 @@ func StreamWithError(w http.ResponseWriter, r io.Reader, onErr func(*StreamError
 	handle := func(event sseEvent) (bool, error) {
 		switch event.Kind {
 		case sseError:
-			se := &StreamError{KindValue: event.Class, Status: event.Status, Msg: event.Message,
+			// Msg 带完整上游原文（不再用固定文案盖掉）：它只进日志、面板请求明细与
+			// 账号 last_error，公开给客户端的仍是 publicStreamError 的固定四键。
+			se := &StreamError{KindValue: event.Class, Status: event.Status, Msg: orDefault(event.Raw, event.Message),
 				RetryAfterSecs: event.RetryAfterSecs, ServiceUnavailable: event.ServiceUnavailable}
 			if onErr != nil {
 				onErr(se)

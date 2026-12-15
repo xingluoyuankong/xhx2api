@@ -298,6 +298,14 @@ func TestRequestsSummaryIncludesUnmetered(t *testing.T) {
 	}
 }
 
+// TestRequestsSummaryCarriesCache 守「缓存指标同样不能漏进 overview 手写 map」。
+func TestRequestsSummaryCarriesCache(t *testing.T) {
+	got := requestsSummary(reqlog.Metrics{Total: 2, CacheHitTokens: 800, CacheMissTokens: 200, CacheHitRate: 80})
+	if got["cache_hit_tokens"] != int64(800) || got["cache_miss_tokens"] != int64(200) || got["cache_hit_rate"] != 80.0 {
+		t.Fatalf("缓存指标没进 requestsSummary: %+v", got)
+	}
+}
+
 // TestPasswordStatusNever401 上游凭据错误不能回 401：面板前端 api() 把 401
 // 当成访问密钥无效直接弹密钥门，会把「密码填错」误报成「面板密钥错误」。
 func TestPasswordStatusNever401(t *testing.T) {

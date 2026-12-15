@@ -1207,6 +1207,9 @@ function renderRequestMetrics(m) {
     if (m.rpm) bits.push('RPM ' + Number(m.rpm).toFixed(1));
     bits.push('P50 ' + fmtDur(m.latency_p50_ms), 'P95 ' + fmtDur(m.latency_p95_ms));
     bits.push('Token ' + fmtTok(m.tokens_total || 0));
+    if ((Number(m.cache_hit_tokens) || 0) + (Number(m.cache_miss_tokens) || 0) > 0) {
+      bits.push('缓存命中率 ' + usCachePct(m.cache_hit_tokens, m.cache_miss_tokens));
+    }
     if (m.unmetered) bits.push(fmtNum(m.unmetered) + ' 条未记账');
     $('reqNote').textContent = bits.join(' · ');
   }
@@ -1217,9 +1220,14 @@ function renderRequestTable() {
   const list = reqEntries.filter(reqMatch);
   tb.innerHTML = list.map(e => {
     const ok = reqIsOK(e);
+    const ch = Number(e.cache_hit_tokens) || 0;
+    const cm = Number(e.cache_miss_tokens) || 0;
     const tokens = e.usage_missing
       ? '<span class="muted" title="上游未返回 usage，这一条的用量未知">?</span>'
-      : fmtNum(e.total_tokens || e.total || 0);
+      : fmtNum(e.total_tokens || e.total || 0) +
+        (ch + cm > 0
+          ? '<div class="note" title="前缀缓存命中 ' + fmtNum(ch) + ' · 未命中 ' + fmtNum(cm) + '">缓存 ' + usCachePct(ch, cm) + '</div>'
+          : '');
     const statusTag = '<span class="tag ' + (ok ? 'ok' : 'bad') + '">' + esc(e.status == null ? '—' : e.status) + '</span>';
     const protoTag = '<span class="tag mute">' + esc(protoLabel(e.protocol)) + '</span>';
     const note = e.error_kind
@@ -1321,6 +1329,13 @@ function usPct(part, total) {
   if (!t) return '—';
   return (Number(part || 0) / t * 100).toFixed(1) + '%';
 }
+// 前缀缓存命中率：分母是「上游回报过的命中+未命中 token」；没有观测时返回 —，
+// 而不是 0%（0% 会被误读成「缓存完全不工作」）。
+function usCachePct(hit, miss) {
+  const h = Number(hit) || 0, m = Number(miss) || 0, den = h + m;
+  if (!den) return '—';
+  return (h / den * 100).toFixed(1) + '%';
+}
 function renderUsage() {
   const d = usageData || {};
   const life = d.lifetime || {};
@@ -1330,6 +1345,9 @@ function renderUsage() {
   const prompt = Number(life.prompt_tokens) || 0;
   const comp = Number(life.completion_tokens) || 0;
   const totalTok = Number(life.total_tokens) || 0;
+  const cacheHit = Number(life.cache_hit_tokens) || 0;
+  const cacheMiss = Number(life.cache_miss_tokens) || 0;
+  const cacheDen = cacheHit + cacheMiss;
   if ($('usStats')) {
     $('usStats').innerHTML = [
       usKpi(fmtNum(totalReq), '请求总数', 'c-accent', '失败 ' + fmtNum(fail)),
@@ -1337,6 +1355,8 @@ function renderUsage() {
       usKpi(fmtTok(prompt), '输入 tokens', 'c-soft', usPct(prompt, totalTok) + ' 占比'),
       usKpi(fmtTok(comp), '输出 tokens', 'c-ok', usPct(comp, totalTok) + ' 占比'),
       usKpi(fmtTok(totalTok), '总 tokens', 'c-mute', '输入 + 输出', usMixBar(prompt, comp, totalTok)),
+      usKpi(usCachePct(cacheHit, cacheMiss), '缓存命中率', cacheDen ? 'c-ok' : 'c-mute',
+        cacheDen ? '命中 ' + fmtTok(cacheHit) + ' / ' + fmtTok(cacheDen) : '上游未回报缓存维度'),
       usKpi(fmtNum((d.accounts || []).length), '活跃账号', 'c-mute', (d.days || []).length + ' 天有记录'),
     ].join('');
   }
@@ -1366,7 +1386,9 @@ function renderUsageDim() {
     '<th scope="col" class="mark" aria-hidden="true"></th>' +
     '<th scope="col">' + (isDay ? '日期' : '账号') + '</th>' +
     '<th scope="col" class="num">请求</th><th scope="col" class="num">失败</th><th scope="col" class="num">成功率</th>' +
-    '<th scope="col" class="num">输入 tokens</th><th scope="col" class="num">输出 tokens</th>' +
+    '<th scope="col" class="num">输入 tokens</th>' +
+    '<th scope="col" class="num">缓存命中率</th>' +
+    '<th scope="col" class="num">输出 tokens</th>' +
     '<th scope="col" class="num">合计 Token</th>' +
     (isDay ? '' : '<th scope="col">最近使用</th>') +
     '</tr>';
@@ -1376,6 +1398,11 @@ function renderUsageDim() {
     const p = Number(a.prompt_tokens) || 0;
     const c = Number(a.completion_tokens) || 0;
     const tt = Number(a.total_tokens) || 0;
+    const cHit = Number(a.cache_hit_tokens) || 0;
+    const cMiss = Number(a.cache_miss_tokens) || 0;
+    const cacheCell = cHit + cMiss > 0
+      ? '<span title="命中 ' + fmtNum(cHit) + ' · 未命中 ' + fmtNum(cMiss) + '">' + usCachePct(cHit, cMiss) + '</span>'
+      : '—';
     const rate = reqs ? (((reqs - fails) / reqs) * 100).toFixed(1) + '%' : '—';
     return '<tr>' +
       '<td class="mark" aria-hidden="true"></td>' +
@@ -1384,11 +1411,12 @@ function renderUsageDim() {
       '<td class="num">' + (fails ? '<span style="color:var(--warn)">' + fmtNum(fails) + '</span>' : '—') + '</td>' +
       '<td class="num">' + rate + '</td>' +
       '<td class="num">' + fmtTok(p) + '</td>' +
+      '<td class="num">' + cacheCell + '</td>' +
       '<td class="num">' + fmtTok(c) + '</td>' +
       '<td class="num">' + fmtTok(tt) + usMixBar(p, c, tt) + '</td>' +
       (isDay ? '' : '<td class="nowrap" style="color:var(--ink-3)">' + esc(fmtTime(a.last_used)) + '</td>') +
       '</tr>';
-  }).join('') : '<tr><td colspan="' + (isDay ? 8 : 9) + '"><div class="empty">暂无数据——发起一次对话后再刷新</div></td></tr>';
+  }).join('') : '<tr><td colspan="' + (isDay ? 9 : 10) + '"><div class="empty">暂无数据——发起一次对话后再刷新</div></td></tr>';
   if ($('usDimNote')) $('usDimNote').textContent = rows.length + ' 条 · 按' + (isDay ? '日期' : '账号');
 }
 if ($('usDimTabs')) $('usDimTabs').addEventListener('click', ev => {

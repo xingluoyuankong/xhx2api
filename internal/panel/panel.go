@@ -341,6 +341,10 @@ func requestsSummary(m reqlog.Metrics) map[string]any {
 		"latency_avg_ms": m.LatencyAvg,
 		// 上游没回 usage 的条数：Token 总量偏低时要能解释成「没记账」而不是「省」。
 		"unmetered": m.Unmetered,
+		// 前缀缓存命中：手写 map 少一个键前端就永远看不到，与 unmetered 同坑。
+		"cache_hit_tokens":  m.CacheHitTokens,
+		"cache_miss_tokens": m.CacheMissTokens,
+		"cache_hit_rate":    m.CacheHitRate,
 	}
 }
 

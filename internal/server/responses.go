@@ -16,6 +16,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/rsfree/xhx2api/internal/upstream"
 )
 
 // responses 处理 Responses 请求。
@@ -329,6 +331,7 @@ func chatToResponses(obj map[string]any, model string) map[string]any {
 	}
 	id, _ := obj["id"].(string)
 	prompt, completion, total := tokenCounts(obj["usage"])
+	cached := responsesCachedTokens(obj["usage"])
 	return map[string]any{
 		"id":                  respID(id),
 		"object":              "response",
@@ -339,10 +342,23 @@ func chatToResponses(obj map[string]any, model string) map[string]any {
 		"parallel_tool_calls": true,
 		"usage": map[string]any{
 			"input_tokens": prompt, "output_tokens": completion, "total_tokens": total,
-			"input_tokens_details":  map[string]any{"cached_tokens": 0},
+			"input_tokens_details":  map[string]any{"cached_tokens": cached},
 			"output_tokens_details": map[string]any{"reasoning_tokens": 0},
 		},
 	}
+}
+
+// responsesCachedTokens 取 Responses 协议的 input_tokens_details.cached_tokens。
+// Responses 的字段是必填对象，上游没给缓存维度时填 0（不是省略）。
+func responsesCachedTokens(v any) int64 {
+	m, ok := v.(map[string]any)
+	if !ok {
+		return 0
+	}
+	if hit, _, observed := upstream.UsageCacheTokens(m); observed && hit > 0 {
+		return hit
+	}
+	return 0
 }
 
 // responsesStatus 把 finish_reason 映射成 response 状态。
@@ -518,6 +534,7 @@ type responsesStream struct {
 	stopReason string
 	promptTok  int64
 	completTok int64
+	cachedTok  int64
 }
 
 type respToolItem struct {
@@ -589,6 +606,9 @@ func (s *responsesStream) onChunk(chunk map[string]any) {
 		}
 		if c > 0 {
 			s.completTok = c
+		}
+		if hit, _, observed := upstream.UsageCacheTokens(usage); observed && hit > 0 {
+			s.cachedTok = hit
 		}
 	}
 	choices, _ := chunk["choices"].([]any)
@@ -808,7 +828,7 @@ func (s *responsesStream) finish() {
 	final["usage"] = map[string]any{
 		"input_tokens": s.promptTok, "output_tokens": s.completTok,
 		"total_tokens":          s.promptTok + s.completTok,
-		"input_tokens_details":  map[string]any{"cached_tokens": 0},
+		"input_tokens_details":  map[string]any{"cached_tokens": s.cachedTok},
 		"output_tokens_details": map[string]any{"reasoning_tokens": 0},
 	}
 	s.emit("response.completed", map[string]any{"type": "response.completed", "response": final})

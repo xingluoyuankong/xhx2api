@@ -126,7 +126,7 @@ func (c *Client) BindDevice(ctx context.Context, a *auth.Auth) (string, error) {
 			return "", nil
 		}
 		return "", &Error{Kind: Classify(resp.Status, string(resp.Body)), Status: resp.Status,
-			Msg: fmt.Sprintf("绑定可信设备失败（HTTP %d）：%s", resp.Status, truncate(string(resp.Body), 200))}
+			Msg: fmt.Sprintf("绑定可信设备失败（HTTP %d）：%s", resp.Status, rawErrorText(resp.Body))}
 	}
 
 	var envelope struct {
@@ -139,12 +139,12 @@ func (c *Client) BindDevice(ctx context.Context, a *auth.Auth) (string, error) {
 	}
 	if jerr := json.Unmarshal(resp.Body, &envelope); jerr != nil {
 		return "", &Error{Kind: ErrServer, Status: 502,
-			Msg: fmt.Sprintf("绑定设备返回无法解析: %s", truncate(string(resp.Body), 160))}
+			Msg: fmt.Sprintf("绑定设备返回无法解析: %s", rawErrorText(resp.Body))}
 	}
 	bound := strings.TrimSpace(envelope.Data.DeviceID)
 	if bound == "" {
 		return "", &Error{Kind: ErrServer, Status: 502,
-			Msg: fmt.Sprintf("上游没有返回 device_id: %s", truncate(string(resp.Body), 160))}
+			Msg: fmt.Sprintf("上游没有返回 device_id: %s", rawErrorText(resp.Body))}
 	}
 
 	// 落盘：下次绑定/心跳要复用同一个 id，重启后也不能丢。

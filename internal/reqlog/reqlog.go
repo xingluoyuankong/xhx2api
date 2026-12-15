@@ -14,6 +14,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -40,6 +41,10 @@ type Event struct {
 	Prompt     int64     `json:"prompt_tokens,omitempty"`
 	Completion int64     `json:"completion_tokens,omitempty"`
 	Total      int64     `json:"total_tokens,omitempty"`
+	// CacheHitTokens / CacheMissTokens 是上游回报的前缀缓存命中/未命中 token。
+	// 两者皆 0 表示这次没有缓存维度观测（非 chat 路径、或上游没给），不参与命中率分母。
+	CacheHitTokens  int64 `json:"cache_hit_tokens,omitempty"`
+	CacheMissTokens int64 `json:"cache_miss_tokens,omitempty"`
 	// UsageMissing 表示上游没回 usage：token 全 0 **不等于**零消耗。
 	// 面板要显示「?」而不是 0，否则这些记录会把 tokens 总量与均值一起拉低，
 	// 看起来像「用了很多次但几乎没花 token」。
@@ -89,6 +94,10 @@ type Metrics struct {
 	LatencyAvg  int64                   `json:"latency_avg_ms"`
 	RPM         float64                 `json:"rpm"`
 	TokensTotal int64                   `json:"tokens_total"`
+	// Cache 是前缀缓存命中 token 累计与命中率（hit/(hit+miss)，百分比 1 位）。
+	CacheHitTokens  int64   `json:"cache_hit_tokens"`
+	CacheMissTokens int64   `json:"cache_miss_tokens"`
+	CacheHitRate    float64 `json:"cache_hit_rate"`
 	// Unmetered 是「上游没回 usage」的条数：这些请求的 token 记 0，但不代表
 	// 没消耗。看 Token 总量时必须连同这个数一起看，否则「没记上」会被读成「省」。
 	Unmetered int64 `json:"unmetered"`
@@ -190,6 +199,8 @@ func (r *Recorder) Record(ev Event) {
 		mm.SumMS += ev.DurationMS
 	}
 	r.metrics.TokensTotal += ev.Total
+	r.metrics.CacheHitTokens += ev.CacheHitTokens
+	r.metrics.CacheMissTokens += ev.CacheMissTokens
 	if ev.UsageMissing {
 		r.metrics.Unmetered++
 	}
@@ -278,6 +289,9 @@ func (r *Recorder) Metrics() Metrics {
 	}
 	if elapsed := time.Since(out.Since); elapsed > 0 {
 		out.RPM = float64(out.Total) / elapsed.Minutes()
+	}
+	if den := out.CacheHitTokens + out.CacheMissTokens; den > 0 {
+		out.CacheHitRate = math.Round(float64(out.CacheHitTokens)/float64(den)*1000) / 10
 	}
 	return out
 }

@@ -319,8 +319,12 @@ type requestTrace struct {
 	prompt     int64
 	completion int64
 	total      int64
-	clientIP   string
-	userAgent  string
+	// cacheHitTokens / cacheMissTokens 是本次上游 usage 回报的前缀缓存命中/
+	// 未命中 token（口径见 upstream.UsageCacheTokens）。
+	cacheHitTokens  int64
+	cacheMissTokens int64
+	clientIP        string
+	userAgent       string
 	// egressIP 是最近一次选号得到的账号绑定的出口 IP（与 clientIP 配成
 	// 「入口 → 出口」）；未启用出口或未知时为空。
 	egressIP string
@@ -343,6 +347,7 @@ func (t *requestTrace) event(status int) reqlog.Event {
 		Status: status, ErrorKind: t.errKind, Error: t.errMsg,
 		DurationMS: time.Since(t.start).Milliseconds(), TTFBMS: t.ttfbMS,
 		Prompt: t.prompt, Completion: t.completion, Total: t.total,
+		CacheHitTokens: t.cacheHitTokens, CacheMissTokens: t.cacheMissTokens,
 		UsageMissing: t.usageMissing(),
 		Stream:       t.stream, Attempts: t.attempts, Rotations: t.rotations,
 		ClientIP: t.clientIP, EgressIP: t.egressIP, UserAgent: t.userAgent, C2PASigner: t.c2pa,
@@ -746,7 +751,7 @@ func (h *Handler) resolveModel(ctx context.Context, name string) (string, error)
 	return name, nil
 }
 
-// modelAvailable 判断一个上游模型 id 当前是否可用（供直接请求使用）。
+// modelAvailable 判断一个上游模型 id 当前是否可用（供直接请求与别名目标共用）。
 //
 // 目录没拉到时无法判定，放行给上游；目录可用但没命中时：
 //   - sn-*/raccoon-* 这类上游 id 先触发一次限流在线刷新（上游可能刚新增），
@@ -1106,9 +1111,11 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			promptTokens, completionTokens, total := tokenCounts(obj["usage"])
+			cacheHit, cacheMiss := usageCacheCounts(obj["usage"], true)
 			lease.ReleaseSuccess(time.Since(callStart))
 			if tr != nil {
 				tr.prompt, tr.completion, tr.total = promptTokens, completionTokens, total
+				tr.cacheHitTokens, tr.cacheMissTokens = cacheHit, cacheMiss
 				tr.errKind, tr.errMsg = "reasoning_exhausted", "思考耗尽输出额度"
 			}
 			h.recordUsage(tr, model, false, promptTokens, completionTokens, total, time.Since(started))
@@ -1118,9 +1125,11 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		promptTokens, completionTokens, total := tokenCounts(obj["usage"])
+		cacheHit, cacheMiss := usageCacheCounts(obj["usage"], true)
 		lease.ReleaseSuccess(time.Since(callStart))
 		if tr != nil {
 			tr.prompt, tr.completion, tr.total = promptTokens, completionTokens, total
+			tr.cacheHitTokens, tr.cacheMissTokens = cacheHit, cacheMiss
 		}
 		h.recordUsage(tr, model, false, promptTokens, completionTokens, total, time.Since(started))
 		writeJSON(w, http.StatusOK, obj)
@@ -1191,9 +1200,11 @@ func (h *Handler) serveStream(w http.ResponseWriter, r *http.Request, stream io.
 		return
 	}
 	promptTokens, completionTokens, total := tokenCounts(usageMap)
+	cacheHit, cacheMiss := usageCacheCounts(usageMap, true)
 	lease.ReleaseSuccess(time.Since(started))
 	if tr != nil {
 		tr.prompt, tr.completion, tr.total = promptTokens, completionTokens, total
+		tr.cacheHitTokens, tr.cacheMissTokens = cacheHit, cacheMiss
 	}
 	h.recordUsage(tr, upstreamModel, true, promptTokens, completionTokens, total, time.Since(started))
 }
@@ -1213,8 +1224,33 @@ func (h *Handler) recordUsage(tr *requestTrace, model string, stream bool,
 		ev.UID, ev.Account, ev.Protocol = tr.uid, tr.account, tr.protocol
 		ev.TTFBMS = tr.ttfbMS
 		ev.Attempts = tr.attempts
+		ev.CacheHitTokens, ev.CacheMissTokens = tr.cacheHitTokens, tr.cacheMissTokens
 	}
 	h.cfg.Usage.Record(ev)
+}
+
+// usageCacheCounts 取本次请求的前缀缓存命中 / 未命中 token。
+//
+// assumeMiss 用于文本对话：上游没回报缓存维度时按「整段未命中」计入分母，
+// 否则只报正数命中的上游会把缓存率抬成 100%；图片请求没有前缀缓存语义，
+// 传 false 不参与该口径。
+func usageCacheCounts(v any, assumeMiss bool) (hit, miss int64) {
+	m, ok := v.(map[string]any)
+	if !ok {
+		return 0, 0
+	}
+	if h, mi, observed := upstream.UsageCacheTokens(m); observed {
+		return h, mi
+	}
+	if !assumeMiss {
+		return 0, 0
+	}
+	for _, key := range []string{"prompt_tokens", "input_tokens"} {
+		if n, ok := asInt64Any(m[key]); ok && n > 0 {
+			return 0, n
+		}
+	}
+	return 0, 0
 }
 
 // tokenCounts 从 usage 里取 token（兼容 prompt_tokens/input_tokens 两套命名）。

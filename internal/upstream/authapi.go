@@ -510,7 +510,7 @@ func (c *Client) confirmIAM(ctx context.Context, token string, body map[string]a
 	}
 	if jerr := json.Unmarshal(resp.Body, &envelope); jerr != nil {
 		return &Error{Kind: ErrServer, Status: 502,
-			Msg: "IAM 会话确认未返回有效 JSON: " + truncate(string(resp.Body), 160)}
+			Msg: "IAM 会话确认未返回有效 JSON: " + rawErrorText(resp.Body)}
 	}
 	if envelope.Code.String() == "0" && resp.Status >= 200 && resp.Status < 300 {
 		return nil
@@ -675,7 +675,7 @@ func (c *Client) iamDo(ctx context.Context, method, path, token string, body any
 	}
 	if jerr := json.Unmarshal(resp.Body, &envelope); jerr != nil {
 		return nil, &Error{Kind: ErrServer, Status: 502,
-			Msg: fmt.Sprintf("小浣熊 %s未返回有效 JSON: %s", action, truncate(string(resp.Body), 160))}
+			Msg: fmt.Sprintf("小浣熊 %s未返回有效 JSON: %s", action, rawErrorText(resp.Body))}
 	}
 	if envelope.Code != "" && envelope.Code != "OK" {
 		return nil, iamBusinessError(envelope.Code, envelope.Message)
@@ -760,7 +760,7 @@ func (c *Client) smsCall(ctx context.Context, path string, body any, action stri
 	}
 	if jerr := json.Unmarshal(resp.Body, &envelope); jerr != nil {
 		return nil, &Error{Kind: ErrServer, Status: 502,
-			Msg: fmt.Sprintf("小浣熊 %s未返回有效 JSON: %s", action, truncate(string(resp.Body), 160))}
+			Msg: fmt.Sprintf("小浣熊 %s未返回有效 JSON: %s", action, rawErrorText(resp.Body))}
 	}
 	if envelope.Code != 0 {
 		return nil, smsBusinessError(envelope.Code, envelope.Message, envelope.Details)

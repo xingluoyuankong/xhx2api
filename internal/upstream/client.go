@@ -35,6 +35,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/rsfree/xhx2api/internal/auth"
 )
@@ -883,7 +884,7 @@ func payloadOf(resp *apiResponse, action string) (map[string]any, error) {
 		return nil, &Error{
 			Kind:   Classify(resp.Status, string(resp.Body)),
 			Status: resp.Status,
-			Msg:    fmt.Sprintf("小浣熊 %s失败（HTTP %d）%s: %s", action, resp.Status, hint, truncate(errorText(resp.Body), 200)),
+			Msg:    fmt.Sprintf("小浣熊 %s失败（HTTP %d）%s: %s", action, resp.Status, hint, rawErrorText(resp.Body)),
 		}
 	}
 	decoder := json.NewDecoder(bytes.NewReader(resp.Body))
@@ -906,23 +907,26 @@ func payloadOf(resp *apiResponse, action string) (map[string]any, error) {
 }
 
 // errorText 从错误体里取人类可读文案。
-func errorText(body []byte) string {
-	decoder := json.NewDecoder(bytes.NewReader(body))
-	decoder.UseNumber()
-	var payload map[string]any
-	if decoder.Decode(&payload) != nil {
-		return strings.TrimSpace(string(body))
+// errTextLimit 是错误原文的安全上限（防异常大响应撑爆归档/状态文件）。
+// 旧实现按 200/300/500 字截断，LiteLLM 多层原因 + 请求 ID 常把根因截没；
+// 现在正常错误全量保留，只有超过 64 KiB 的异常响应体才收缩。
+const errTextLimit = 64 << 10
+
+// capErrorText 去首尾空白并只保留最多 errTextLimit 字节（不切断 UTF-8 字符）。
+func capErrorText(value string) string {
+	value = strings.TrimSpace(value)
+	if len(value) <= errTextLimit {
+		return value
 	}
-	if msg := text(payload, "message", "msg", "detail", "error_description"); msg != "" {
-		return msg
+	cut := errTextLimit
+	for cut > 0 && !utf8.RuneStart(value[cut]) {
+		cut--
 	}
-	if inner, ok := payload["error"].(map[string]any); ok {
-		if msg := text(inner, "message", "detail"); msg != "" {
-			return msg
-		}
-	}
-	return strings.TrimSpace(string(body))
+	return value[:cut] + " …"
 }
+
+// rawErrorText 把上游响应体转成错误原文（保留全部字段，不做 200/300/500 字截断）。
+func rawErrorText(body []byte) string { return capErrorText(string(body)) }
 
 // ---------------------------------------------------------------------------
 // 续期
@@ -1202,7 +1206,7 @@ func (c *Client) chatStreamAt(ctx context.Context, a *auth.Auth, url string, bod
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 		_ = resp.Body.Close()
 		kind := Classify(resp.StatusCode, string(raw))
-		msg := truncate(errorText(raw), 300)
+		msg := rawErrorText(raw)
 		if msg == "" {
 			msg = fmt.Sprintf("上游返回 HTTP %d", resp.StatusCode)
 		}
@@ -1222,7 +1226,7 @@ func (c *Client) chatStreamAt(ctx context.Context, a *auth.Auth, url string, bod
 		}
 		if event := parseSSELine(string(raw)); event.Kind == sseError {
 			return nil, event.Status, raw, &Error{
-				Kind: event.Class, Status: event.Status, Msg: orDefault(event.Message, event.Raw),
+				Kind: event.Class, Status: event.Status, Msg: orDefault(event.Raw, event.Message),
 				RetryAfterSecs: event.RetryAfterSecs, ServiceUnavailable: event.ServiceUnavailable,
 			}
 		}
@@ -1246,7 +1250,7 @@ func (c *Client) chatStreamAt(ctx context.Context, a *auth.Auth, url string, bod
 	if first.Kind == sseError {
 		_ = resp.Body.Close()
 		return nil, first.Status, []byte(first.Raw), &Error{
-			Kind: first.Class, Status: first.Status, Msg: orDefault(first.Message, first.Raw),
+			Kind: first.Class, Status: first.Status, Msg: orDefault(first.Raw, first.Message),
 			RetryAfterSecs: first.RetryAfterSecs, ServiceUnavailable: first.ServiceUnavailable,
 		}
 	}
@@ -1393,14 +1397,6 @@ func normalizeMillis(value int64) int64 {
 }
 
 // truncate 截断到 n 个 rune（不切坏多字节字符）。
-func truncate(value string, n int) string {
-	runes := []rune(value)
-	if len(runes) <= n {
-		return value
-	}
-	return string(runes[:n])
-}
-
 // text 取第一个非空的字符串/数字字段。
 func text(payload map[string]any, keys ...string) string {
 	for _, key := range keys {

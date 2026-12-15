@@ -16,6 +16,8 @@ import (
 	"net/http"
 	"sort"
 	"strings"
+
+	"github.com/rsfree/xhx2api/internal/upstream"
 )
 
 // anthBlock 是一个打开中的内容块。
@@ -46,6 +48,10 @@ type anthropicStream struct {
 	stopReason string
 	promptTok  int64
 	completTok int64
+	// cacheReadTok / cacheWriteTok：上游 usage 里的前缀缓存读/写 token，
+	// 最终在 message_delta 的 usage 里透传给客户端（同非流式口径）。
+	cacheReadTok  int64
+	cacheWriteTok int64
 }
 
 func newAnthropicStream(w http.ResponseWriter, model string) *anthropicStream {
@@ -110,6 +116,12 @@ func (s *anthropicStream) onChunk(chunk map[string]any) {
 		}
 		if c > 0 {
 			s.completTok = c
+		}
+		if hit, _, observed := upstream.UsageCacheTokens(usage); observed && hit > 0 {
+			s.cacheReadTok = hit
+		}
+		if written := upstream.UsageCacheWriteTokens(usage); written > 0 {
+			s.cacheWriteTok = written
 		}
 	}
 	choices, _ := chunk["choices"].([]any)
@@ -234,10 +246,17 @@ func (s *anthropicStream) finish() {
 		}
 	}
 	stop := anthropicStop(s.stopReason, s.hasTool)
+	deltaUsage := map[string]any{"output_tokens": s.completTok, "input_tokens": s.promptTok}
+	if s.cacheReadTok > 0 {
+		deltaUsage["cache_read_input_tokens"] = s.cacheReadTok
+	}
+	if s.cacheWriteTok > 0 {
+		deltaUsage["cache_creation_input_tokens"] = s.cacheWriteTok
+	}
 	s.emit("message_delta", map[string]any{
 		"type":  "message_delta",
 		"delta": map[string]any{"stop_reason": stop, "stop_sequence": nil},
-		"usage": map[string]any{"output_tokens": s.completTok},
+		"usage": deltaUsage,
 	})
 	s.emit("message_stop", map[string]any{"type": "message_stop"})
 	s.finished = true

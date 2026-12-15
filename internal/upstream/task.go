@@ -195,7 +195,7 @@ func taskHTTPError(status int, raw []byte) *Error {
 		return &Error{Kind: ErrBusy, Status: status, Msg: "任务通道已有运行中的任务"}
 	}
 	kind := Classify(status, body)
-	msg := truncate(errorText(raw), 300)
+	msg := rawErrorText(raw)
 	if msg == "" {
 		msg = fmt.Sprintf("任务通道返回 HTTP %d", status)
 	}

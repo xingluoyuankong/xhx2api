@@ -132,6 +132,7 @@
   #reqBody tr > td:nth-child(6) { grid-column: 1 / 7; }
   #reqBody tr > td:nth-child(7) { grid-column: 7 / 13; justify-content: flex-end; }
   #reqBody tr > td:nth-child(8), #reqBody tr > td:nth-child(9) { grid-column: span 6; }
+  #reqBody tr > td:nth-child(9) .note { margin-left: 6px; }
   #reqBody tr > td:nth-child(10) { grid-column: span 4; }
   #reqBody tr > td:nth-child(11) { grid-column: span 8; }
   .req-wrap { max-height: 70vh; overflow: auto; -webkit-overflow-scrolling: touch; }

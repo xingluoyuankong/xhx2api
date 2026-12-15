@@ -292,26 +292,10 @@ func (c *Client) postImage(ctx context.Context, a *auth.Auth, path string, body 
 		return reply, &Error{
 			Kind:   Classify(resp.StatusCode, string(raw)),
 			Status: resp.StatusCode,
-			Msg:    fmt.Sprintf("小浣熊生图失败（HTTP %d）: %s", resp.StatusCode, truncate(imageErrorText(raw), 200)),
+			Msg:    fmt.Sprintf("小浣熊生图失败（HTTP %d）: %s", resp.StatusCode, rawErrorText(raw)),
 		}
 	}
 	return reply, nil
-}
-
-// imageErrorText 从 OpenAI 形状的错误体里取 message。
-//
-// 上游是 {"error":{"code":"400","message":"...","type":...}}；超时类错误
-// 有时是纯文本，所以解不出来就退回原文。
-func imageErrorText(raw []byte) string {
-	var payload struct {
-		Error struct {
-			Message string `json:"message"`
-		} `json:"error"`
-	}
-	if err := json.Unmarshal(raw, &payload); err == nil && strings.TrimSpace(payload.Error.Message) != "" {
-		return payload.Error.Message
-	}
-	return strings.TrimSpace(string(raw))
 }
 
 // imageClient 返回生图专用客户端（懒建）。

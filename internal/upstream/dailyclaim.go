@@ -158,7 +158,7 @@ func decodeWebEnvelope(resp *apiResponse, action string) (map[string]any, error)
 
 	describe := func() string {
 		if parseErr != nil {
-			return truncate(strings.TrimSpace(string(resp.Body)), 200)
+			return rawErrorText(resp.Body)
 		}
 		msg := strings.TrimSpace(env.Message)
 		if details := strings.TrimSpace(env.Details); details != "" {

@@ -219,7 +219,7 @@ func (c *Client) refreshModelsLocked(ctx context.Context, a *auth.Auth, force bo
 	}
 	if resp.Status < 200 || resp.Status >= 300 {
 		return c.Catalog(), &Error{Kind: Classify(resp.Status, string(resp.Body)), Status: resp.Status,
-			Msg: fmt.Sprintf("拉取模型目录失败（HTTP %d）: %s", resp.Status, truncate(errorText(resp.Body), 200))}
+			Msg: fmt.Sprintf("拉取模型目录失败（HTTP %d）: %s", resp.Status, rawErrorText(resp.Body))}
 	}
 	models, err := parseCatalog(resp.Body)
 	if err != nil {

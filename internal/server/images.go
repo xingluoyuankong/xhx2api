@@ -993,8 +993,10 @@ func (h *Handler) serveImage(w http.ResponseWriter, r *http.Request, started tim
 		cancel()
 		lease.ReleaseSuccess(elapsed)
 		promptTokens, completionTokens, total := tokenCounts(reply.Usage())
+		cacheHit, cacheMiss := usageCacheCounts(reply.Usage(), false)
 		if tr != nil {
 			tr.prompt, tr.completion, tr.total = promptTokens, completionTokens, total
+			tr.cacheHitTokens, tr.cacheMissTokens = cacheHit, cacheMiss
 		}
 		h.recordUsage(tr, upstream.ImageModelID, false, promptTokens, completionTokens, total, elapsed)
 		body := reply.Body

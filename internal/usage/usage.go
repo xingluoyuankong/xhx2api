@@ -7,6 +7,7 @@ package usage
 
 import (
 	"encoding/json"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -27,9 +28,13 @@ type Event struct {
 	Prompt     int64     `json:"prompt_tokens"`
 	Completion int64     `json:"completion_tokens"`
 	Total      int64     `json:"total_tokens"`
-	DurationMS int64     `json:"duration_ms"`
-	TTFBMS     int64     `json:"ttfb_ms,omitempty"`
-	Attempts   int       `json:"attempts,omitempty"`
+	// CacheHitTokens / CacheMissTokens 是上游回报的前缀缓存命中 / 未命中
+	// token；两者皆 0 表示没观测到缓存维度（不参与汇总分母）。
+	CacheHitTokens  int64 `json:"cache_hit_tokens,omitempty"`
+	CacheMissTokens int64 `json:"cache_miss_tokens,omitempty"`
+	DurationMS      int64 `json:"duration_ms"`
+	TTFBMS          int64 `json:"ttfb_ms,omitempty"`
+	Attempts        int   `json:"attempts,omitempty"`
 }
 
 // DayBucket 是按日聚合。
@@ -40,6 +45,10 @@ type DayBucket struct {
 	Prompt     int64  `json:"prompt_tokens"`
 	Completion int64  `json:"completion_tokens"`
 	Total      int64  `json:"total_tokens"`
+	// 缓存命中 / 未命中 token 与命中率（hit / (hit+miss)，百分比保留 1 位）。
+	CacheHitTokens  int64   `json:"cache_hit_tokens"`
+	CacheMissTokens int64   `json:"cache_miss_tokens"`
+	CacheHitRate    float64 `json:"cache_hit_rate"`
 }
 
 // AccountStat 是按账号聚合。
@@ -52,6 +61,10 @@ type AccountStat struct {
 	Completion int64  `json:"completion_tokens"`
 	Total      int64  `json:"total_tokens"`
 	LastUsed   string `json:"last_used,omitempty"`
+	// 缓存命中 / 未命中 token 与命中率（口径同 DayBucket）。
+	CacheHitTokens  int64   `json:"cache_hit_tokens"`
+	CacheMissTokens int64   `json:"cache_miss_tokens"`
+	CacheHitRate    float64 `json:"cache_hit_rate"`
 }
 
 // Recorder 是并发安全的用量记录器。
@@ -97,6 +110,8 @@ func (r *Recorder) Record(ev Event) {
 	r.lifetime.Prompt += ev.Prompt
 	r.lifetime.Completion += ev.Completion
 	r.lifetime.Total += ev.Total
+	r.lifetime.CacheHitTokens += ev.CacheHitTokens
+	r.lifetime.CacheMissTokens += ev.CacheMissTokens
 	if ev.Status >= 400 || ev.ErrorKind != "" {
 		r.lifetime.Failures++
 	}
@@ -110,6 +125,8 @@ func (r *Recorder) Record(ev Event) {
 		stat.Prompt += ev.Prompt
 		stat.Completion += ev.Completion
 		stat.Total += ev.Total
+		stat.CacheHitTokens += ev.CacheHitTokens
+		stat.CacheMissTokens += ev.CacheMissTokens
 		stat.LastUsed = ev.Time.Format(time.RFC3339)
 		if ev.Status >= 400 || ev.ErrorKind != "" {
 			stat.Failures++
@@ -126,6 +143,8 @@ func (r *Recorder) Record(ev Event) {
 	bucket.Prompt += ev.Prompt
 	bucket.Completion += ev.Completion
 	bucket.Total += ev.Total
+	bucket.CacheHitTokens += ev.CacheHitTokens
+	bucket.CacheMissTokens += ev.CacheMissTokens
 	if ev.Status >= 400 || ev.ErrorKind != "" {
 		bucket.Failures++
 	}
@@ -167,12 +186,17 @@ func (r *Recorder) Snapshot() Snapshot {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	out := Snapshot{Lifetime: r.lifetime}
+	out.Lifetime.CacheHitRate = cacheHitRate(out.Lifetime.CacheHitTokens, out.Lifetime.CacheMissTokens)
 	for _, stat := range r.accounts {
-		out.Accounts = append(out.Accounts, *stat)
+		cp := *stat
+		cp.CacheHitRate = cacheHitRate(cp.CacheHitTokens, cp.CacheMissTokens)
+		out.Accounts = append(out.Accounts, cp)
 	}
 	sort.Slice(out.Accounts, func(i, j int) bool { return out.Accounts[i].Requests > out.Accounts[j].Requests })
 	for _, d := range r.days {
-		out.Days = append(out.Days, *d)
+		cp := *d
+		cp.CacheHitRate = cacheHitRate(cp.CacheHitTokens, cp.CacheMissTokens)
+		out.Days = append(out.Days, cp)
 	}
 	sort.Slice(out.Days, func(i, j int) bool { return out.Days[i].Date < out.Days[j].Date })
 	out.Recent = append(out.Recent, r.recent...)
@@ -180,6 +204,16 @@ func (r *Recorder) Snapshot() Snapshot {
 		out.Recent = out.Recent[len(out.Recent)-maxRecent:]
 	}
 	return out
+}
+
+// cacheHitRate 返回缓存命中率（百分比保留 1 位）；没有观测数据时返回 0，
+// 面板据此显示「—」而不是 0%（0% 会被误读成「缓存完全不工作」）。
+func cacheHitRate(hit, miss int64) float64 {
+	den := hit + miss
+	if den <= 0 {
+		return 0
+	}
+	return math.Round(float64(hit)/float64(den)*1000) / 10
 }
 
 // Reset 清空统计（面板「重置用量」）。

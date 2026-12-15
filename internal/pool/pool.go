@@ -655,7 +655,7 @@ func (p *Pool) release(uid string, kind *ErrKind, message string, latency time.D
 	// DegradeThresh，账号页的成功率也失去意义（2026-11-02 线上：16 条
 	// temperature 400 给 5 个号各记了失败，成功率被拖到 21%-35%）。
 	if kind != nil && (*kind == "client" || *kind == "none") {
-		st.LastError = truncateText(message, 200)
+		st.LastError = message
 		p.markDirtyLocked()
 		return
 	}
@@ -687,7 +687,7 @@ func (p *Pool) release(uid string, kind *ErrKind, message string, latency time.D
 	}
 	st.Fail++
 	st.FailCount++
-	st.LastError = truncateText(message, 200)
+	st.LastError = message
 	p.applyPenaltyLocked(st, *kind, now)
 	p.markDirtyLocked()
 }
@@ -1005,14 +1005,6 @@ func shortDur(d time.Duration) string {
 		return fmt.Sprintf("%.0fm", d.Minutes())
 	}
 	return fmt.Sprintf("%.0fs", d.Seconds())
-}
-
-func truncateText(s string, n int) string {
-	r := []rune(s)
-	if len(r) <= n {
-		return s
-	}
-	return string(r[:n])
 }
 
 func firstNonEmpty(values ...string) string {

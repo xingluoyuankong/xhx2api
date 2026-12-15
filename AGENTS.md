@@ -32,7 +32,20 @@ tag 与 `latest`（默认分支）。
   三个出口都要守：`errorResponse`（非流式 / 首包前失败）、`publicStreamError`
   （流已开始后的 error 帧）、`writeOpenAIError/writeAnthropicError` 的 message。
   别做「替换密钥后回显」——局部替换挡不住别的敏感字段。测试
-  `TestErrorBodyDoesNotLeakUpstreamText`；
+  `TestErrorBodyDoesNotLeakUpstreamText`；**服务端三处要存上游完整原文**：
+  不再按 200/300/500 字截断（`capErrorText` 仅保留 64 KiB 安全上限），流内
+  错误帧的 `StreamError.Msg` 也带 raw，pool `last_error` 不再截断。测试
+  `TestChatStreamHTTPErrorKeepsFullBody`、`TestFailedRequestKeepsFullUpstreamError`；
+- **前缀缓存统计只有一份口径**（`upstream.UsageCacheTokens`）：5 个别名取最大
+  值（兼容别名常写 0，不能信第一个非空）、字段显式 0 视为可观测的整段未命中、
+  只有 miss 时按 prompt-miss 反推命中；文本对话请求上游没给缓存维度时按整段
+  未命中进分母（否则只报命中的上游会把缓存率抬成 100%），图片不参与。`usage.Event`
+  与 `reqlog.Event` 都记 `cache_hit_tokens`/`cache_miss_tokens`，面板用量页 KPI
+  与明细算 `hit/(hit+miss)`；`/v1/messages` 透传 `cache_read_input_tokens`、
+  `/v1/responses` 透传 `input_tokens_details.cached_tokens`。新增协议出口/面板
+  指标必须复用该函数，别在 handler 里再写一份解析。测试
+  `TestUsageCacheTokens`、`TestRequestLogAndUsageRecordCacheTokens`、
+  `TestMessagesAndResponsesExposeCacheTokens`；
 - 配置/凭证/池状态的落盘统一是「写 `.tmp` → rename」：**配置只能目录挂载**
   （`./conf:/app/conf` + `-config /app/conf/config.json`）。挂成单文件
   `./config.json:/app/config.json` 时，`rename` 的目标是 bind mount 的 mountpoint，

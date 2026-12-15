@@ -24,6 +24,8 @@ import (
 	"io"
 	"net/http"
 	"strings"
+
+	"github.com/rsfree/xhx2api/internal/upstream"
 )
 
 // messages 处理 Anthropic Messages 请求。
@@ -563,10 +565,22 @@ func anthropicStop(finish string, hasTools bool) string {
 }
 
 // anthropicUsage 转用量字段。
+//
+// 缓存命中透传成 Anthropic 的 cache_read_input_tokens：它是客户端算钱的唯一
+// 依据（只读缓存按折扣计价），漏掉等于把打了折的输入按原价记。命中为 0 时
+// 不输出该字段——可选字段只在命中时出现，硬塞 0 会让客户端把「本次没命中」
+// 与「该协议不支持缓存」混为一谈。
 func anthropicUsage(v any) map[string]any {
 	m, _ := v.(map[string]any)
 	prompt, completion, _ := tokenCounts(m)
-	return map[string]any{"input_tokens": prompt, "output_tokens": completion}
+	out := map[string]any{"input_tokens": prompt, "output_tokens": completion}
+	if hit, _, observed := upstream.UsageCacheTokens(m); observed && hit > 0 {
+		out["cache_read_input_tokens"] = hit
+	}
+	if written := upstream.UsageCacheWriteTokens(m); written > 0 {
+		out["cache_creation_input_tokens"] = written
+	}
+	return out
 }
 
 // msgID 把 chatcmpl-xxx 转成 msg_xxx（Anthropic 客户端按前缀识别）。
