@@ -893,7 +893,7 @@ function mdRateCell(m) {
 function mdRowHtml(m) {
   const tags = [];
   if (m.image) tags.push('<span class="tag ok">生图</span>');
-  if (m.orphan) tags.push('<span class="tag warn">目录外</span>');
+  if (m.orphan) tags.push('<span class="tag warn" title="目标不在当前上游目录，可能已下线或改名；调用会被网关拒绝">目录外</span>');
   if (m.default) tags.push('<span class="tag ok">默认</span>');
   if (m.reasoning) tags.push('<span class="tag mute">思考</span>');
   if (m.vision) tags.push('<span class="tag mute">视觉</span>');
@@ -936,7 +936,7 @@ function renderModels() {
       const aliases = byTarget[target].slice().sort();
       if (q && !((target + ' ' + aliases.join(' ')).toLowerCase().includes(q))) return;
       rows.push(mdRowHtml({
-        id: target, orphan: true, name: '上游目录里没有条目，但别名指向它——实测可调用；倍率未公布，按 x1 估算',
+        id: target, orphan: true, name: '别名指向的目标不在当前上游目录（可能已下线或改名），调用会被网关拒绝；请更新或删除该重定向',
         aliases, context_length: 0, max_output_tokens: 0,
       }));
     });
@@ -953,9 +953,13 @@ function renderModels() {
     : '<tr><td colspan="8"><div class="empty">' + (mdAll.length ? '没有符合当前筛选条件的模型' : '目录为空（上游不可达？点「从上游刷新」重试）') + '</div></td></tr>';
 
   if ($('mdNote')) {
+    const defMissing = !!mdDefault && mdAll.length > 0 &&
+      !mdAll.some(m => String(m.id || '').toLowerCase() === mdDefault.toLowerCase());
+    const defText = mdDefault ? ' · 默认模型 ' + mdDefault + (defMissing ? '（不在当前目录，请更新配置）' : '') : '';
     $('mdNote').textContent = mdRefreshedAt
-      ? '目录更新于 ' + fmtTime(mdRefreshedAt) + ' · 默认模型 ' + (mdDefault || '—')
-      : '尚未拉取过目录（当前可能是兜底清单）' + (mdDefault ? ' · 默认模型 ' + mdDefault : '');
+      ? '目录更新于 ' + fmtTime(mdRefreshedAt) + defText
+      : '尚未拉取过目录（当前可能是兜底清单）' + defText;
+    $('mdNote').className = defMissing ? 'note src-off' : 'note';
   }
   if ($('mdCount')) {
     const filterOn = !!(mdFilter.q || mdFilter.promo || mdFilter.cap);
@@ -1001,9 +1005,19 @@ if ($('btnModels')) $('btnModels').onclick = async () => {
   const old = btn.textContent;
   btn.textContent = '刷新中…';
   try {
-    await api('models/refresh', { method: 'POST' });
+    const d = await api('models/refresh', { method: 'POST' });
     await loadModels();
-    toast('目录已刷新', 'ok');
+    let msg = '目录已刷新：' + (Number(d.count) || mdAll.length) + ' 个模型';
+    const added = d.added || [], removed = d.removed || [];
+    if (added.length || removed.length) {
+      const parts = [];
+      if (added.length) parts.push('新增 ' + added.length + '（' + added.join('、') + '）');
+      if (removed.length) parts.push('移除 ' + removed.length + '（' + removed.join('、') + '）');
+      msg += '；' + parts.join('，');
+    } else {
+      msg += '（无变化）';
+    }
+    toast(msg, 'ok');
   } catch (e) {
     if (!/密钥无效/.test(e.message || '')) toast(e.message, 'err');
   } finally {

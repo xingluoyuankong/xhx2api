@@ -787,6 +787,9 @@ func (p *Pool) applyPenaltyLocked(st *State, kind ErrKind, now time.Time) {
 		st.CooldownUntil = cooldownUntil(now, time.Minute)
 		st.CooldownKind = "not_found"
 		st.CooldownNote = "上游 404，短暂回避"
+	case "model_missing":
+		// 请求点名了不存在/已下线的模型：与账号无关，不冷却也不累计降权。
+		return
 	default:
 		// client / none / reasoning_loop：不罚号，只累计降权观察。
 		if st.FailCount >= p.cfg.DegradeThresh {

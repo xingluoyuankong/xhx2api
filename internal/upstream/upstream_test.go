@@ -35,6 +35,11 @@ func TestClassify(t *testing.T) {
 		{500, `{}`, ErrServer},
 		{503, `{}`, ErrServer},
 		{404, `{}`, ErrNotFound},
+		// 上游点名模型不存在/已下线：请求问题，不是账号 404（不罚号不换号）。
+		{404, `{"message":"model not found"}`, ErrModelMissing},
+		{404, `{"error":{"message":"model not found","type":"invalid_request_error"}}`, ErrModelMissing},
+		{400, `{"message":"model does not exist"}`, ErrModelMissing},
+		{404, `{"message":"模型不存在"}`, ErrModelMissing},
 		{400, `{"message":"invalid model"}`, ErrClient},
 		// 额度文案：必须同时出现「额度类词 + 不足类词」才判欠费。
 		{400, `{"message":"积分不足，请充值"}`, ErrPlanLimit},

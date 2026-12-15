@@ -149,10 +149,53 @@ func (c *Client) ResolveModel(model string) (ModelInfo, bool) {
 	return ModelInfo{}, false
 }
 
-// RefreshModels 拉一次上游目录；force=false 时 10 分钟内复用缓存。
+// CatalogTTL 是模型目录的保鲜期：超过后 /v1/models 会同步刷新、未知模型
+// 请求会先触发一次在线刷新；后台刷新循环也按这个周期跑。
+const CatalogTTL = 10 * time.Minute
+
+// RefreshModels 拉一次上游目录；force=false 时 CatalogTTL 内复用缓存。
+//
+// 所有拉取都由 catFetchMu 串行化：/v1/models、面板按钮、未知模型探测与后台
+// 刷新可能同时触发，并发打上游只会拿到重复结果。
 func (c *Client) RefreshModels(ctx context.Context, a *auth.Auth, force bool) ([]ModelInfo, error) {
+	c.catFetchMu.Lock()
+	defer c.catFetchMu.Unlock()
+	return c.refreshModelsLocked(ctx, a, force)
+}
+
+// RefreshModelsThrottled 做一次「按需在线刷新」：interval 内最多真正请求上游
+// 一次（成功以 catAt 计，失败以 catFailAt 计），并发调用会等在途刷新结束。
+//
+// 用途：请求点名了一个目录里没有的 sn-*/raccoon-* 模型。上游可能刚新增了它，
+// 刷新一次就能放行；如果上游刚下线了它，也要避免每个请求都去撞目录接口。
+// 返回 refreshed=true 表示目录此刻是刚核对过的（新拉成功，或距上次成功刷新
+// 不足 interval）；false 且 err!=nil 表示本次尝试刷新失败。
+func (c *Client) RefreshModelsThrottled(ctx context.Context, a *auth.Auth, interval time.Duration) (bool, error) {
+	c.catFetchMu.Lock()
+	defer c.catFetchMu.Unlock()
 	c.catMu.RLock()
-	fresh := len(c.catalog) > 0 && time.Since(c.catAt) < 10*time.Minute
+	fresh := len(c.catalog) > 0 && time.Since(c.catAt) < interval
+	failedRecently := !c.catFailAt.IsZero() && time.Since(c.catFailAt) < interval
+	c.catMu.RUnlock()
+	if fresh {
+		return true, nil
+	}
+	if failedRecently || a == nil {
+		return false, nil
+	}
+	if _, err := c.refreshModelsLocked(ctx, a, true); err != nil {
+		c.catMu.Lock()
+		c.catFailAt = time.Now()
+		c.catMu.Unlock()
+		return false, err
+	}
+	return true, nil
+}
+
+// refreshModelsLocked 是真正的拉取实现，调用方必须持有 catFetchMu。
+func (c *Client) refreshModelsLocked(ctx context.Context, a *auth.Auth, force bool) ([]ModelInfo, error) {
+	c.catMu.RLock()
+	fresh := len(c.catalog) > 0 && time.Since(c.catAt) < CatalogTTL
 	file := c.catalogFile
 	c.catMu.RUnlock()
 	if fresh && !force {
@@ -184,6 +227,7 @@ func (c *Client) RefreshModels(ctx context.Context, a *auth.Auth, force bool) ([
 	}
 	c.catMu.Lock()
 	c.catalog, c.catAt = models, time.Now()
+	c.catFailAt = time.Time{}
 	c.catMu.Unlock()
 	c.saveCatalogFile(file, models)
 	return models, nil

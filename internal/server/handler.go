@@ -500,26 +500,17 @@ var startedAt = time.Now()
 
 func (h *Handler) models(w http.ResponseWriter, r *http.Request) {
 	force := r.URL.Query().Get("refresh") == "1" || r.URL.Query().Get("refresh") == "true"
-	if force {
-		// 有可用号就刷新一次（失败不影响返回旧目录）。
+	stale := time.Since(h.cfg.Upstream.CatalogAge()) > upstream.CatalogTTL
+	if force || stale {
+		// 目录过期时同步刷新一次再回（失败不影响返回旧目录）：以前是后台刷、
+		// 本次仍旧表，客户端拿到旧名单缓存后，上游改名/下线模型还会继续点名旧
+		// id（2026-12-15 实测 sn-kimi-k3）。同步刷多花 ~200ms，换来名单即时准确。
 		if a := h.cfg.Pool.FirstAvailable(); a != nil {
-			ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+			ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
 			if _, err := h.cfg.Upstream.RefreshModels(ctx, a, true); err != nil {
 				log.Printf("WARN: [models] 刷新目录失败: %v", err)
 			}
 			cancel()
-		}
-	} else if time.Since(h.cfg.Upstream.CatalogAge()) > 10*time.Minute {
-		// 目录过期：后台刷一次，本次先用旧目录回（不让 /v1/models 等上游）。
-		if a := h.cfg.Pool.FirstAvailable(); a != nil {
-			auth := a
-			go func() {
-				ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
-				defer cancel()
-				if _, err := h.cfg.Upstream.RefreshModels(ctx, auth, true); err != nil {
-					log.Printf("WARN: [models] 后台刷新目录失败: %v", err)
-				}
-			}()
 		}
 	}
 	data := make([]map[string]any, 0, 16)
@@ -559,8 +550,12 @@ func (h *Handler) models(w http.ResponseWriter, r *http.Request) {
 	}
 	// 模型重定向 / 别名也列出来：客户端靠 /v1/models 发现模型，别名不进列表就只能
 	// 手填；上游 id 带 sn- 前缀（非标准名）时，下拉里只看到 sn-* 更没法用。
-	// alias_of 指回上游 id，能力与上下文从目标目录项继承；目标不在目录里也照列
-	// （这类目标实测可调用，如 raccoon-chat-ml-5-5）。
+	// alias_of 指回上游 id，能力与上下文从目标目录项继承。
+	//
+	// 目录已经真实加载时，目标不在目录里的别名不再列出：上游下线模型后遗留的
+	// 死重定向（如 sn-kimi-k3 下线后仍指向它的 kimi-k3）会让客户端选中必失败的
+	// 模型（2026-12-15 实测 404 → 502）。目录还没拉到时（兜底单条）照旧列。
+	hasCatalog := !h.cfg.Upstream.CatalogAge().IsZero()
 	if table := h.aliasTable(); len(table) > 0 {
 		names := make([]string, 0, len(table))
 		for name := range table {
@@ -573,6 +568,11 @@ func (h *Handler) models(w http.ResponseWriter, r *http.Request) {
 			if seen[name] || seenLower[lower] || h.hidden(name) || h.hidden(target) ||
 				upstream.IsImageModel(name, h.imageAliases()) {
 				continue
+			}
+			if hasCatalog {
+				if _, ok := h.cfg.Upstream.ResolveModel(target); !ok {
+					continue
+				}
 			}
 			seen[name] = true
 			seenLower[lower] = true
@@ -700,12 +700,17 @@ func rewriteModel(body []byte, model string) ([]byte, error) {
 	return json.Marshal(payload)
 }
 
+// catalogProbeInterval 是请求路径按需刷新目录的最小间隔：一个不存在的模型名
+// 连打时最多每 30 秒核对一次上游目录，其余请求直接按当前目录判定。
+const catalogProbeInterval = 30 * time.Second
+
 // resolveModel 把客户端模型名归一到上游 id。
 //
 // 顺序：空 → 默认；黑名单 → 拒绝；别名表 → 目标；目录精确命中 → 用它；
-// 目录非空且名字不像上游 id → 拒绝（避免把 gpt-5 打上去白扣一次额度）；
-// 目录为空（上游不可达）→ 原样透传，让上游自己判。
-func (h *Handler) resolveModel(name string) (string, error) {
+// 目录不可判定（从未拉到/过期又刷不动）→ 原样透传；目录可用但没命中 →
+// 上游 id 风格先在线刷新一次，仍无则 400（不再把必失败的旧模型名放进请求链路
+// 换 404/502，也不罚账号）。
+func (h *Handler) resolveModel(ctx context.Context, name string) (string, error) {
 	// 生图模型不能用于对话：与其让它打到上游换一个看不懂的报错，
 	// 不如在这里说清楚该调哪个地址。
 	//
@@ -729,27 +734,56 @@ func (h *Handler) resolveModel(name string) (string, error) {
 			return "", &modelError{Status: http.StatusForbidden, Code: "model_hidden",
 				Msg: fmt.Sprintf("模型 %s 已被网关禁用", target)}
 		}
+		// 重定向目标不按目录校验：显式配置允许指向目录没列的可用 id
+		// （历史实测 raccoon-chat-ml-5-5 就不在目录里但可调用）。目标已下线时
+		// 上游 404 会被 Classify 归成 model_missing（不罚号、不换号、400），
+		// /v1/models 也不会再把这种目录外别名列给客户端。
 		return target, nil
 	}
-	if _, ok := h.cfg.Upstream.ResolveModel(name); ok {
-		return name, nil
+	if ok, reason := h.modelAvailable(ctx, name); !ok {
+		return "", &modelError{Status: http.StatusBadRequest, Code: "model_not_found", Msg: reason}
 	}
-	catalog := h.cfg.Upstream.Catalog()
+	return name, nil
+}
+
+// modelAvailable 判断一个上游模型 id 当前是否可用（供直接请求使用）。
+//
+// 目录没拉到时无法判定，放行给上游；目录可用但没命中时：
+//   - sn-*/raccoon-* 这类上游 id 先触发一次限流在线刷新（上游可能刚新增），
+//     刷新后仍在「新鲜目录」里查不到才拒绝。上游下线/改名模型后旧 id 走这里
+//     直接被 400 拦下，不会再打上游 404（以前还会被误判成账号故障罚号）。
+//   - 刷新失败且目录已过期：保留旧的放行行为，让上游自己判，避免目录接口
+//     故障误杀新模型。
+//   - 其他通用名：直接拒绝（避免把 gpt-9-turbo 打上去白扣一次额度）。
+func (h *Handler) modelAvailable(ctx context.Context, id string) (bool, string) {
+	if _, ok := h.cfg.Upstream.ResolveModel(id); ok {
+		return true, ""
+	}
 	// 兜底目录只有一条：说明从没成功拉到过真目录，此时不校验（上游可能认识这个名字）。
-	if len(catalog) <= 1 {
-		return name, nil
+	if len(h.cfg.Upstream.Catalog()) <= 1 {
+		return true, ""
 	}
-	// 目录可用但没命中：上游新增的模型（raccoon- 前缀）放行，通用名 400。
-	for _, mi := range catalog {
-		if strings.EqualFold(mi.ID, name) {
-			return mi.ID, nil
+	lower := strings.ToLower(id)
+	looksUpstream := strings.HasPrefix(lower, "sn-") || strings.HasPrefix(lower, "raccoon-")
+	if !looksUpstream {
+		return false, fmt.Sprintf("模型 %s 不在小浣熊目录中；可用模型见 GET /v1/models", id)
+	}
+	if a := h.cfg.Pool.FirstAvailable(); a != nil {
+		rctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+		_, err := h.cfg.Upstream.RefreshModelsThrottled(rctx, a, catalogProbeInterval)
+		cancel()
+		if err != nil {
+			log.Printf("WARN: [models] 在线刷新目录失败: %v", err)
+		}
+		if _, ok := h.cfg.Upstream.ResolveModel(id); ok {
+			return true, ""
 		}
 	}
-	if strings.HasPrefix(strings.ToLower(name), "raccoon-") || strings.HasPrefix(strings.ToLower(name), "sn-") {
-		return name, nil
+	if time.Since(h.cfg.Upstream.CatalogAge()) > upstream.CatalogTTL {
+		// 目录过期且刷新失败（或没有可用号）：不在这里误杀，失败交给后续选号。
+		return true, ""
 	}
-	return "", &modelError{Status: http.StatusBadRequest, Code: "model_not_found",
-		Msg: fmt.Sprintf("模型 %s 不在小浣熊目录中；可用模型见 GET /v1/models", name)}
+	return false, fmt.Sprintf("模型 %s 不在小浣熊目录中（可能已下线或改名）；可用模型见 GET /v1/models", id)
 }
 
 // modelError 是模型解析错误（带 HTTP 状态）。
@@ -832,7 +866,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		tr.model = req.Model
 		tr.stream = req.Stream
 	}
-	model, err := h.resolveModel(req.Model)
+	model, err := h.resolveModel(r.Context(), req.Model)
 	if err != nil {
 		var me *modelError
 		if errors.As(err, &me) {
@@ -1351,6 +1385,8 @@ func errorResponse(err error, kind pool.ErrKind, counts pool.Counts) (int, strin
 				status = http.StatusBadRequest
 			}
 			return status, "upstream_rejected", "上游拒绝了本次请求（参数不合法）"
+		case upstream.ErrModelMissing:
+			return http.StatusBadRequest, "model_not_found", "请求的模型不存在或已下线；可用模型见 GET /v1/models"
 		default:
 			return http.StatusBadGateway, "upstream_error", "上游返回错误，请稍后重试"
 		}

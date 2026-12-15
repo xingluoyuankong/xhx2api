@@ -7,10 +7,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/rsfree/xhx2api/internal/auth"
+	"github.com/rsfree/xhx2api/internal/pool"
 	"github.com/rsfree/xhx2api/internal/reqlog"
 	"github.com/rsfree/xhx2api/internal/upstream"
 )
@@ -318,5 +320,62 @@ func TestPasswordStatusNever401(t *testing.T) {
 		if got == http.StatusUnauthorized {
 			t.Fatalf("%v 不能映射成 401", tc.err)
 		}
+	}
+}
+
+// TestModelsRefreshReportsDiff 守卫面板「从上游刷新」返回新增/移除（前端 toast 用）。
+func TestModelsRefreshReportsDiff(t *testing.T) {
+	var round atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if round.Load() == 0 {
+			_, _ = w.Write([]byte(`{"code":0,"data":{"categories":[{"type":"对话","models":[
+				{"name":"model-a","visible":true},{"name":"model-b","visible":true}
+			]}]}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"code":0,"data":{"categories":[{"type":"对话","models":[
+			{"name":"model-b","visible":true},{"name":"model-c","visible":true}
+		]}]}}`))
+	}))
+	defer srv.Close()
+	up := upstream.New()
+	up.SetAgentHosts(srv.URL+"/api/web/llm/v2", srv.URL+"/api/web/auth/v1")
+	a := &auth.Auth{Data: auth.Data{UID: "1", AccessToken: "t", ExpiresAt: time.Now().Add(time.Hour).UnixMilli()}}
+	pl := pool.New(pool.Config{})
+	pl.Add(a)
+	p := New(Config{Pool: pl, Upstream: up, DefaultModel: "model-a"})
+
+	call := func() map[string]any {
+		rec := httptest.NewRecorder()
+		p.modelsRefresh(rec, httptest.NewRequest(http.MethodPost, "/panel/api/models/refresh", nil))
+		if rec.Code != 200 {
+			t.Fatalf("HTTP %d: %s", rec.Code, rec.Body.String())
+		}
+		var out map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatalf("解析响应: %v", err)
+		}
+		return out
+	}
+	first := call()
+	if first["count"].(float64) != 2 {
+		t.Fatalf("首次刷新 count = %v", first["count"])
+	}
+	if added, _ := first["added"].([]any); len(added) != 0 {
+		t.Fatalf("首次拉取不算 diff（避免把兜底项当移除）: %v", first)
+	}
+	round.Store(1)
+	second := call()
+	if second["count"].(float64) != 2 {
+		t.Fatalf("第二次刷新 count = %v", second["count"])
+	}
+	added, _ := second["added"].([]any)
+	removed, _ := second["removed"].([]any)
+	if len(added) != 1 || added[0] != "model-c" {
+		t.Fatalf("added = %v", added)
+	}
+	if len(removed) != 1 || removed[0] != "model-a" {
+		t.Fatalf("removed = %v", removed)
 	}
 }

@@ -116,6 +116,7 @@ const (
 	ErrBusy                         // 上游排队 → 换号不罚号
 	ErrReasoningLoop                // 思考链复读 → 中断且不罚号
 	ErrGateway                      // 502/504 → 不罚号不换号
+	ErrModelMissing                 // 请求的模型不存在/已下线 → 不罚号不换号，4xx
 )
 
 // String 供日志与面板展示。
@@ -141,6 +142,8 @@ func (k ErrKind) String() string {
 		return "reasoning_loop"
 	case ErrGateway:
 		return "gateway"
+	case ErrModelMissing:
+		return "model_missing"
 	default:
 		return "none"
 	}
@@ -149,7 +152,7 @@ func (k ErrKind) String() string {
 // Minor 报告这类错误是否「轻」：换号重试有意义，但不该惩罚账号。
 func (k ErrKind) Minor() bool {
 	switch k {
-	case ErrBusy, ErrReasoningLoop, ErrGateway, ErrClient, ErrNone:
+	case ErrBusy, ErrReasoningLoop, ErrGateway, ErrClient, ErrNone, ErrModelMissing:
 		return true
 	}
 	return false
@@ -279,6 +282,23 @@ func paramErrorSignal(lower string) bool {
 	return false
 }
 
+// modelMissingSignal 文案里是否在说「客户端点名的模型不存在 / 已下线」。
+//
+// 这类 404 是请求本身的问题，不是账号故障：按 ErrNotFound 处理会短冷却并换号
+// 重打（2026-12-15 线上：上游下线 sn-kimi-k3 后，一个旧模型名连罚 3 个号、
+// 换了 3 次号最终回 502）。单独归 ErrModelMissing：不罚号、不换号、公开响应 4xx。
+func modelMissingSignal(lower string) bool {
+	for _, s := range []string{
+		"model not found", "model_not_found", "model does not exist", "unknown model",
+		"no such model", "模型不存在", "模型未找到", "模型已下线",
+	} {
+		if strings.Contains(lower, s) {
+			return true
+		}
+	}
+	return false
+}
+
 // Classify 按 HTTP 状态与正文判定错误类别。
 func Classify(status int, body string) ErrKind {
 	lower := strings.ToLower(body)
@@ -292,6 +312,9 @@ func Classify(status int, body string) ErrKind {
 	// 就会把它记成 server，一次参数错误就把好号熔断。
 	if status >= 400 && paramErrorSignal(lower) {
 		return ErrClient
+	}
+	if status >= 400 && modelMissingSignal(lower) {
+		return ErrModelMissing
 	}
 	switch {
 	// 认证类先判：403 也可能只是权限问题，落到下面的额度文案会白白封号。
@@ -387,6 +410,11 @@ type Client struct {
 	catalog     []ModelInfo
 	catAt       time.Time
 	catalogFile string // 目录持久化缓存路径（空 = 不落盘）
+	// catFetchMu 串行化所有目录拉取（/v1/models、面板按钮、未知模型探测、
+	// 后台刷新可能同时触发）。catFailAt 记录上一次按需刷新失败的时刻，
+	// 避免目录接口故障时每个未知模型请求都去重试上游（零值 = 未失败）。
+	catFetchMu sync.Mutex
+	catFailAt  time.Time
 
 	// 续期单飞：同一份 refresh_token 并发只打一次上游。上游每次续期都轮换，
 	// 两个并发请求带着同一张旧票去换，后到的那次会把先到的票顶掉。

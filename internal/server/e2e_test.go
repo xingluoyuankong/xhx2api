@@ -63,6 +63,8 @@ type testEnv struct {
 	editFileCount   int
 	// reqLog 是请求账本：断言「用量缺失」这类只体现在记账里的行为。
 	reqLog *reqlog.Recorder
+	// catalogOverride 让单个测试替换假上游的模型目录响应（返回 true 表示已写响应）。
+	catalogOverride func(http.ResponseWriter, *http.Request) bool
 }
 
 // setupEnv 建测试装置。fakeHandler 同时处理 chat 的 v2 与 v1 路径
@@ -89,6 +91,9 @@ func setupEnvWith(t *testing.T, fakeHandler http.HandlerFunc, extra func(*http.S
 	mux.HandleFunc("/api/web/llm/v2/chat/completions", handleChat)
 	mux.HandleFunc("/api/web/llm/v1/chat/completions", handleChat)
 	mux.HandleFunc("/api/web/llm/v2/model_catalog", func(w http.ResponseWriter, r *http.Request) {
+		if env.catalogOverride != nil && env.catalogOverride(w, r) {
+			return
+		}
 		writeJSON(w, 200, map[string]any{"code": 0, "data": map[string]any{"categories": []any{
 			map[string]any{"type": "对话", "models": []any{
 				map[string]any{"name": "raccoon-8c4485", "description": "Raccoon Chat", "visible": true,
@@ -999,10 +1004,10 @@ func TestAliasHotReloadTakesEffect(t *testing.T) {
 
 // TestModelsListsModelRedirects 守卫模型重定向 / 别名在 /v1/models 可见。
 //
-// 上游 id 常带 sn- 这类非标准前缀（如 sn-deepseek-v4-1-flash-1017），客户端靠
-// /v1/models 发现模型；以前别名只在 resolveModel 里生效、不进列表，客户端下拉
-// 里只有 sn-* 或干脆看不到，只能手填。现在别名要列出并带 alias_of 指回上游 id，
-// 能力/上下文从目标目录项继承；与目录同名的别名不重复列，隐藏项不列。
+// 上游 id 常带 sn- 这类非标准前缀，客户端靠 /v1/models 发现模型；别名要列出
+// 并带 alias_of 指回上游 id，能力/上下文从目标目录项继承；与目录同名的别名
+// 不重复列，隐藏项不列。目标不在上游目录里的别名（上游已下线/改名的死链，
+// 如 sn-kimi-k3 下线后仍指向它的 kimi-k3）不再列出，避免客户端选中必失败项。
 func TestModelsListsModelRedirects(t *testing.T) {
 	env := setupEnv(t, sseChat("sn-deepseek-v4-1-flash-1017", "ok"), "1001")
 	if _, err := env.upstream.RefreshModels(context.Background(), env.pool.FirstAvailable(), true); err != nil {
@@ -1010,12 +1015,13 @@ func TestModelsListsModelRedirects(t *testing.T) {
 	}
 	snap := env.handler.cfg.Live.Load()
 	snap.Aliases = map[string]string{
-		"deepseek-v4-1-flash-1017": "sn-deepseek-v4-1-flash-1017",
-		"deepseek-flash":           "sn-deepseek-v4-1-flash-1017",
+		"deepseek-v4-1-flash-1017": "raccoon-chat-ml-5-5",
+		"deepseek-flash":           "raccoon-chat-ml-5-5",
 		"vision-alias":             "raccoon-chat-ml-5-5",
 		"raccoon-8c4485":           "raccoon-chat-ml-5-5", // 与目录同名：不重复列
 		"hidden-alias":             "raccoon-8c4485",
 		"secret-alias":             "raccoon-hidden", // 目标在隐藏名单里
+		"gone-alias":               "sn-kimi-k3",     // 目标已不在目录：死链不列
 	}
 	snap.HiddenModels = []string{"hidden-alias", "raccoon-hidden"}
 	env.handler.cfg.Live.Store(snap)
@@ -1050,11 +1056,11 @@ func TestModelsListsModelRedirects(t *testing.T) {
 		if m == nil {
 			t.Fatalf("/v1/models 缺少重定向名 %s: %v", want, keysOf(byID))
 		}
-		if m["alias_of"] != "sn-deepseek-v4-1-flash-1017" {
+		if m["alias_of"] != "raccoon-chat-ml-5-5" {
 			t.Fatalf("%s 的 alias_of = %v", want, m["alias_of"])
 		}
-		if m["name"] != "sn-deepseek-v4-1-flash-1017" {
-			t.Fatalf("目标不在目录时 name 应回退为目标 id: %v", m["name"])
+		if m["name"] != "Raccoon ML" {
+			t.Fatalf("目标在目录时 name 应继承目录名: %v", m["name"])
 		}
 	}
 	vis := byID["vision-alias"]
@@ -1075,6 +1081,9 @@ func TestModelsListsModelRedirects(t *testing.T) {
 	}
 	if byID["secret-alias"] != nil {
 		t.Fatal("目标在隐藏名单里的别名不该列出")
+	}
+	if byID["gone-alias"] != nil {
+		t.Fatal("目标不在上游目录的别名不该列出（上游下线模型后不能继续广告死重定向）")
 	}
 }
 
@@ -1146,6 +1155,132 @@ func TestUnknownModelRejected(t *testing.T) {
 	}
 	if env.chatHits.Load() != 0 {
 		t.Fatal("未知模型不该打到上游")
+	}
+}
+
+// TestUnknownUpstreamModelTriggersOnlineRefresh：目录过期（这里是进程从磁盘恢复
+// 旧目录的场景）时点名一个目录里没有的 sn-* 模型，先触发一次限流在线刷新；
+// 上游刚新增的模型刷新后就能直接调用，不用重启网关。
+func TestUnknownUpstreamModelTriggersOnlineRefresh(t *testing.T) {
+	var catalogCalls atomic.Int64
+	var gotModel atomic.Value
+	env := setupEnv(t, func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var body struct {
+			Model string `json:"model"`
+		}
+		_ = json.Unmarshal(raw, &body)
+		gotModel.Store(body.Model)
+		r.Body = io.NopCloser(bytes.NewReader(raw))
+		sseChat(body.Model, "ok")(w, r)
+	}, "1001")
+	env.catalogOverride = func(w http.ResponseWriter, r *http.Request) bool {
+		catalogCalls.Add(1)
+		writeJSON(w, 200, map[string]any{"code": 0, "data": map[string]any{"categories": []any{
+			map[string]any{"type": "对话", "models": []any{
+				map[string]any{"name": "raccoon-8c4485", "visible": true, "context_window": 1000, "max_tokens": 100},
+				map[string]any{"name": "sn-brand-new", "visible": true, "context_window": 1000, "max_tokens": 100},
+			}},
+		}}})
+		return true
+	}
+	// SetCatalog 模拟「从磁盘恢复了旧目录」：catAt 被设为 11 分钟前 → 过期。
+	env.upstream.SetCatalog([]upstream.ModelInfo{
+		{ID: "raccoon-8c4485", Visible: true},
+		{ID: "sn-old", Visible: true},
+	})
+	resp := env.post(t, "/v1/chat/completions", map[string]any{
+		"model": "sn-brand-new", "messages": []any{map[string]any{"role": "user", "content": "hi"}},
+	})
+	if resp.StatusCode != 200 {
+		raw, _ := io.ReadAll(resp.Body)
+		t.Fatalf("HTTP %d: %s", resp.StatusCode, raw)
+	}
+	if got := gotModel.Load(); got != "sn-brand-new" {
+		t.Fatalf("上游收到 model = %v", got)
+	}
+	if catalogCalls.Load() != 1 {
+		t.Fatalf("应触发 1 次在线刷新，实际 %d", catalogCalls.Load())
+	}
+}
+
+// TestRemovedModelRejectedWithoutTouchingUpstream：上游已下线的模型名不能放进
+// 请求链路（以前 sn- 前缀放行 → 上游 404 → not_found 罚号换号 → 502）。
+func TestRemovedModelRejectedWithoutTouchingUpstream(t *testing.T) {
+	env := setupEnv(t, sseChat("raccoon-8c4485", "x"), "1001")
+	if _, err := env.upstream.RefreshModels(context.Background(), env.pool.FirstAvailable(), true); err != nil {
+		t.Fatal(err)
+	}
+	resp := env.post(t, "/v1/chat/completions", map[string]any{
+		"model": "sn-kimi-k3", "messages": []any{map[string]any{"role": "user", "content": "hi"}},
+	})
+	if resp.StatusCode != 400 {
+		raw, _ := io.ReadAll(resp.Body)
+		t.Fatalf("已下线模型应 400，得到 %d: %s", resp.StatusCode, raw)
+	}
+	obj := readJSON(t, resp)
+	if errObj, _ := obj["error"].(map[string]any); errObj["code"] != "model_not_found" {
+		t.Fatalf("error.code 应为 model_not_found: %v", obj)
+	}
+	if env.chatHits.Load() != 0 {
+		t.Fatalf("已下线模型不该打到上游（chatHits=%d）", env.chatHits.Load())
+	}
+	if c := env.pool.Counts(); c.Cooling != 0 {
+		t.Fatalf("不该冷却账号: %+v", c)
+	}
+}
+
+// TestUpstreamModelMissingIsNotAnAccountFault：即使绕过目录预检打到上游
+// 404 model not found，也按 model_missing 处理：不换号、不冷却、不回 502。
+func TestUpstreamModelMissingIsNotAnAccountFault(t *testing.T) {
+	env := setupEnv(t, func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": map[string]any{"message": "model not found"}})
+	}, "1001", "1002", "1003")
+	// 不加载目录（兜底单条）：resolveModel 放行 sn-old，确保请求真的走到上游。
+	resp := env.post(t, "/v1/chat/completions", map[string]any{
+		"model": "sn-old", "messages": []any{map[string]any{"role": "user", "content": "hi"}},
+	})
+	if resp.StatusCode != http.StatusBadRequest {
+		raw, _ := io.ReadAll(resp.Body)
+		t.Fatalf("上游 model not found 应回 400，得到 %d: %s", resp.StatusCode, raw)
+	}
+	obj := readJSON(t, resp)
+	if errObj, _ := obj["error"].(map[string]any); errObj["code"] != "model_not_found" {
+		t.Fatalf("error.code 应为 model_not_found: %v", obj)
+	}
+	if env.chatHits.Load() != 1 {
+		t.Fatalf("model_missing 不该换号重试（chatHits=%d）", env.chatHits.Load())
+	}
+	if c := env.pool.Counts(); c.Cooling != 0 {
+		t.Fatalf("不该冷却账号: %+v", c)
+	}
+}
+
+// TestDanglingAliasUpstream404ReturnsModelNotFound：重定向目标已被上游下线时，
+// 上游 404 model not found 走 model_missing（400 + model_not_found），不再 502。
+func TestDanglingAliasUpstream404ReturnsModelNotFound(t *testing.T) {
+	env := setupEnv(t, func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusNotFound, map[string]any{"message": "model not found"})
+	}, "1001", "1002")
+	snap := env.handler.cfg.Live.Load()
+	snap.Aliases = map[string]string{"kimi-k3": "sn-kimi-k3"}
+	env.handler.cfg.Live.Store(snap)
+	resp := env.post(t, "/v1/chat/completions", map[string]any{
+		"model": "kimi-k3", "messages": []any{map[string]any{"role": "user", "content": "hi"}},
+	})
+	if resp.StatusCode != http.StatusBadRequest {
+		raw, _ := io.ReadAll(resp.Body)
+		t.Fatalf("死别名目标应回 400，得到 %d: %s", resp.StatusCode, raw)
+	}
+	obj := readJSON(t, resp)
+	if errObj, _ := obj["error"].(map[string]any); errObj["code"] != "model_not_found" {
+		t.Fatalf("error.code 应为 model_not_found: %v", obj)
+	}
+	if env.chatHits.Load() != 1 {
+		t.Fatalf("不该换号重试（chatHits=%d）", env.chatHits.Load())
+	}
+	if c := env.pool.Counts(); c.Cooling != 0 {
+		t.Fatalf("不该冷却账号: %+v", c)
 	}
 }
 

@@ -67,7 +67,7 @@ func TestDefaults(t *testing.T) {
 	if cfg.Listen != "0.0.0.0:7867" {
 		t.Fatalf("默认监听 = %q", cfg.Listen)
 	}
-	if cfg.DefaultModel != "raccoon-8c4485" {
+	if cfg.DefaultModel != "raccoon-090dd3" {
 		t.Fatalf("默认模型 = %q", cfg.DefaultModel)
 	}
 	if len(cfg.Schedule.CheckinHours) != 1 || cfg.Schedule.CheckinHours[0] != 9 {
@@ -85,7 +85,7 @@ func TestDefaults(t *testing.T) {
 		t.Fatalf("默认续期窗口 = %d 秒", cfg.Server.RefreshSkewSeconds)
 	}
 	// 别名表要能让 gpt-4o 落到上游模型。
-	if cfg.Aliases["gpt-4o"] != "raccoon-chat-ml-5-5" {
+	if cfg.Aliases["gpt-4o"] != "raccoon-090dd3" {
 		t.Fatalf("别名表不对: %v", cfg.Aliases)
 	}
 	// 会话粘性默认关闭：它是风控开关，模型目录缓存本来就跨账号共享。

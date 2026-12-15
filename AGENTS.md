@@ -78,6 +78,33 @@ tag 与 `latest`（默认分支）。
   上游 id 挂 `#mdModelIds` datalist 从目录自动补全；保存走 `POST /panel/api/config` 合并语义
   只提交 `models.redirect`，保存后重拉 `/panel/api/models` 刷新别名标签）。
 
+## 模型目录与模型名（2026-12-15）
+
+- 官方桌面端模型目录接口就是 `GET /api/web/llm/v2/model_catalog`（抓包/asar：登录后、切换模型
+  作用域、每小时自动拉；当前模型被下线会自动换目录默认模型）。网关目录缓存同样按
+  `upstream.CatalogTTL`（10 分钟）保鲜：`main.go` 的 `startCatalogRefresher` 启动即刷 + 定时刷
+  （增删记 `[models] 目录已刷新` 日志），`/v1/models` 过期时**同步**刷新再返回（以前是后台刷、
+  当次给旧表），`POST /panel/api/models/refresh` 返回 `added`/`removed`/`refreshed_at`。
+- 请求点名目录里没有的 `sn-*`/`raccoon-*`：`Handler.modelAvailable` 先调
+  `upstream.RefreshModelsThrottled`（30s 窗口、串行单飞、失败也节流）在线刷新一次；刷新后仍在
+  新鲜目录里查不到就 400 `model_not_found`。上游**下线/改名模型**后旧 id 不再放进请求链路
+  （以前 sn- 前缀放行 → 上游 404 → `not_found` 冷却换号 3 次 → 502，2026-12-15 线上
+  sn-kimi-k3 实测）；目录过期且刷新失败时仍保留旧放行行为，避免目录接口故障误杀新模型。
+- 上游 404 `model not found` 单独归 `upstream.ErrModelMissing`（`model_missing`）：不罚号、
+  不换号、公开 400 `model_not_found`（重定向目标不按目录校验——允许指向目录未列但可用的 id，
+  死目标靠这条兜底）；`pool.applyPenaltyLocked` 的 `model_missing` 分支直接 return。
+  分类测试在 `upstream_test.go` 的 `TestClassify`。
+- `/v1/models` **不列目标不在当前目录的别名**（`CatalogAge` 非零即目录已加载）：上游下线后遗留
+  的死重定向不再广告给客户端；显式调用别名仍可用（见上条兜底）。面板模型页仍把这些目标列成
+  「目录外」行并提示已下线风险；默认模型不在目录时 `mdNote` 标红提示。
+- 生产 `conf/` 目录必须归容器用户 `10001:10001` 所有：只 chown 单文件不够，面板保存要写
+  `config.json.tmp` 再 rename，目录不可写会报 `open /app/conf/config.json.tmp: permission denied`
+  （2026-12-15 ips-3 实测，已 `chown 10001:10001 /opt/xhx2api/conf`）。
+- 默认配置（`cmd/server/config.go` 的 `defaults()` / `config.example.json`）与 ips-3 生产配置已
+  对齐当前目录：`default_model=raccoon-090dd3`，`gpt-*`/`claude-*`/`o3`/`o4-mini` 别名打向
+  `raccoon-090dd3`，`kimi-k3 → sn-kimi-k3-1-pro`（旧 `raccoon-8c4485` / `raccoon-chat-ml-5-5` /
+  `sn-kimi-k3` 已不在上游目录）。
+
 ## 上游实测记录（改代码前先读）
 
 2026-10-26 用真实账号（uid 7772869）跑 `cmd/livecheck` 得出的结论，

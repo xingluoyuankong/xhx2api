@@ -21,6 +21,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sort"
 	"strings"
 	"syscall"
 	"time"
@@ -287,6 +288,7 @@ func main() {
 	go sch.Run(ctx)
 	// 无条件启动：开关在循环内部判，面板改开关才能热生效。
 	go sch.StartBalanceRefresh(ctx)
+	go startCatalogRefresher(ctx, p, up)
 
 	srv := &http.Server{
 		Addr:              cfg.Listen,
@@ -313,6 +315,75 @@ func main() {
 		log.Fatalf("HTTP 服务异常退出: %v", err)
 	}
 	log.Printf("已退出")
+}
+
+// startCatalogRefresher 后台周期刷新模型目录。
+//
+// 官方桌面端在启动、切换账号作用域与每小时都会拉一次 /model_catalog，
+// 发现当前模型被下线还会自动换新的默认模型；网关此前只在 /v1/models 被
+// 访问且目录过期时懒刷新（还只是后台刷、当次返回旧表），没人拉 /v1/models
+// 时目录能旧一整天（2026-12-15 线上：上游把 sn-kimi-k3 换成了
+// sn-kimi-k3-1-pro，网关目录还是旧表，客户端继续点名旧 id）。
+//
+// 启动先刷一次（与源码内的持久化缓存做 diff），之后每 CatalogTTL 刷一次；
+// 目录增删记日志，面板与 /v1/models 始终跟上游对齐。
+func startCatalogRefresher(ctx context.Context, p *pool.Pool, up *upstream.Client) {
+	last := catalogIDSet(up.Catalog())
+	hadCatalog := !up.CatalogAge().IsZero()
+	refresh := func() {
+		a := p.FirstAvailable()
+		if a == nil {
+			return
+		}
+		rctx, cancel := context.WithTimeout(ctx, 25*time.Second)
+		defer cancel()
+		if _, err := up.RefreshModels(rctx, a, true); err != nil {
+			log.Printf("WARN: [models] 后台刷新目录失败: %v", err)
+			return
+		}
+		next := catalogIDSet(up.Catalog())
+		if !hadCatalog {
+			log.Printf("INFO: [models] 已加载上游目录：%d 个模型", len(next))
+			last, hadCatalog = next, true
+			return
+		}
+		var added, removed []string
+		for id := range next {
+			if !last[id] {
+				added = append(added, id)
+			}
+		}
+		for id := range last {
+			if !next[id] {
+				removed = append(removed, id)
+			}
+		}
+		if len(added) > 0 || len(removed) > 0 {
+			sort.Strings(added)
+			sort.Strings(removed)
+			log.Printf("INFO: [models] 目录已刷新：共 %d 个，新增 %v，移除 %v", len(next), added, removed)
+		}
+		last = next
+	}
+	refresh()
+	ticker := time.NewTicker(upstream.CatalogTTL)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			refresh()
+		}
+	}
+}
+
+func catalogIDSet(models []upstream.ModelInfo) map[string]bool {
+	out := make(map[string]bool, len(models))
+	for _, mi := range models {
+		out[mi.ID] = true
+	}
+	return out
 }
 
 // applyHotConfig 把能热改的字段应用到运行中的对象。

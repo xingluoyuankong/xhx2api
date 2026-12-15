@@ -487,6 +487,15 @@ func (p *Panel) modelsRefresh(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusServiceUnavailable, "没有可用账号，无法刷新目录")
 		return
 	}
+	// 刷新前快照：返回新增/移除，面板能直接告诉用户这次在线刷新到底变了什么。
+	// 首次拉取（从未有过真目录）不算 diff，避免拿兜底单条当「被移除」。
+	var before map[string]bool
+	if !p.cfg.Upstream.CatalogAge().IsZero() {
+		before = make(map[string]bool, len(p.cfg.Upstream.Catalog()))
+		for _, mi := range p.cfg.Upstream.Catalog() {
+			before[mi.ID] = true
+		}
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
 	models, err := p.cfg.Upstream.RefreshModels(ctx, a, true)
@@ -494,7 +503,32 @@ func (p *Panel) modelsRefresh(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadGateway, "刷新失败: "+err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "count": len(models)})
+	added := make([]string, 0)
+	removed := make([]string, 0)
+	if before != nil {
+		now := make(map[string]bool, len(models))
+		for _, mi := range models {
+			now[mi.ID] = true
+			if !before[mi.ID] {
+				added = append(added, mi.ID)
+			}
+		}
+		for id := range before {
+			if !now[id] {
+				removed = append(removed, id)
+			}
+		}
+		sort.Strings(added)
+		sort.Strings(removed)
+	}
+	refreshed := ""
+	if age := p.cfg.Upstream.CatalogAge(); !age.IsZero() {
+		refreshed = age.Format(time.RFC3339)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok": true, "count": len(models), "added": added, "removed": removed,
+		"refreshed_at": refreshed,
+	})
 }
 
 // ---------------------------------------------------------------------------

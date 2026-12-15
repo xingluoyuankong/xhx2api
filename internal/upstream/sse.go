@@ -206,6 +206,9 @@ func classifyErrorText(raw string) ErrKind {
 	if riskLockSignal(lower) {
 		return ErrRiskLock
 	}
+	if modelMissingSignal(lower) {
+		return ErrModelMissing
+	}
 	if queueUnavailable(raw) {
 		return ErrBusy
 	}
@@ -240,6 +243,8 @@ func messageOf(kind ErrKind) string {
 		return "上游模型排队中（模型暂不可服务）：这不是登录态或额度问题"
 	case ErrServer:
 		return "上游服务异常"
+	case ErrModelMissing:
+		return "请求的模型不存在或已下线"
 	}
 	return "上游拒绝了本次请求"
 }
