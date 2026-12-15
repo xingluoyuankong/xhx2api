@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -80,6 +81,26 @@ type Config struct {
 			// 全局启用会让其余账号的聊天也一起断，而聊天本来直连是好的。
 			Scope string `json:"scope"`
 		} `json:"proxy"`
+
+		// Egress 是「按账号绑定本机公网 IP 出网」的本地多 IP 出口。
+		//
+		// 对齐 ips 出口机（ips-1..4）上 todayai2api 的 egress.mode=local：
+		// 每个账号固定绑一个本机公网 IP（net.Dialer.LocalAddr），账号按最少
+		// 负载均匀铺到 IP 池里。容器必须 network_mode: host 才看得到宿主机
+		// 的公网 IP（bridge 网络下容器里只有 veth，绑源地址必然失败）。
+		//
+		// 与 proxy 的关系：egress.mode=local 生效时**优先于 proxy**且不分
+		// 作用域（所有带账号的出站都走绑定 IP）——一个请求只能从一个源地址
+		// 出去，两种出口同时配置没有意义。
+		Egress struct {
+			// Mode："local" 启用；空 / "off" 关闭。
+			Mode string `json:"mode"`
+			// LocalIPs 本机公网 IP 池（一行一个）。写错 IP 会让拨号直接失败，
+			// 所以 validate 会逐项校验合法性。
+			LocalIPs []string `json:"local_ips"`
+			// IdentitySource 账号身份来源（目前只支持 uid，省略即 uid）。
+			IdentitySource string `json:"identity_source"`
+		} `json:"egress"`
 	} `json:"upstream"`
 
 	Cooldown struct {
@@ -650,6 +671,9 @@ func applyDefaults(c *Config) {
 	if strings.TrimSpace(c.Upstream.Proxy.Scope) == "" {
 		c.Upstream.Proxy.Scope = "points"
 	}
+	if strings.TrimSpace(c.Upstream.Egress.IdentitySource) == "" {
+		c.Upstream.Egress.IdentitySource = "uid"
+	}
 	if c.Cooldown.PlanCredit == "" {
 		c.Cooldown.PlanCredit = d.Cooldown.PlanCredit
 	}
@@ -762,6 +786,20 @@ func (c *Config) validate() error {
 	}
 	if c.Images.URLFetchTimeoutSeconds < 0 {
 		return fmt.Errorf("images.url_fetch_timeout_seconds 不能为负（0 = 默认 30 秒）")
+	}
+	switch strings.ToLower(strings.TrimSpace(c.Upstream.Egress.Mode)) {
+	case "", "off", "local":
+	default:
+		return fmt.Errorf(`upstream.egress.mode 只能是 "local" 或 "off"（当前 %q）`, c.Upstream.Egress.Mode)
+	}
+	for _, raw := range c.Upstream.Egress.LocalIPs {
+		addr := strings.TrimSpace(raw)
+		if addr == "" {
+			continue
+		}
+		if ip := net.ParseIP(addr); ip == nil || ip.To4() == nil {
+			return fmt.Errorf("upstream.egress.local_ips 含非法 IPv4 地址：%q", raw)
+		}
 	}
 
 	if !strings.Contains(c.Listen, ":") {

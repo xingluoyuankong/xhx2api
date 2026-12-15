@@ -385,6 +385,10 @@ type Client struct {
 	// proxy 是「按账号粘性出口」的 SOCKS5 代理池。永远非 nil，未启用时
 	// usable() 为 false，clientFor 直接回落到上面的共享 client。
 	proxy *proxyManager
+	// egress 是「按账号绑定本机公网 IP」的本地出口（对齐 ips 出口机的
+	// egress.mode=local）。永远非 nil；生效时优先于 proxy：一个请求只能从
+	// 一个源地址出去，两种出口同时配置没有意义。
+	egress *localEgress
 	// shortTimeout 是短请求的总超时。共享 client 上有一份（HTTP.Timeout），
 	// 按账号的 client 是临时造的，得单独记一份。
 	shortTimeout time.Duration
@@ -413,6 +417,7 @@ func New() *Client {
 		headerTimeout: 120 * time.Second,
 		shortTimeout:  120 * time.Second,
 		proxy:         newProxyManager(),
+		egress:        newLocalEgress(),
 		llm:           LLMBase,
 		auth:          AuthBase,
 		points:        PointsBase,
@@ -667,7 +672,7 @@ func (c *Client) timeouts() (short, header time.Duration) {
 // 带账号 ⇒ 出口恒定）。否则回落到共享 client——即代理未启用时行为与改造前
 // 完全一致，这也是所有既有测试的前提。
 func (c *Client) clientFor(ctx context.Context, kind clientKind, rawURL string) *http.Client {
-	if uid := accountUID(ctx); uid != "" && c.proxy.usableFor(uid, rawURL) {
+	if uid := accountUID(ctx); uid != "" {
 		short, header := c.timeouts()
 		total := short
 		if kind == kindImage {
@@ -676,13 +681,23 @@ func (c *Client) clientFor(ctx context.Context, kind clientKind, rawURL string) 
 		if kind == kindStream {
 			total = 0 // 流式不设总超时，靠流内空闲看门狗
 		}
-		cl, err := c.proxy.clientFor(uid, header, total)
-		if err == nil {
-			return cl
+		// 本地多 IP 出口优先：账号固定在某个本机 IP 上出网，不分作用域
+		// （与 todayai2api 的 egress.mode=local 一致，所有出站都带账号身份）。
+		if c.egress.usable() {
+			cl, err := c.egress.clientFor(uid, header, total)
+			if err == nil {
+				return cl
+			}
+			log.Printf("[egress] 账号 %s 本地出口客户端不可用，回落到直连：%v", uid, err)
+		} else if c.proxy.usableFor(uid, rawURL) {
+			cl, err := c.proxy.clientFor(uid, header, total)
+			if err == nil {
+				return cl
+			}
+			// 建不出代理客户端时回落到直连而不是直接失败：直连至少可能还能用，
+			// 直接回错会让一次配置笔误变成全站不可用。
+			log.Printf("[proxy] 账号 %s 代理客户端不可用，回落到直连：%v", uid, err)
 		}
-		// 建不出代理客户端时回落到直连而不是直接失败：直连至少可能还能用，
-		// 直接回错会让一次配置笔误变成全站不可用。
-		log.Printf("[proxy] 账号 %s 代理客户端不可用，回落到直连：%v", uid, err)
 	}
 	switch kind {
 	case kindStream:
@@ -733,8 +748,8 @@ func (c *Client) do(req *http.Request) (*apiResponse, error) {
 			// 建隧道），而这些账号直连本来是好的。如果这里直接失败，等于
 			// 「引入代理反而把可用性做没了」——比不加代理更糟。
 			if direct, rerr := c.retryDirect(req); rerr == nil {
-				log.Printf("[proxy] 账号=%s 出口不可用，已回落直连 %s %s",
-					accountUID(req.Context()), req.Method, req.URL.Path)
+				log.Printf("[%s] 账号=%s 出口不可用，已回落直连 %s %s",
+					c.linkTag(), accountUID(req.Context()), req.Method, req.URL.Path)
 				resp, err = direct, nil
 			}
 		}
@@ -1123,8 +1138,8 @@ func (c *Client) chatStreamAt(ctx context.Context, a *auth.Auth, url string, bod
 			c.logProxiedFailure(reqCtx, req.Method, req.URL.Path, 0)
 			// 同 do()：出口不通就直连重试，别让一次代理故障变成聊天不可用。
 			if direct, rerr := c.retryDirect(req); rerr == nil {
-				log.Printf("[proxy] 账号=%s 出口不可用，已回落直连 %s %s",
-					a.UID, req.Method, req.URL.Path)
+				log.Printf("[%s] 账号=%s 出口不可用，已回落直连 %s %s",
+					c.linkTag(), a.UID, req.Method, req.URL.Path)
 				resp = direct
 				err = nil
 			} else {

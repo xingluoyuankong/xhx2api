@@ -139,6 +139,12 @@ type Pool struct {
 
 	dirtyMu sync.Mutex
 	dirty   bool
+
+	// hookMu/onChange 是账号集合变化回调（Add/Remove/SyncToDir 之后、池锁外调用）。
+	// 用途：本地多 IP 出口要按最新账号集合分配 IP，不然新号拿不到出口（或落在
+	// 已经删除的号占过的槽上）。hookMu 把通知串行化，避免并发变更的回调乱序。
+	hookMu   sync.RWMutex
+	onChange func([]string)
 }
 
 // New 建池。
@@ -208,11 +214,37 @@ func (p *Pool) Configure(fn func(*Config)) {
 	p.cfg = normalizeConfig(p.cfg)
 }
 
+// SetChangeHook 注册账号集合变化回调（形参是变化后的全部 uid 快照）。
+//
+// 回调在池锁外执行，但被 hookMu 串行化：两次并发变更若以相反顺序到达回调，
+// 较旧的 uid 列表后到会把新账号刚拿到的出口绑定抹掉。
+func (p *Pool) SetChangeHook(fn func([]string)) {
+	p.hookMu.Lock()
+	p.onChange = fn
+	p.hookMu.Unlock()
+}
+
+func (p *Pool) notifyChange() {
+	p.hookMu.Lock()
+	defer p.hookMu.Unlock()
+	if p.onChange == nil {
+		return
+	}
+	p.onChange(p.UIDs())
+}
+
 // SyncToDir 与 auths 目录对齐：新账号加入、已删除文件账号剔除（状态保留）。
 //
 // 状态保留是刻意的：用户把账号文件挪走再挪回来，冷却/统计不该重置——
 // 否则「摘出去避风头再放回」就成了绕过冷却的后门。
 func (p *Pool) SyncToDir(auths []*auth.Auth) (added, removed int) {
+	added, removed = p.syncToDir(auths)
+	p.notifyChange()
+	return added, removed
+}
+
+// syncToDir 是 SyncToDir 的实现（池锁内完成；回调由外层在锁外触发）。
+func (p *Pool) syncToDir(auths []*auth.Auth) (added, removed int) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	seen := map[string]bool{}
@@ -257,8 +289,15 @@ func (p *Pool) SyncToDir(auths []*auth.Auth) (added, removed int) {
 
 // Add 加入一个账号（面板导入成功后调用）。
 func (p *Pool) Add(a *auth.Auth) {
+	if p.add(a) {
+		p.notifyChange()
+	}
+}
+
+// add 是 Add 的实现；返回账号是否实际进入（或刷新了）池子。
+func (p *Pool) add(a *auth.Auth) bool {
 	if a == nil || a.UID == "" {
-		return
+		return false
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -281,10 +320,17 @@ func (p *Pool) Add(a *auth.Auth) {
 		}
 	}
 	p.markDirtyLocked()
+	return true
 }
 
 // Remove 从池里移除账号（不删文件）。
 func (p *Pool) Remove(uid string) {
+	p.remove(uid)
+	p.notifyChange()
+}
+
+// remove 是 Remove 的实现（池锁内完成；回调由外层在锁外触发）。
+func (p *Pool) remove(uid string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	delete(p.auths, uid)

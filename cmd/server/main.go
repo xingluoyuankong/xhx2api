@@ -114,6 +114,12 @@ func main() {
 	}
 	p.SyncToDir(auths) // Restore 可能补了 uid，再对齐一次
 
+	// 本地多 IP 出口（对齐 ips 出口机的 egress.mode=local）：按 uid 把账号均匀
+	// 绑到各本机公网 IP 上。必须放在池就绪之后：分配要看到全部账号。
+	// 之后面板导入/移除账号由 hook 同步绑定，不用重启。
+	up.SetEgress(egressConfigOf(cfg), p.UIDs())
+	p.SetChangeHook(func(uids []string) { up.SyncEgressAccounts(uids) })
+
 	// 打印每个账号的「来源 + 出口 IP」。
 	//
 	// 放在池就绪之后：出口是按账号算的，得先知道有哪些账号。这一步也是
@@ -341,6 +347,7 @@ func applyHotConfig(c *Config, live *livecfg.Holder, p *pool.Pool, up *upstream.
 	})
 	up.SetIdentity(c.Upstream.UserAgent, c.Upstream.ClientVersion)
 	up.SetProxy(proxyConfigOf(c))
+	up.SetEgress(egressConfigOf(c), p.UIDs())
 	// 调度参数也热更新：以前这里完全不碰 scheduler，面板上改签到时点/并发/
 	// 余额周期全部「保存成功但不生效」，要重启才看得出效果——用户以为配置坏了。
 	if sch != nil {
@@ -388,6 +395,17 @@ func proxyConfigOf(c *Config) upstream.ProxyConfig {
 		EgressCheckURL: p.EgressCheckURL,
 		EgressTTL:      time.Duration(p.EgressTTLMinutes) * time.Minute,
 		Scope:          p.Scope,
+	}
+}
+
+// egressConfigOf 把配置映射成本地多 IP 出口参数；绑定落在 state 同目录的 egress.json。
+func egressConfigOf(c *Config) upstream.EgressConfig {
+	e := c.Upstream.Egress
+	return upstream.EgressConfig{
+		Mode:           e.Mode,
+		LocalIPs:       e.LocalIPs,
+		IdentitySource: e.IdentitySource,
+		StateFile:      stateSibling(c.StateFile, "egress.json"),
 	}
 }
 

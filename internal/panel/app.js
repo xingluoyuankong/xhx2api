@@ -1416,6 +1416,8 @@ const CONFIG_SCHEMA = [
     { path: 'upstream.proxy.scope', label: '代理作用域', hint: 'points = 只积分域走代理（推荐）；all = 全部走' },
     { path: 'upstream.proxy.egress_ttl_minutes', label: '出口 IP 缓存（分钟）', type: 'number' },
     { path: 'upstream.proxy.egress_check_url', label: '出口探测地址', hint: '空 = 内置兜底列表' },
+    { path: 'upstream.egress.mode', label: '本机多 IP 出口', type: 'select', options: [['off', '关闭'], ['local', 'local（按账号绑定本机公网 IP）']], hint: '对齐 ips 出口机：按 uid 均匀分到下方 IP 池，用 LocalAddr 绑源地址出网；需 network_mode: host，生效时优先于代理' },
+    { path: 'upstream.egress.local_ips', label: '本机出口 IP 池', type: 'lines', wide: true, hint: '一行一个本机公网 IP（如 ips-3 的 32 个）；按最少负载均匀分配给账号，留空 = 不启用' },
   ] },
   { title: '登录与导入', fields: [
     { path: 'login.enabled', label: '允许浏览器授权', type: 'bool' },

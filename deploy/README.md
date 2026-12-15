@@ -1,8 +1,12 @@
 # 线上部署（1task.cn）
 
-**已上线**：https://xhx2api.1task.cn（ai-prod = 210.121.44.245，`/opt/xhx2api`，
-容器 `ghcr.io/rsfree/xhx2api:sha-<提交>`，端口 `127.0.0.1:39026`）。
-运维手册见 `deploy/ai-prod/README.md`。
+**已上线**：https://xhx2api.1task.cn（ips-3 = 103.207.68.201，`/opt/xhx2api`，
+容器 `ghcr.io/rsfree/xhx2api:sha-<提交>`，host 网络监听 `127.0.0.1:39026`）。
+运维手册见 `deploy/ips-3/README.md`。
+
+> 2026-12-15 从 ai-prod（210.121.44.245）迁到 ips-3：为了按账号对齐本机 32 个
+> 公网 IP 的出口（`upstream.egress.mode=local`）。`deploy/ai-prod/` 是旧部署资产，
+> 仅作回滚参考，ai-prod 实例已下线。
 
 目标形态：`https://xhx2api.1task.cn` → nginx（TLS）→ `127.0.0.1:39026` 容器。
 
@@ -58,17 +62,17 @@ docker compose -f deploy/docker-compose.yml logs -f
 
 ## 3. nginx + 证书
 
-生产（ai-prod）的完整部署资产在 **`deploy/ai-prod/`**，照那个目录走即可：
+生产（ips-3）的完整部署资产在 **`deploy/ips-3/`**，照那个目录走即可：
 
 ```
-deploy/ai-prod/
-├── docker-compose.yml          # 镜像部署（端口只绑 127.0.0.1:39026）
+deploy/ips-3/
+├── docker-compose.yml          # 镜像部署（network_mode: host，监听 127.0.0.1:39026）
 ├── nginx/
 │   ├── xhx2api.1task.cn.conf       # :80，只留 ACME 挑战 + 301
 │   ├── xhx2api.1task.cn-ssl.conf   # :443，include 下面的 .inc
 │   ├── xhx2api-proxy.inc           # 反代参数（SSE 不缓冲 + 长超时）
 │   └── apply-https.sh              # 幂等：DNS 预检 → 签证书 → 投 :443 → 验证矩阵
-└── README.md                   # 运维手册（升级/回滚/备份）
+└── README.md                   # 运维手册（升级/回滚/备份/出口验证）
 ```
 
 ```bash

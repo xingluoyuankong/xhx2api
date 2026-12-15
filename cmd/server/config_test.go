@@ -496,3 +496,50 @@ func TestScheduleDailyClaimAndWinterDefaults(t *testing.T) {
 		t.Fatal("非法小时应被校验拒绝")
 	}
 }
+
+// upstream.egress（本地多 IP 出口）：合法配置能解析、默认 identity_source=uid；
+// 非法 mode / 非法 IP 必须报错——写错的 IP 会让所有出站拨号失败。
+func TestParseConfigEgress(t *testing.T) {
+	raw := []byte(`{
+	  "upstream": {
+	    "egress": {
+	      "mode": "local",
+	      "local_ips": ["38.175.194.7", "38.175.194.11"]
+	    }
+	  }
+	}`)
+	cfg, err := ParseConfig(raw)
+	if err != nil {
+		t.Fatalf("ParseConfig: %v", err)
+	}
+	if cfg.Upstream.Egress.Mode != "local" {
+		t.Fatalf("mode = %q", cfg.Upstream.Egress.Mode)
+	}
+	if len(cfg.Upstream.Egress.LocalIPs) != 2 || cfg.Upstream.Egress.LocalIPs[0] != "38.175.194.7" {
+		t.Fatalf("local_ips = %v", cfg.Upstream.Egress.LocalIPs)
+	}
+	if cfg.Upstream.Egress.IdentitySource != "uid" {
+		t.Fatalf("identity_source 默认应为 uid，实得 %q", cfg.Upstream.Egress.IdentitySource)
+	}
+
+	cfg0, err := ParseConfig([]byte(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg0.Upstream.Egress.Mode != "" {
+		t.Fatalf("未配置时 mode 应为空（off），实得 %q", cfg0.Upstream.Egress.Mode)
+	}
+	if cfg0.Upstream.Egress.IdentitySource != "uid" {
+		t.Fatalf("identity_source 默认应为 uid，实得 %q", cfg0.Upstream.Egress.IdentitySource)
+	}
+
+	if _, err := ParseConfig([]byte(`{"upstream":{"egress":{"mode":"proxy"}}}`)); err == nil {
+		t.Fatal("非法 egress.mode 应报错")
+	}
+	if _, err := ParseConfig([]byte(`{"upstream":{"egress":{"mode":"local","local_ips":["1.2.3"]}}}`)); err == nil {
+		t.Fatal("非法 local_ips 应报错")
+	}
+	if _, err := ParseConfig([]byte(`{"upstream":{"egress":{"mode":"local","local_ips":["::1"]}}}`)); err == nil {
+		t.Fatal("IPv6 不应被当作公网 IPv4 出口")
+	}
+}

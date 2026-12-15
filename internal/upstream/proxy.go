@@ -430,7 +430,7 @@ type proxyDialError struct {
 }
 
 func (e *proxyDialError) Error() string {
-	return fmt.Sprintf("代理出口不可用（账号 %s，目标 %s）：%v", e.uid, e.addr, e.err)
+	return fmt.Sprintf("出口不可用（账号 %s，目标 %s）：%v", e.uid, e.addr, e.err)
 }
 
 func (e *proxyDialError) Unwrap() error { return e.err }
@@ -599,24 +599,60 @@ func (c *Client) SetProxy(cfg ProxyConfig) {
 	c.proxy.configure(cfg)
 }
 
-// ProxyEnabled 报告代理是否生效（配置合法且启用）。
-func (c *Client) ProxyEnabled() bool { return c.proxy.usable() }
+// linkTag 返回出口链路日志前缀：本地多 IP 出口生效时是 egress，否则沿用 proxy。
+func (c *Client) linkTag() string {
+	if c.egress.usable() {
+		return "egress"
+	}
+	return "proxy"
+}
 
-// ProxySource 返回账号实际使用的代理身份（已脱敏，密码不出现在任何输出里）。
-// 未启用代理时返回空串。
-func (c *Client) ProxySource(uid string) string { return c.proxy.sourceOf(uid) }
+// SetEgress 热更新本地多 IP 出口配置，并按当前账号集合对齐绑定。
+func (c *Client) SetEgress(cfg EgressConfig, uids []string) {
+	c.egress.configure(cfg, uids)
+}
 
-// EgressIP 返回账号的出口 IP（带缓存；查不到返回空串）。
+// SyncEgressAccounts 在账号集合变化后同步出口绑定（pool 的变更回调）。
+func (c *Client) SyncEgressAccounts(uids []string) {
+	c.egress.reconcile(uids)
+}
+
+// EgressActive 报告本地多 IP 出口是否生效。
+func (c *Client) EgressActive() bool { return c.egress.usable() }
+
+// ProxyEnabled 报告是否有任一「按账号出口」生效（SOCKS5 代理或本地 IP 绑定）。
+func (c *Client) ProxyEnabled() bool { return c.egress.usable() || c.proxy.usable() }
+
+// ProxySource 返回账号实际使用的出口身份（已脱敏，密码不出现在任何输出里）。
+// 本地出口返回 "local:<ip>"；未启用任何出口时返回空串。
+func (c *Client) ProxySource(uid string) string {
+	if c.egress.usable() {
+		return "local:" + c.egress.ipFor(uid)
+	}
+	return c.proxy.sourceOf(uid)
+}
+
+// EgressIP 返回账号的出口 IP：本地出口直接给出绑定 IP，代理出口带缓存探测。
 func (c *Client) EgressIP(ctx context.Context, uid string) string {
+	if c.egress.usable() {
+		return c.egress.ipFor(uid)
+	}
 	return c.proxy.EgressIP(ctx, uid)
 }
 
 // ProxyRoute 返回一行「来源 + 出口」描述，供日志与面板复用。
 //
-// 来源是「账号 → 代理身份」，出口是实测的公网 IP。两者必须一起看：
+// 来源是「账号 → 出口身份」，出口是实测的公网 IP。两者必须一起看：
 // 同一个出口 IP 配了多个账号用户，等于没分散；出口与预期不符说明
 // 代理把粘性做丢了（很多代理供应商是按用户名hash的，用户名错了就串）。
 func (c *Client) ProxyRoute(ctx context.Context, uid string) string {
+	if c.egress.usable() {
+		ip := c.egress.ipFor(uid)
+		if ip == "" {
+			ip = "?"
+		}
+		return fmt.Sprintf("来源=local:%s 出口=%s", ip, ip)
+	}
 	src := c.proxy.sourceOf(uid)
 	if src == "" {
 		return "来源=直连 出口=本机"
@@ -633,8 +669,12 @@ func (c *Client) ProxyRoute(ctx context.Context, uid string) string {
 // 启动时跑一次：以后任何 403 都能直接对上「是哪个出口被拦」，
 // 不用再猜是凭证还是 IP。并发压到 2，避免自己先把代理打满。
 func (c *Client) LogProxyEgress(ctx context.Context, uids []string) {
-	if !c.proxy.usable() || len(uids) == 0 {
+	if !c.ProxyEnabled() || len(uids) == 0 {
 		return
+	}
+	tag := "proxy"
+	if c.egress.usable() {
+		tag = "egress"
 	}
 	sem := make(chan struct{}, 2)
 	var wg sync.WaitGroup
@@ -651,11 +691,11 @@ func (c *Client) LogProxyEgress(ctx context.Context, uids []string) {
 			case <-ctx.Done():
 				return
 			}
-			ip := c.proxy.EgressIP(ctx, uid)
+			ip := c.EgressIP(ctx, uid)
 			if ip == "" {
 				ip = "?"
 			}
-			log.Printf("[proxy] 账号 %s %s", uid, c.ProxyRoute(ctx, uid))
+			log.Printf("[%s] 账号 %s %s", tag, uid, c.ProxyRoute(ctx, uid))
 		}(uid)
 	}
 	wg.Wait()
@@ -666,7 +706,7 @@ func (c *Client) LogProxyEgress(ctx context.Context, uids []string) {
 // 只记 401/403/429/5xx：这些才可能与「出口被风控」有关。参数类 400 是
 // 调用方的问题，记出口没有信息量，还会把日志刷满（线上 16 条/3 分钟的教训）。
 func (c *Client) logProxiedFailure(ctx context.Context, method, path string, status int) {
-	if !c.proxy.usable() {
+	if !c.ProxyEnabled() {
 		return
 	}
 	uid := accountUID(ctx)
@@ -679,7 +719,12 @@ func (c *Client) logProxiedFailure(ctx context.Context, method, path string, sta
 		return
 	}
 	// 用缓存值，不在错误路径上再去探测出口（那会把一次失败拖成两次超时）。
-	eg := c.proxy.cachedEgress(uid)
+	eg := ""
+	if c.egress.usable() {
+		eg = c.egress.assignOf(uid)
+	} else {
+		eg = c.proxy.cachedEgress(uid)
+	}
 	if eg == "" {
 		eg = "?"
 	}
@@ -689,6 +734,6 @@ func (c *Client) logProxiedFailure(ctx context.Context, method, path string, sta
 	}
 	// 打一行而不是两行：日志里「来源」和「出口」必须能一眼对上同一个请求，
 	// 拆成两行后中间会插进别的账号的输出，grep 时对不齐。
-	log.Printf("[proxy] 账号=%s 来源=%s 出口=%s %s %s -> %s",
-		uid, c.proxy.sourceOf(uid), eg, method, path, st)
+	log.Printf("[%s] 账号=%s 来源=%s 出口=%s %s %s -> %s",
+		c.linkTag(), uid, c.ProxySource(uid), eg, method, path, st)
 }

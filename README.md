@@ -732,6 +732,27 @@ go run ./cmd/livecheck -base ... -key ... -all-models
   （只让积分域走代理，聊天保持直连），`all` 则全部走。启动日志会逐账号打印
   `[proxy] 账号=… 来源=… 出口=IP`，失败时同样带上，便于确认是哪个出口被封。
   代理连不通判 `gateway`（不罚号、不熔断），不会把链路故障放大成账号熔断。
+
+  如果网关跑在有多公网 IP 的出口机（ips-1..4）上，用**本地多 IP 出口**更直接
+  ——对齐 todayai2api 的 `egress.mode=local`：
+
+  ```json
+  "upstream": {
+    "egress": {
+      "mode": "local",
+      "local_ips": ["38.175.194.7", "38.175.194.11", "…（ips-3 共 32 个）"],
+      "identity_source": "uid"
+    }
+  }
+  ```
+
+  每个账号固定绑一个本机公网 IP（`net.Dialer.LocalAddr`，出站源地址即该 IP），
+  按**最少负载**均匀分配（已有绑定粘性保留，新号填空槽、删号回收），绑定表落盘到
+  `data/egress.json`（重启不变）。容器必须 `network_mode: host`——bridge 网络下
+  容器只有 veth，绑不上宿主机公网 IP。与 `upstream.proxy` 互斥：**egress 生效时
+  优先**（一个请求只能从一个源地址出去），且不分 `scope`，所有带账号的出站都走。
+  启动日志逐账号打印 `[egress] 账号=… 来源=local:IP 出口=IP`；绑源地址失败同代理
+  失败一样判 `gateway` 并回落直连，不罚号。
 - **归档不含正文**：请求体里有用户的代码与对话，落盘等于把隐私写进运维目录。
 - **`max_tokens` 有下限（2048）+ 空正文自动加额**：上游把思考 token 算进输出额度。
   真号实测 `sn-sensenova-6-8-flash`：`max_tokens=16/512` 时思考吃满、正文空且

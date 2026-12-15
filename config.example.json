@@ -36,6 +36,11 @@
       "dial_timeout_seconds": 10,
       "egress_check_url": "",
       "egress_ttl_minutes": 30
+    },
+    "egress": {
+      "mode": "off",
+      "local_ips": [],
+      "identity_source": "uid"
     }
   },
   "cooldown": {

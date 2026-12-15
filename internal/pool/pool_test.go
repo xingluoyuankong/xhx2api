@@ -2,6 +2,7 @@ package pool
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 
@@ -415,5 +416,30 @@ func TestSoftRateCooldownNeverExceedsMax(t *testing.T) {
 	st, _ := p.Get("a")
 	if st.SoftRateLevel < 5 {
 		t.Fatalf("连续 429 时退避等级应当累加，got %d", st.SoftRateLevel)
+	}
+}
+
+// 账号集合变更要通知注册方（本地多 IP 出口靠它同步绑定）。
+func TestPoolChangeHookFires(t *testing.T) {
+	p := New(Config{StateFile: t.TempDir() + "/state.json"})
+	var mu sync.Mutex
+	fired := 0
+	var last []string
+	p.SetChangeHook(func(uids []string) {
+		mu.Lock()
+		fired++
+		last = append([]string(nil), uids...)
+		mu.Unlock()
+	})
+	p.Add(&auth.Auth{Data: auth.Data{UID: "a", AccessToken: "t"}})
+	p.Add(&auth.Auth{Data: auth.Data{UID: "b", AccessToken: "t"}})
+	p.Remove("a")
+	mu.Lock()
+	defer mu.Unlock()
+	if fired != 3 {
+		t.Fatalf("回调次数 = %d，应为 3（两次 Add + 一次 Remove）", fired)
+	}
+	if len(last) != 1 || last[0] != "b" {
+		t.Fatalf("最后一次 uid 快照 = %v，应为 [b]", last)
 	}
 }
