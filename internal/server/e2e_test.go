@@ -997,6 +997,141 @@ func TestAliasHotReloadTakesEffect(t *testing.T) {
 	}
 }
 
+// TestModelsListsModelRedirects 守卫模型重定向 / 别名在 /v1/models 可见。
+//
+// 上游 id 常带 sn- 这类非标准前缀（如 sn-deepseek-v4-1-flash-1017），客户端靠
+// /v1/models 发现模型；以前别名只在 resolveModel 里生效、不进列表，客户端下拉
+// 里只有 sn-* 或干脆看不到，只能手填。现在别名要列出并带 alias_of 指回上游 id，
+// 能力/上下文从目标目录项继承；与目录同名的别名不重复列，隐藏项不列。
+func TestModelsListsModelRedirects(t *testing.T) {
+	env := setupEnv(t, sseChat("sn-deepseek-v4-1-flash-1017", "ok"), "1001")
+	if _, err := env.upstream.RefreshModels(context.Background(), env.pool.FirstAvailable(), true); err != nil {
+		t.Fatal(err)
+	}
+	snap := env.handler.cfg.Live.Load()
+	snap.Aliases = map[string]string{
+		"deepseek-v4-1-flash-1017": "sn-deepseek-v4-1-flash-1017",
+		"deepseek-flash":           "sn-deepseek-v4-1-flash-1017",
+		"vision-alias":             "raccoon-chat-ml-5-5",
+		"raccoon-8c4485":           "raccoon-chat-ml-5-5", // 与目录同名：不重复列
+		"hidden-alias":             "raccoon-8c4485",
+		"secret-alias":             "raccoon-hidden", // 目标在隐藏名单里
+	}
+	snap.HiddenModels = []string{"hidden-alias", "raccoon-hidden"}
+	env.handler.cfg.Live.Store(snap)
+
+	resp, err := http.Get(env.gateway.URL + "/v1/models")
+	if err != nil {
+		t.Fatalf("GET /v1/models: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		raw, _ := io.ReadAll(resp.Body)
+		t.Fatalf("HTTP %d: %s", resp.StatusCode, raw)
+	}
+	var payload struct {
+		Data []map[string]any `json:"data"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		t.Fatal(err)
+	}
+	byID := map[string]map[string]any{}
+	counts := map[string]int{}
+	for _, m := range payload.Data {
+		id, _ := m["id"].(string)
+		if !strings.HasPrefix(id, "gpt-image") && !strings.HasPrefix(id, "dall-e") {
+			counts[id]++
+		}
+		byID[id] = m
+	}
+
+	for _, want := range []string{"deepseek-v4-1-flash-1017", "deepseek-flash"} {
+		m := byID[want]
+		if m == nil {
+			t.Fatalf("/v1/models 缺少重定向名 %s: %v", want, keysOf(byID))
+		}
+		if m["alias_of"] != "sn-deepseek-v4-1-flash-1017" {
+			t.Fatalf("%s 的 alias_of = %v", want, m["alias_of"])
+		}
+		if m["name"] != "sn-deepseek-v4-1-flash-1017" {
+			t.Fatalf("目标不在目录时 name 应回退为目标 id: %v", m["name"])
+		}
+	}
+	vis := byID["vision-alias"]
+	if vis == nil || vis["alias_of"] != "raccoon-chat-ml-5-5" {
+		t.Fatalf("vision-alias 缺失或 alias_of 不对: %+v", vis)
+	}
+	if cl, _ := vis["context_length"].(float64); cl != 128000 {
+		t.Fatalf("应继承目标的上下文长度 128000，实得 %v", vis["context_length"])
+	}
+	if caps, _ := vis["capabilities"].(map[string]any); caps["vision"] != true {
+		t.Fatalf("应继承目标的 vision 能力: %+v", vis["capabilities"])
+	}
+	if counts["raccoon-8c4485"] != 1 {
+		t.Fatalf("与目录同名的别名不该重复列（count=%d）", counts["raccoon-8c4485"])
+	}
+	if byID["hidden-alias"] != nil {
+		t.Fatal("被隐藏的别名不该列出")
+	}
+	if byID["secret-alias"] != nil {
+		t.Fatal("目标在隐藏名单里的别名不该列出")
+	}
+}
+
+// TestModelRedirectToHiddenTargetRejected：给隐藏模型配别名不能绕过黑名单。
+func TestModelRedirectToHiddenTargetRejected(t *testing.T) {
+	env := setupEnv(t, sseChat("raccoon-8c4485", "ok"), "1001")
+	if _, err := env.upstream.RefreshModels(context.Background(), env.pool.FirstAvailable(), true); err != nil {
+		t.Fatal(err)
+	}
+	env.handler.cfg.Live.Store(livecfg.Snapshot{
+		HiddenModels: []string{"raccoon-8c4485"},
+		Aliases:      map[string]string{"my-alias": "raccoon-8c4485"},
+	})
+	resp := env.post(t, "/v1/chat/completions", map[string]any{
+		"model": "my-alias", "messages": []any{map[string]any{"role": "user", "content": "hi"}},
+	})
+	if resp.StatusCode != 403 {
+		t.Fatalf("重定向到隐藏模型应当 403, got %d", resp.StatusCode)
+	}
+	if env.chatHits.Load() != 0 {
+		t.Fatal("隐藏目标不该打到上游")
+	}
+}
+
+// TestModelRedirectRoutesToUpstream：重定向名要真正改写成上游 id 发出去，回显保留请求名。
+func TestModelRedirectRoutesToUpstream(t *testing.T) {
+	var gotModel atomic.Value
+	env := setupEnv(t, func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var body struct {
+			Model string `json:"model"`
+		}
+		_ = json.Unmarshal(raw, &body)
+		gotModel.Store(body.Model)
+		r.Body = io.NopCloser(bytes.NewReader(raw))
+		sseChat("sn-deepseek-v4-1-flash-1017", "收到")(w, r)
+	})
+	if _, err := env.upstream.RefreshModels(context.Background(), env.pool.FirstAvailable(), true); err != nil {
+		t.Fatal(err)
+	}
+	snap := env.handler.cfg.Live.Load()
+	snap.Aliases = map[string]string{"deepseek-flash": "sn-deepseek-v4-1-flash-1017"}
+	env.handler.cfg.Live.Store(snap)
+	resp := env.post(t, "/v1/chat/completions", map[string]any{
+		"model": "deepseek-flash", "messages": []any{map[string]any{"role": "user", "content": "hi"}},
+	})
+	if resp.StatusCode != 200 {
+		t.Fatalf("HTTP %d", resp.StatusCode)
+	}
+	if got := gotModel.Load(); got != "sn-deepseek-v4-1-flash-1017" {
+		t.Fatalf("上游收到的 model = %v（重定向没生效）", got)
+	}
+	if obj := readJSON(t, resp); obj["model"] != "deepseek-flash" {
+		t.Fatalf("响应回显 model = %v，应为请求名 deepseek-flash", obj["model"])
+	}
+}
+
 func TestUnknownModelRejected(t *testing.T) {
 	env := setupEnv(t, sseChat("raccoon-8c4485", "x"))
 	a := env.pool.FirstAvailable()
@@ -1596,9 +1731,9 @@ func TestModelsListsUnlistedModels(t *testing.T) {
 			out[m["id"].(string)] = m
 		}
 		// 生图模型是网关合成的（不在上游目录里），这里只断言目录口径。
-		// 别名（gpt-image-* / dall-e-*）同样是合成的，一并摘掉。
-		for id := range out {
-			if upstream.IsImageModel(id, nil) {
+		// 别名（gpt-image-* / dall-e-*）与模型重定向条目同样不是目录项，一并摘掉。
+		for id, m := range out {
+			if upstream.IsImageModel(id, nil) || m["alias_of"] != nil {
 				delete(out, id)
 			}
 		}
@@ -3528,6 +3663,51 @@ func TestRequestLogKeepsRealUsage(t *testing.T) {
 	}
 	if got := env.reqLog.Metrics().Unmetered; got != 0 {
 		t.Fatalf("有 usage 却被记成未记账 %d 条", got)
+	}
+}
+
+// TestRequestLogRecordsIngressAndEgressIP 守请求账本的「IP 出入口」：入口
+// （客户端来源）与出口（账号绑定的本机公网 IP）都要落进 Event，面板与归档
+// 才能按同一行对上「从哪来、从哪出去」。
+func TestRequestLogRecordsIngressAndEgressIP(t *testing.T) {
+	env := setupEnv(t, sseChat("raccoon-8c4485", "ok"))
+	// 默认关来源记录（隐私开关），这里显式打开。
+	env.handler.cfg.Live = livecfg.New(livecfg.Snapshot{RecordClientInfo: true})
+	// 127.0.0.1 在任何平台都可绑，又能连到 httptest 的假上游：既验证出口
+	// 被写进账本，又不会走「绑定失败回落直连」的旁路。
+	env.upstream.SetEgress(upstream.EgressConfig{Mode: "local", LocalIPs: []string{"127.0.0.1"}}, env.pool.UIDs())
+
+	req, err := http.NewRequest(http.MethodPost, env.gateway.URL+"/v1/chat/completions",
+		strings.NewReader(`{"model":"raccoon-8c4485","stream":true,"messages":[{"role":"user","content":"hi"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	// 客户端自带的第一段是伪造值：只能取反代追加的末段（198.51.100.9）。
+	req.Header.Set("X-Forwarded-For", "6.6.6.6, 198.51.100.9")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("请求失败: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("status = %d", resp.StatusCode)
+	}
+
+	ev := waitEvent(t, env.reqLog)
+	if ev.ClientIP != "198.51.100.9" {
+		t.Fatalf("client_ip = %q，期望入口 IP 198.51.100.9", ev.ClientIP)
+	}
+	if ev.EgressIP != "127.0.0.1" {
+		t.Fatalf("egress_ip = %q，期望绑定的出口 127.0.0.1", ev.EgressIP)
+	}
+	raw, err := json.Marshal(ev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"egress_ip":"127.0.0.1"`) {
+		t.Fatalf("归档 JSON 缺 egress_ip 字段: %s", raw)
 	}
 }
 

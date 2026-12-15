@@ -174,7 +174,7 @@ func main() {
 		RecordClientInfo: cfg.Logging.RequestClientInfo,
 		PromptMode:       prompt.Normalize(cfg.Prompt.Mode),
 		PromptText:       promptText,
-		Aliases:          cfg.Aliases,
+		Aliases:          livecfg.MergeAliases(cfg.Aliases, cfg.Models.Redirect),
 		DefaultModel:     cfg.DefaultModel,
 		ImageAliases:     cfg.Images.Aliases,
 	})
@@ -228,7 +228,7 @@ func main() {
 		CallbackBase: resolveCallbackBase(cfg),
 		AppName:      cfg.Login.AppName,
 		ClientDirs:   cfg.Import.ClientDirs,
-		DefaultModel: cfg.DefaultModel, Aliases: cfg.Aliases,
+		DefaultModel: cfg.DefaultModel, Aliases: livecfg.MergeAliases(cfg.Aliases, cfg.Models.Redirect),
 		Logs:      panel.NewRing(500),
 		StartedAt: panelStarted,
 	})
@@ -260,7 +260,7 @@ func main() {
 		Pool: p, Upstream: up, APIKey: cfg.APIKey, Live: live,
 		Session: sessRouter, StickyByPrefix: cfg.SessionSticky.PrefixAffinity,
 		Usage: rec, RequestLog: requestLog, Panel: pn,
-		DefaultModel: cfg.DefaultModel, Aliases: cfg.Aliases,
+		DefaultModel: cfg.DefaultModel, Aliases: livecfg.MergeAliases(cfg.Aliases, cfg.Models.Redirect),
 		PromptMode: prompt.Normalize(cfg.Prompt.Mode), PromptText: promptText,
 		Version:               version.String(),
 		MinOutputTokens:       cfg.Server.MinOutputTokens,
@@ -324,7 +324,7 @@ func applyHotConfig(c *Config, live *livecfg.Holder, p *pool.Pool, up *upstream.
 		HiddenModels:     livecfg.NormalizeHiddenModels(c.Models.Hidden),
 		RecordClientInfo: c.Logging.RequestClientInfo,
 		PromptMode:       prompt.Normalize(c.Prompt.Mode), PromptText: text,
-		Aliases: c.Aliases, DefaultModel: c.DefaultModel,
+		Aliases: livecfg.MergeAliases(c.Aliases, c.Models.Redirect), DefaultModel: c.DefaultModel,
 		ImageAliases: c.Images.Aliases,
 	})
 	strategy, err := pool.ParseStrategy(c.Pool.Strategy)

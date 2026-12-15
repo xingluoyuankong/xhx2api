@@ -938,6 +938,7 @@ func (h *Handler) serveImage(w http.ResponseWriter, r *http.Request, started tim
 		if tr != nil {
 			tr.uid = a.UID
 			tr.account = a.Snapshot().Nickname
+			tr.egressIP = h.egressIPOf(a.UID)
 		}
 		if _, rerr := h.cfg.Upstream.RefreshTokenIfNeeded(r.Context(), a, h.cfg.RefreshSkew); rerr != nil {
 			log.Printf("WARN: [refresh] %s: %v", a.UID, rerr)

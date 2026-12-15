@@ -33,6 +33,7 @@ try {
 
 /* 模型 / 请求 / 用量 / 配置视图状态 */
 let mdAll = [], mdOrphans = [], mdImage = [], mdDefault = '', mdRefreshedAt = '';
+let mdRedirects = {};
 let mdFilter = { q: '', promo: '', cap: '', sort: 'default' };
 let reqEntries = [], reqMetrics = null, reqFilter = { q: '', outcome: '' };
 let usageData = null, usDim = 'account', usSort = 'total';
@@ -269,7 +270,7 @@ function go(v) {
   document.querySelectorAll('.view').forEach(s => { s.hidden = s.id !== 'view-' + v; });
   document.querySelectorAll('.nav a').forEach(a => a.classList.toggle('on', a.dataset.view === v));
   $('ttl').textContent = TITLES[v];
-  if (v === 'models') loadModels();
+  if (v === 'models') { loadModels(); loadModelRedirects(); }
   if (v === 'usage') loadUsage();
   if (v === 'points') loadPoints();
   if (v === 'config') loadConfig();
@@ -413,6 +414,7 @@ function accRowHtml(s, maxCred) {
   acts.push('<button class="xs ghost" data-a="checkin" data-u="' + esc(s.uid) + '"' +
     (signed ? ' title="今日已签到；点击可重新签到并刷新余额"' : '') + '>' + (signed ? '已签' : '签到') + '</button>');
   acts.push('<button class="xs ghost" data-a="balance" data-u="' + esc(s.uid) + '" title="刷新余额">余额</button>');
+  acts.push('<button class="xs ghost" data-a="set-password" data-u="' + esc(s.uid) + '" title="用账号当前票据设置登录密码；设好后可用手机号+密码登录，免再接码">设密码</button>');
   if (s.disabled) {
     acts.push('<button class="xs primary" data-a="enable" data-u="' + esc(s.uid) + '">启用</button>');
   } else if (s.paused) {
@@ -640,6 +642,11 @@ if ($('accBody')) {
     const u = b.dataset.u, a = b.dataset.a;
     if (a === 'remove' && !confirm('确定移除账号 ' + u + '？凭证会备份到 auths/removed/')) return;
     if (a === 'disable' && !confirm('禁用后该账号不再参与选号（保活 / 签到仍照常），需手动启用才能恢复。确认禁用？')) return;
+    if (a === 'set-password') {
+      const acc = ((overviewData && overviewData.accounts) || []).find(x => x.uid === u);
+      openSetPassword(u, acc && acc.nickname);
+      return;
+    }
     b.disabled = true;
     try {
       if (a === 'checkin') {
@@ -1020,10 +1027,122 @@ async function loadModels(quiet) {
         + '垫图（image/mask）收 URL / data URI / 裸 base64，一次最多 16 张、单张 20MB、合计 48MB。';
     }
     renderModels();
+    syncRedirectDatalist();
   } catch (e) {
     if (!quiet && !/密钥无效/.test(e.message || '')) toast(e.message, 'err');
   }
 }
+
+/* ── 模型重定向（模型页内直接编辑 models.redirect）──────────────────
+ * 上游 id 带 sn- 等非标准前缀，客户端想用干净名字调用时在这里配：请求名 → 上游 id。
+ * 行编辑（不是原始 JSON textarea）：目标输入框挂 datalist 可下拉选目录里的模型 id；
+ * 保存走 POST /panel/api/config 的合并语义（只提交 models.redirect，其它配置不动）。 */
+function rdrRowHtml(k, v) {
+  return '<div class="rdr-row">' +
+    '<input data-rk type="text" spellcheck="false" autocomplete="off" placeholder="请求名，如 deepseek-flash" value="' + esc(k || '') + '">' +
+    '<span class="rdr-arrow" aria-hidden="true">→</span>' +
+    '<input data-rv type="text" spellcheck="false" autocomplete="off" list="mdModelIds" placeholder="上游 id，如 sn-deepseek-v4-1-flash-1017" value="' + esc(v || '') + '">' +
+    '<button class="xs danger" type="button" data-rdel title="删除这条重定向" aria-label="删除这条重定向">×</button>' +
+    '</div>';
+}
+function syncRedirectDatalist() {
+  const dl = $('mdModelIds');
+  if (!dl) return;
+  const ids = (mdAll || []).map(m => m.id).filter(Boolean).sort();
+  if (!ids.length && mdImage && mdImage.length) ids.push(mdImage[0]);
+  dl.innerHTML = ids.map(id => '<option value="' + esc(id) + '"></option>').join('');
+}
+function renderRedirectRows() {
+  const host = $('mdRedirectRows');
+  if (!host) return;
+  syncRedirectDatalist();
+  const keys = Object.keys(mdRedirects).sort();
+  // 没有配置时也给一行空输入：打开页面就能直接打字，不用先点「添加」。
+  host.innerHTML = keys.length
+    ? keys.map(k => rdrRowHtml(k, mdRedirects[k])).join('')
+    : rdrRowHtml('', '');
+  if ($('mdRedirectNote')) {
+    $('mdRedirectNote').textContent = keys.length ? keys.length + ' 条 · 已生效' : '暂未配置';
+  }
+}
+async function loadModelRedirects(quiet) {
+  try {
+    const d = await api('config');
+    const m = (d.config && d.config.models && d.config.models.redirect) || {};
+    mdRedirects = {};
+    Object.keys(m).sort().forEach(k => { mdRedirects[k] = String(m[k] == null ? '' : m[k]); });
+    renderRedirectRows();
+  } catch (e) {
+    const host = $('mdRedirectRows');
+    if (host) host.innerHTML = '<div class="hint err-text">读取重定向配置失败：' + esc(e.message || e) + '</div>';
+    if (!quiet && !/密钥无效/.test(e.message || '')) toast('读取重定向配置失败：' + e.message, 'err');
+  }
+}
+if ($('btnAddRedirect')) $('btnAddRedirect').onclick = () => {
+  const host = $('mdRedirectRows');
+  if (!host) return;
+  const rows = host.querySelectorAll('.rdr-row');
+  // 只有一行且空着时直接聚焦那一行，别再叠一行空行
+  if (rows.length === 1) {
+    const k = rows[0].querySelector('input[data-rk]');
+    const v = rows[0].querySelector('input[data-rv]');
+    if (k && v && !k.value.trim() && !v.value.trim()) { k.focus(); return; }
+  }
+  host.insertAdjacentHTML('beforeend', rdrRowHtml('', ''));
+  const added = host.querySelector('.rdr-row:last-child input[data-rk]');
+  if (added) added.focus();
+};
+if ($('mdRedirectRows')) $('mdRedirectRows').addEventListener('click', ev => {
+  const btn = ev.target.closest('[data-rdel]');
+  if (!btn) return;
+  const row = btn.closest('.rdr-row');
+  if (row) row.remove();
+  const host = $('mdRedirectRows');
+  if (host && !host.querySelector('.rdr-row')) host.innerHTML = rdrRowHtml('', '');
+});
+if ($('mdRedirectRows')) $('mdRedirectRows').addEventListener('keydown', ev => {
+  if (ev.key === 'Enter') {
+    ev.preventDefault();
+    if ($('btnSaveRedirects')) $('btnSaveRedirects').click();
+  }
+});
+if ($('btnSaveRedirects')) $('btnSaveRedirects').onclick = async () => {
+  const host = $('mdRedirectRows');
+  if (!host) return;
+  const map = {};
+  let bad = null;
+  host.querySelectorAll('.rdr-row').forEach(row => {
+    const ki = row.querySelector('input[data-rk]'), vi = row.querySelector('input[data-rv]');
+    if (!ki || !vi) return;
+    ki.classList.remove('invalid');
+    vi.classList.remove('invalid');
+    const k = ki.value.trim(), v = vi.value.trim();
+    if (!k && !v) return;
+    if (!k) { ki.classList.add('invalid'); bad = bad || { el: ki, msg: '请求名不能为空' }; return; }
+    if (!v) { vi.classList.add('invalid'); bad = bad || { el: vi, msg: '上游 id 不能为空' }; return; }
+    if (k === v) { vi.classList.add('invalid'); bad = bad || { el: vi, msg: '请求名与上游 id 相同，无需重定向：' + k }; return; }
+    if (Object.prototype.hasOwnProperty.call(map, k)) { ki.classList.add('invalid'); bad = bad || { el: ki, msg: '请求名重复：' + k }; return; }
+    map[k] = v;
+  });
+  if (bad) { toast(bad.msg, 'err'); if (bad.el) bad.el.focus(); return; }
+  const btn = $('btnSaveRedirects');
+  btn.disabled = true;
+  const old = btn.textContent;
+  btn.textContent = '保存中…';
+  try {
+    await api('config', { method: 'POST', body: { models: { redirect: map } } });
+    mdRedirects = map;
+    renderRedirectRows();
+    toast('模型重定向已保存并立即生效', 'ok');
+    // 别名标签 / 目录外卡片跟随热配置刷新
+    await loadModels(true);
+  } catch (e) {
+    toast('保存失败：' + e.message, 'err');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = old;
+  }
+};
 
 /* ── 运行日志：请求记录 + 进程日志 ───────────────────────────────── */
 function protoLabel(p) {
@@ -1035,6 +1154,17 @@ function c2paTag(s) {
   const short = String(s).includes('OpenAI') ? 'OpenAI' : String(s).includes('Microsoft') ? 'Azure' : String(s);
   return '<span class="tag mute" title="' + esc(s) + '">' + esc(short) + '</span>';
 }
+function ipRouteTag(e) {
+  const from = e.client_ip || '', to = e.egress_ip || '';
+  if (!from && !to) return '<span class="muted" title="未记录入口/出口 IP（来源记录已关或未配置出口）">—</span>';
+  const fromHTML = from
+    ? '<span class="mono" title="入口 IP（客户端来源）：' + esc(from) + '">' + esc(from) + '</span>'
+    : '<span class="muted" title="入口 IP 未记录（logging.request_client_info 关闭）">?</span>';
+  const toHTML = to
+    ? '<span class="mono" title="出口 IP（账号出站）：' + esc(to) + '">' + esc(to) + '</span>'
+    : '<span class="muted" title="出口 IP 未知（直连或代理尚未探测）">?</span>';
+  return fromHTML + ' <span class="muted">→</span> ' + toHTML;
+}
 function reqIsOK(e) {
   return Number(e && e.status || 0) < 400 && !(e && e.error_kind);
 }
@@ -1042,7 +1172,7 @@ function reqMatch(e) {
   if (reqFilter.outcome === 'ok' && !reqIsOK(e)) return false;
   if (reqFilter.outcome === 'err' && reqIsOK(e)) return false;
   if (reqFilter.q) {
-    const text = [e.time, e.model, e.account, e.uid, e.protocol, protoLabel(e.protocol), e.error_kind, e.error, e.c2pa_signer]
+    const text = [e.time, e.model, e.account, e.uid, e.protocol, protoLabel(e.protocol), e.error_kind, e.error, e.c2pa_signer, e.client_ip, e.egress_ip]
       .filter(Boolean).join(' ').toLowerCase();
     for (const kw of reqFilter.q.toLowerCase().split(/\s+/).filter(Boolean)) if (!text.includes(kw)) return false;
   }
@@ -1087,6 +1217,7 @@ function renderRequestTable() {
       '<td>' + protoTag + '</td>' +
       '<td class="mono">' + esc(e.model || '-') + '</td>' +
       '<td>' + esc(e.account || e.uid || '-') + '</td>' +
+      '<td>' + ipRouteTag(e) + '</td>' +
       '<td>' + statusTag + '</td>' +
       '<td class="num">' + fmtDur(e.duration_ms) + '</td>' +
       '<td class="num">' + fmtDur(e.ttfb_ms) + '</td>' +
@@ -1094,7 +1225,7 @@ function renderRequestTable() {
       '<td>' + c2paTag(e.c2pa_signer) + '</td>' +
       '<td>' + note + '</td>' +
       '</tr>';
-  }).join('') || '<tr><td colspan="10"><div class="empty">' + (reqEntries.length ? '没有符合当前筛选条件的请求记录' : '还没有请求记录') + '</div></td></tr>';
+  }).join('') || '<tr><td colspan="11"><div class="empty">' + (reqEntries.length ? '没有符合当前筛选条件的请求记录' : '还没有请求记录') + '</div></td></tr>';
 
   if ($('reqCount')) {
     const filtered = list.length !== reqEntries.length;
@@ -1533,7 +1664,9 @@ const CONFIG_SCHEMA = [
   { title: '模型映射', fields: [
     { path: 'models.hidden', label: '隐藏模型', type: 'lines', wide: true, hint: '每行一个模型 id：不列出、点名也拒绝' },
     { path: 'models.include_upstream_hidden', label: '列出上游未展示的模型', type: 'bool', defaultTrue: true, restart: true, hint: '上游 visible=false 的模型仍可调用（默认模型就在其中）；关掉则 /v1/models 只列它官网展示的' },
-    { path: 'aliases', label: '别名（通用名=上游 id）', type: 'map', wide: true, hint: '每行一条，如 gpt-4o=raccoon-chat-ml-5-5' },
+    { path: 'models.redirect', label: '模型重定向（请求名 → 上游 id）', type: 'map', wide: true,
+      hint: '每行一条，如 deepseek-flash: sn-deepseek-v4-1-flash-1017（冒号或等号都行）。上游 id 常带 sn- 这类非标准前缀，客户端用这里的干净名字调用即可；重定向名会出现在 /v1/models，与下面的 aliases 合并生效、冲突时重定向优先' },
+    { path: 'aliases', label: '通用名别名（兼容旧配置）', type: 'map', wide: true, hint: '每行一条，如 gpt-4o: raccoon-chat-ml-5-5（也支持 =）。与模型重定向合并，冲突时 redirect 优先' },
   ] },
 ];
 const CONFIG_FIELDS = (() => {
@@ -1581,7 +1714,7 @@ function fieldHTML(f, value) {
       '<textarea id="' + id + '" data-path="' + f.path + '" data-type="lines" spellcheck="false">' + esc((value || []).join('\n')) + '</textarea>' + hint + '</label>';
   }
   if (f.type === 'map') {
-    const rows = Object.entries(value || {}).map(([k, v]) => k + '=' + v).join('\n');
+    const rows = Object.entries(value || {}).map(([k, v]) => k + ': ' + v).join('\n');
     return '<label class="fld' + wide + '" for="' + id + '"><span class="lb">' + label + '</span>' +
       '<textarea id="' + id + '" data-path="' + f.path + '" data-type="map" spellcheck="false">' + esc(rows) + '</textarea>' + hint + '</label>';
   }
@@ -1615,8 +1748,9 @@ function collectConfigForm() {
     } else if (type === 'map') {
       v = {};
       el.value.split('\n').forEach(line => {
-        const i = line.indexOf('=');
-        if (i > 0) v[line.slice(0, i).trim()] = line.slice(i + 1).trim();
+        // 映射行：`请求名: 上游 id` 或 `请求名=上游 id`（也认 -> / →），与 YAML/配置习惯兼容。
+        const m = line.trim().match(/^(.+?)\s*(?:->|→|=>|=|:)\s*(.+)$/);
+        if (m) v[m[1].trim()] = m[2].trim();
       });
     } else v = el.value;
     // omitIfEmpty：留空不下发，让服务端 merge 后保留原有值/默认值；
@@ -1736,10 +1870,14 @@ function openAdd() {
   switchAddTab('paste');
   const content = $('import-content');
   if (content) content.value = '';
+  // 密码只活在这一次提交里：重开或关闭都不留在 DOM 里
+  if ($('pwd-password')) $('pwd-password').value = '';
+  if ($('pwd-status')) $('pwd-status').textContent = '';
 }
 function closeAdd() {
   const m = $('addVeil');
   if (m) m.classList.remove('on');
+  if ($('pwd-password')) $('pwd-password').value = '';
   stopLoginTimers();
 }
 if ($('btnAdd')) $('btnAdd').onclick = openAdd;
@@ -1749,7 +1887,7 @@ addEventListener('keydown', ev => {
   if (ev.key === 'Escape' && $('addVeil') && $('addVeil').classList.contains('on')) closeAdd();
 });
 function switchAddTab(tab) {
-  if (!['paste', 'qr', 'device', 'client', 'sms'].includes(tab)) tab = 'paste';
+  if (!['paste', 'qr', 'device', 'client', 'sms', 'password'].includes(tab)) tab = 'paste';
   document.querySelectorAll('#addTabs .tab').forEach(b => b.classList.toggle('on', b.dataset.tab === tab));
   document.querySelectorAll('#addVeil .tab-panel').forEach(p => { p.hidden = p.id !== 'addTab-' + tab; });
   if (tab === 'qr') startQr();
@@ -2080,6 +2218,103 @@ if ($('btn-sms-login')) $('btn-sms-login').onclick = async e => {
   } catch (err) {
     if (!/密钥无效/.test(err.message || '')) {
       if ($('sms-status')) $('sms-status').textContent = err.message;
+      toast(err.message, 'err');
+    }
+  } finally {
+    btn.disabled = false;
+    btn.textContent = old;
+  }
+};
+
+/* 账号密码登录：上游 /api/iam/v1/auth/login/password/phone（不需要验证码） */
+if ($('btn-pwd-login')) $('btn-pwd-login').onclick = async e => {
+  const phone = ($('pwd-phone') && $('pwd-phone').value || '').trim();
+  const password = ($('pwd-password') && $('pwd-password').value) || '';
+  if (!phone || !password) { toast('填手机号和密码', 'warn'); return; }
+  const btn = e.currentTarget;
+  btn.disabled = true;
+  const old = btn.textContent;
+  btn.textContent = '登录中…';
+  try {
+    const r = await api('login/password', {
+      method: 'POST',
+      timeoutMs: 60000,
+      body: { phone, password },
+    });
+    toast((r.updated ? '已更新 ' : '已导入 ') + ((r.account && (r.account.nickname || r.account.uid)) || ''), 'ok');
+    if ($('pwd-password')) $('pwd-password').value = '';
+    if ($('pwd-status')) $('pwd-status').textContent = '';
+    closeAdd();
+    await loadOverview(true);
+  } catch (err) {
+    if (!/密钥无效/.test(err.message || '')) {
+      if ($('pwd-status')) $('pwd-status').textContent = err.message;
+      toast(err.message, 'err');
+    }
+  } finally {
+    btn.disabled = false;
+    btn.textContent = old;
+  }
+};
+if ($('pwd-password')) $('pwd-password').addEventListener('keydown', ev => {
+  if (ev.key === 'Enter') {
+    ev.preventDefault();
+    if ($('btn-pwd-login')) $('btn-pwd-login').click();
+  }
+});
+
+/* 用现有 IAM 票给接码号设登录密码（密码只随请求转发，不落盘、不写日志） */
+const setPwdState = { uid: '' };
+function openSetPassword(uid, nickname) {
+  setPwdState.uid = uid || '';
+  const m = $('setpwdVeil');
+  if (!m) return;
+  if ($('setpwd-target')) $('setpwd-target').textContent = (nickname ? nickname + ' · ' : '') + 'uid ' + uid;
+  ['setpwd-new', 'setpwd-confirm'].forEach(id => { if ($(id)) $(id).value = ''; });
+  if ($('setpwd-status')) $('setpwd-status').textContent = '';
+  m.classList.add('on');
+  if ($('setpwd-new')) $('setpwd-new').focus();
+}
+function closeSetPassword() {
+  const m = $('setpwdVeil');
+  if (m) m.classList.remove('on');
+  setPwdState.uid = '';
+  ['setpwd-new', 'setpwd-confirm'].forEach(id => { if ($(id)) $(id).value = ''; });
+  if ($('setpwd-status')) $('setpwd-status').textContent = '';
+}
+function pwdRuleOK(pw) {
+  if (!/^[\x21-\x7e]{8,32}$/.test(pw)) return false;
+  return [/[a-z]/, /[A-Z]/, /[0-9]/, /[\x21-\x2f\x3a-\x40\x5b-\x60\x7b-\x7e]/].filter(re => re.test(pw)).length >= 3;
+}
+if ($('btn-setpwd-cancel')) $('btn-setpwd-cancel').onclick = closeSetPassword;
+if ($('setpwdVeil')) $('setpwdVeil').addEventListener('click', ev => { if (ev.target === $('setpwdVeil')) closeSetPassword(); });
+addEventListener('keydown', ev => {
+  if (ev.key === 'Escape' && $('setpwdVeil') && $('setpwdVeil').classList.contains('on')) closeSetPassword();
+});
+if ($('btn-setpwd-save')) $('btn-setpwd-save').onclick = async e => {
+  const uid = setPwdState.uid;
+  const pw = ($('setpwd-new') && $('setpwd-new').value) || '';
+  const confirmPw = ($('setpwd-confirm') && $('setpwd-confirm').value) || '';
+  const show = msg => { if ($('setpwd-status')) $('setpwd-status').textContent = msg; };
+  if (!uid) return;
+  if (!pwdRuleOK(pw)) { show('密码需 8–32 位非空格英文字符，大写字母 / 小写字母 / 数字 / 特殊字符至少三类'); return; }
+  if (pw !== confirmPw) { show('两次输入的密码不一致'); return; }
+  const btn = e.currentTarget;
+  btn.disabled = true;
+  const old = btn.textContent;
+  btn.textContent = '保存中…';
+  show('');
+  try {
+    await api('accounts/' + encodeURIComponent(uid) + '/set-password', {
+      method: 'POST',
+      timeoutMs: 40000,
+      body: { password: pw },
+    });
+    toast('已设置密码，之后可用手机号+密码登录', 'ok');
+    closeSetPassword();
+  } catch (err) {
+    if (!/密钥无效/.test(err.message || '')) {
+      show(err.message);
       toast(err.message, 'err');
     }
   } finally {

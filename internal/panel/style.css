@@ -243,6 +243,20 @@ button.xs.chip { min-height: 28px; }
 .acc.md .who .nm { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .acc.md .who .nm .mid { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .md-copy { cursor: copy; }
+
+/* ── 模型重定向编辑器（模型页顶部）──────────────────────────────── */
+.rdr-list { display: flex; flex-direction: column; gap: 8px; }
+.rdr-row {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr) auto;
+  grid-template-areas: "k arrow v del"; gap: 8px; align-items: center;
+}
+.rdr-row input { min-width: 0; padding: 6px 10px; font: 12.5px/1.4 var(--mono); }
+.rdr-row input[data-rk] { grid-area: k; }
+.rdr-row .rdr-arrow { grid-area: arrow; color: var(--ink-3); font-family: var(--mono); }
+.rdr-row input[data-rv] { grid-area: v; }
+.rdr-row [data-rdel] { grid-area: del; min-width: 30px; padding: 5px 9px; }
+.rdr-hint { margin-top: 10px; }
+.rdr-hint code { margin: 0 2px; }
 .num { font-family: var(--mono); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .cred { min-width: 84px; }
 .cred .n { font-family: var(--mono); font-variant-numeric: tabular-nums; font-size: 13px; white-space: nowrap; }

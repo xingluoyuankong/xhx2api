@@ -6,6 +6,10 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/rsfree/xhx2api/internal/livecfg"
+	"github.com/rsfree/xhx2api/internal/pool"
+	"github.com/rsfree/xhx2api/internal/upstream"
 )
 
 func TestStripJSONC(t *testing.T) {
@@ -204,6 +208,74 @@ func TestSaveConfigDeletesAliasEntry(t *testing.T) {
 	}
 	if next.Aliases["gpt-4o"] != "raccoon-a" {
 		t.Fatalf("保留的别名不对: %v", next.Aliases)
+	}
+}
+
+// TestParseConfigModelRedirect：models.redirect 支持请求名 → 上游 id 的重定向，
+// 用来把带 sn- 这类非标准前缀的上游 id 映射成客户端想用的干净名字。
+func TestParseConfigModelRedirect(t *testing.T) {
+	cfg, err := ParseConfig([]byte(`{"models":{"redirect":{
+		"deepseek-v4-1-flash-1017":"sn-deepseek-v4-1-flash-1017",
+		"deepseek-flash":"sn-deepseek-v4-1-flash-1017"}}}`))
+	if err != nil {
+		t.Fatalf("ParseConfig: %v", err)
+	}
+	r := cfg.Models.Redirect
+	if len(r) != 2 || r["deepseek-flash"] != "sn-deepseek-v4-1-flash-1017" ||
+		r["deepseek-v4-1-flash-1017"] != "sn-deepseek-v4-1-flash-1017" {
+		t.Fatalf("redirect 解析不对: %+v", r)
+	}
+	// 没写 aliases 时默认别名表仍然生效（旧配置行为不变）。
+	if cfg.Aliases["gpt-4o"] == "" {
+		t.Fatalf("默认别名表不该被 redirect 顶掉: %+v", cfg.Aliases)
+	}
+}
+
+// TestSaveConfigDeletesModelRedirectEntry：models.redirect 是嵌套的集合型段，
+// 面板删掉一行保存后必须真消失（深合并会把旧值补回来）；而且它是热改字段。
+func TestSaveConfigDeletesModelRedirectEntry(t *testing.T) {
+	path := t.TempDir() + "/config.json"
+	if err := os.WriteFile(path, []byte(`{"api_key":"sk-test","models":{"redirect":{
+		"deepseek-flash":"sn-deepseek-v4-1-flash-1017","old-alias":"sn-old"}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	next, restart, err := SaveConfig(path, []byte(`{"api_key":"sk-test","models":{"redirect":{
+		"deepseek-flash":"sn-deepseek-v4-1-flash-1017"}}}`))
+	if err != nil {
+		t.Fatalf("SaveConfig: %v", err)
+	}
+	if _, ok := next.Models.Redirect["old-alias"]; ok {
+		t.Fatalf("删掉的重定向又回来了: %+v", next.Models.Redirect)
+	}
+	if next.Models.Redirect["deepseek-flash"] != "sn-deepseek-v4-1-flash-1017" {
+		t.Fatalf("保留的重定向不对: %+v", next.Models.Redirect)
+	}
+	for _, f := range restart {
+		if f == "models.redirect" {
+			t.Fatalf("models.redirect 应当热生效，不该提示重启: %v", restart)
+		}
+	}
+}
+
+// TestApplyHotConfigMergesModelRedirect：热更新后 live 快照里必须同时有 aliases
+// 与 models.redirect（redirect 优先），否则面板保存重定向后请求仍按旧表解析。
+func TestApplyHotConfigMergesModelRedirect(t *testing.T) {
+	cfg, err := ParseConfig([]byte(`{
+		"aliases":{"gpt-4o":"raccoon-chat-ml-5-5","deepseek-flash":"sn-old"},
+		"models":{"redirect":{"deepseek-flash":"sn-deepseek-v4-1-flash-1017"}}}`))
+	if err != nil {
+		t.Fatalf("ParseConfig: %v", err)
+	}
+	live := livecfg.New(livecfg.Snapshot{})
+	p := pool.New(pool.Config{StateFile: ""})
+	up := upstream.New()
+	applyHotConfig(cfg, live, p, up, nil, nil, nil)
+	aliases := live.Load().Aliases
+	if aliases["gpt-4o"] != "raccoon-chat-ml-5-5" {
+		t.Fatalf("aliases 应保留: %+v", aliases)
+	}
+	if aliases["deepseek-flash"] != "sn-deepseek-v4-1-flash-1017" {
+		t.Fatalf("redirect 应覆盖 aliases: %+v", aliases)
 	}
 }
 

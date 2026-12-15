@@ -142,7 +142,8 @@
   },
   "models": {
     "hidden": [],
-    "include_upstream_hidden": true
+    "include_upstream_hidden": true,
+    "redirect": {}
   },
   "shutdown_timeout_seconds": 10
 }

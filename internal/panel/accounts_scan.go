@@ -1,10 +1,13 @@
-// accounts_scan.go 两条「批量/免手工」的加号路径：
+// accounts_scan.go 几条「批量/免手工」的加号路径：
 //
 //  1. 扫本机客户端目录：桌面端把票明文写在 Application Support 里，
 //     直接读出来比让人工挖 token 靠谱得多（换机器/重装也能一键捡回来）。
 //  2. 手机号验证码登录：走上游 /send_sms + /login_with_sms。
 //     这条链路唯一的人工环节是阿里云验证码——票据由浏览器里的控件产出，
 //     所以前端要真跑一次控件（见 index.html 的 sms 页），后端只负责加密与转发。
+//  3. 手机号 + 密码登录（免验证码）：走 IAM /auth/login/password/phone；
+//     以及给已有号「设密码」（PUT /account/password/set），让接码号以后
+//     也能用密码重登。密码只透传给上游，不落盘、不写日志。
 package panel
 
 import (
@@ -271,8 +274,94 @@ func (p *Panel) smsLogin(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// passwordLogin 用手机号 + 密码登录并入池（免验证码）。
+//
+// 与短信登录的后半段完全共用（confirm / user_info / 绑设备），只是换票不需要
+// 阿里云验证码；已设过密码的号可以完全免接码重登。密码只透传给上游。
+func (p *Panel) passwordLogin(w http.ResponseWriter, r *http.Request) {
+	var payload struct {
+		Phone      string `json:"phone"`
+		NationCode string `json:"nation_code"`
+		Password   string `json:"password"`
+	}
+	if err := decodeJSON(r, &payload); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
+	defer cancel()
+	account, err := p.cfg.Upstream.LoginWithPassword(ctx, payload.NationCode, payload.Phone, payload.Password)
+	if err != nil {
+		writeErr(w, passwordStatus(err), err.Error())
+		return
+	}
+	updated := p.cfg.Pool.AuthByUID(account.UID) != nil
+	if err := p.admitQuiet(account); err != nil {
+		writeErr(w, http.StatusInternalServerError, "入池失败: "+err.Error())
+		return
+	}
+	if p.cfg.Logs != nil {
+		p.cfg.Logs.Add("密码登录成功：" + account.Nickname + "（" + account.UID + "）")
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok": true, "updated": updated,
+		"account": map[string]any{
+			"uid": account.UID, "nickname": account.Nickname,
+			"expires_at":  account.ExpiresAtValue(),
+			"has_refresh": account.CanRefresh(),
+		},
+	})
+}
+
+// accountSetPassword 用账号现有 IAM 票给账号设置登录密码。
+//
+// 适用场景：接码注册的号没有密码（password_status=unset），设一次密码后
+// 就能用手机号+密码重登，不必再接码。票过期/未确认的号会失败，需先重新登录。
+func (p *Panel) accountSetPassword(w http.ResponseWriter, r *http.Request) {
+	uid := r.PathValue("uid")
+	a := p.cfg.Pool.AuthByUID(uid)
+	if a == nil {
+		writeErr(w, http.StatusNotFound, "账号不存在")
+		return
+	}
+	var payload struct {
+		Password string `json:"password"`
+	}
+	if err := decodeJSON(r, &payload); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	if err := p.cfg.Upstream.SetPassword(ctx, a, payload.Password); err != nil {
+		writeErr(w, passwordStatus(err), err.Error())
+		return
+	}
+	if p.cfg.Logs != nil {
+		p.cfg.Logs.Add("已设置登录密码：" + a.Nickname + "（" + a.UID + "）")
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// passwordStatus 把密码登录 / 设置密码类错误映射成 HTTP 状态码。
+//
+// 注意不能回 401：面板前端的 api() 把 401 当成「访问密钥无效」直接弹密钥门，
+// 上游的「账号或密码错误」必须用 400 表达。
+func passwordStatus(err error) int {
+	switch {
+	case errors.Is(err, upstream.ErrPasswordRejected),
+		errors.Is(err, upstream.ErrPasswordWeak),
+		errors.Is(err, upstream.ErrPhoneRejected),
+		errors.Is(err, upstream.ErrAccountDisabled):
+		return http.StatusBadRequest
+	case errors.Is(err, upstream.ErrRateLimited):
+		return http.StatusTooManyRequests
+	}
+	return http.StatusBadGateway
+}
+
 // smsStatus 把上游哨兵错误映射成 HTTP 状态码：
-// 参数/验证码类都是 400（用户改一下再试），其余按 502（上游问题）。
+// 参数/验证码类都是 400（用户改一下再试），限流 429，其余按 502（上游问题）。
 func smsStatus(err error) int {
 	switch {
 	case errors.Is(err, upstream.ErrCaptchaRejected),
@@ -280,6 +369,8 @@ func smsStatus(err error) int {
 		errors.Is(err, upstream.ErrPhoneRejected),
 		errors.Is(err, upstream.ErrInviteCodeRejected):
 		return http.StatusBadRequest
+	case errors.Is(err, upstream.ErrRateLimited):
+		return http.StatusTooManyRequests
 	}
 	return http.StatusBadGateway
 }

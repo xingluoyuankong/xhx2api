@@ -3,6 +3,7 @@ package panel
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -292,5 +293,30 @@ func TestRequestsSummaryIncludesUnmetered(t *testing.T) {
 	}
 	if got["tokens_total"] != int64(120) || got["total"] != int64(3) {
 		t.Fatalf("其它指标被改坏了: %+v", got)
+	}
+}
+
+// TestPasswordStatusNever401 上游凭据错误不能回 401：面板前端 api() 把 401
+// 当成访问密钥无效直接弹密钥门，会把「密码填错」误报成「面板密钥错误」。
+func TestPasswordStatusNever401(t *testing.T) {
+	cases := []struct {
+		err  error
+		want int
+	}{
+		{upstream.ErrPasswordRejected, http.StatusBadRequest},
+		{upstream.ErrPasswordWeak, http.StatusBadRequest},
+		{upstream.ErrPhoneRejected, http.StatusBadRequest},
+		{upstream.ErrAccountDisabled, http.StatusBadRequest},
+		{upstream.ErrRateLimited, http.StatusTooManyRequests},
+		{errors.New("boom"), http.StatusBadGateway},
+	}
+	for _, tc := range cases {
+		got := passwordStatus(tc.err)
+		if got != tc.want {
+			t.Fatalf("%v → HTTP %d，期望 %d", tc.err, got, tc.want)
+		}
+		if got == http.StatusUnauthorized {
+			t.Fatalf("%v 不能映射成 401", tc.err)
+		}
 	}
 }

@@ -11,7 +11,17 @@
 // ?invite_code= 等归因做成快照，在首次 `iam/confirm`（200901 要求确认时）
 // 作为请求体提交（2026-12-15 从 1.3.2 app.asar 的 66058/87461 模块解出）。
 //
-//	POST {auth}/login_with_password {nation_code, phone(密文), password(密文)}
+// 密码登录（2026-12-15 从 xiaohuanxiong.com/login 的登录页 chunk 解出；
+// 社区站 community.xiaohuanxiong.com 的「密码登录」页签复用同一套 IAM）：
+//
+//	POST {iam}/auth/login/password/phone {nation_code, phone(密文), password(密文)}
+//	PUT  {iam}/account/password/set      {password(密文)}   （需要 Bearer IAM 票）
+//
+// 密码登录**不需要验证码**：账号只要 password_status=set，手机号+密码就能换票；
+// 新密码规则 8-32 位非空格 ASCII、大写/小写/数字/特殊字符至少三类。拿到的仍是
+// IAM 票（无 refresh_token），后半段 confirm / user_info / 绑设备与短信登录一致。
+// 桌面端旧通道另有 POST {auth}/login_with_password（同参数形状），网页/社区走 IAM。
+//
 //	GET  {auth}/user_info       → {id, name, phone, ...}
 //
 // 三个要点，都是实测确认过的：
@@ -66,6 +76,16 @@ const (
 	IamSmsSendPath = "/sms/send"
 	// IamSmsLoginPath 验证码登录。
 	IamSmsLoginPath = "/auth/login/sms"
+	// IamPasswordLoginPath 密码登录（手机号 + 密码）。
+	//
+	// 口径来自网页登录页 passwordLogin：body {nation_code, phone(密文), password(密文)}，
+	// 响应 data.access_token。账号未设密码（password_status=unset）会失败。
+	IamPasswordLoginPath = "/auth/login/password/phone"
+	// SetPasswordPath 首次设置登录密码（需要 Authorization: Bearer <IAM 票>）。
+	//
+	// body {password(密文)}；口径来自 xiaohuanxiong.com/account 账号页：
+	// setPassword(encryptCredential(newPassword, config.publicKey))。
+	SetPasswordPath = "/account/password/set"
 	// IamConfirmPath 确认 IAM 会话（authBase 下的端点，不是 IamBase）。
 	//
 	// 手机号登录换出来的 IAM 票默认是「已签发、未确认」：user_info 与 chat 一律回
@@ -90,6 +110,14 @@ var (
 	ErrPhoneRejected = errors.New("手机号不被接受")
 	// ErrInviteCodeRejected 邀请码格式不对（空串 = 未填，不算错）。
 	ErrInviteCodeRejected = errors.New("邀请码格式无效")
+	// ErrPasswordRejected 账号或密码不正确（含凭据无效/旧密码错误这类码）。
+	ErrPasswordRejected = errors.New("账号或密码不正确")
+	// ErrAccountDisabled 账号被上游停用。
+	ErrAccountDisabled = errors.New("账号已被停用")
+	// ErrPasswordWeak 新密码不符合上游规则（8-32 位非空格 ASCII，字符类至少三类）。
+	ErrPasswordWeak = errors.New("密码不符合规则")
+	// ErrRateLimited 上游限流（IAM 的 COMMON_RATE_LIMITED）。
+	ErrRateLimited = errors.New("请求过于频繁，请稍后重试")
 )
 
 // EncryptCredential 复刻网页端的 `encryptCredential(value, publicKey)`。
@@ -346,6 +374,113 @@ func (c *Client) LoginWithSms(ctx context.Context, nationCode, phone, code, veri
 	return c.finishLogin(ctx, account)
 }
 
+// LoginWithPassword 用手机号 + 密码换 IAM 票（不需要验证码）。
+//
+// 网页/社区登录页的 passwordLogin 口径：phone 与 password 都走
+// EncryptCredential（AES-128-CFB + config.publicKey），响应 data.access_token。
+// 换到票后与短信登录的 IAM 分支完全同路：先 confirmIAM（否则后续一律 400
+// iam_confirm_required），再 finishLogin 用 user_info 纠 uid、绑设备。
+func (c *Client) LoginWithPassword(ctx context.Context, nationCode, phone, password string) (*auth.Auth, error) {
+	nation, err := normalizeNation(nationCode)
+	if err != nil {
+		return nil, err
+	}
+	phone = normalizePhone(phone)
+	if phone == "" {
+		return nil, fmt.Errorf("%w: 手机号为空", ErrPhoneRejected)
+	}
+	if password == "" {
+		return nil, fmt.Errorf("%w: 密码为空", ErrPasswordRejected)
+	}
+	encPhone, err := EncryptCredentialDefault(phone)
+	if err != nil {
+		return nil, err
+	}
+	encPassword, err := EncryptCredentialDefault(password)
+	if err != nil {
+		return nil, err
+	}
+	data, err := c.iamCall(ctx, IamPasswordLoginPath, map[string]string{
+		"nation_code": nation,
+		"phone":       encPhone,
+		"password":    encPassword,
+	}, "密码登录")
+	if err != nil {
+		return nil, err
+	}
+	access := stripBearerToken(text(data, "access_token", "accessToken"))
+	if access == "" {
+		return nil, &Error{Kind: ErrServer, Status: 502, Msg: "小浣熊密码登录未返回 access_token"}
+	}
+	if cerr := c.confirmIAM(ctx, access, nil); cerr != nil && !isEndpointMissing(cerr) {
+		return nil, fmt.Errorf("IAM 会话确认失败: %w", cerr)
+	}
+	return c.finishLogin(ctx, &auth.Auth{Data: auth.Data{
+		AccessToken: access,
+		Nickname:    text(data, "name", "nickname"),
+		ExpiresAt:   auth.JWTExpiry(access),
+		UID:         auth.JWTUserID(access),
+	}})
+}
+
+// SetPassword 用现有 IAM 票给账号首次设置登录密码。
+//
+// 设过密码的号之后可用 LoginWithPassword 免验证码重登（IAM 票 30 天到期也不必
+// 再接码）。密码只加密后发给上游，不落盘、不写日志。
+// 上游口径（xiaohuanxiong.com/account 账号页）：
+// PUT /api/iam/v1/account/password/set {password: 密文}，Bearer 票鉴权。
+func (c *Client) SetPassword(ctx context.Context, a *auth.Auth, password string) error {
+	if a == nil || a.JWT() == "" {
+		return &Error{Kind: ErrClient, Status: 400, Msg: "账号没有可用令牌"}
+	}
+	if err := validateNewPassword(password); err != nil {
+		return err
+	}
+	encrypted, err := EncryptCredentialDefault(password)
+	if err != nil {
+		return err
+	}
+	_, err = c.iamAccountCall(ctx, http.MethodPut, SetPasswordPath, a.JWT(),
+		map[string]string{"password": encrypted}, "设置密码")
+	return err
+}
+
+// validateNewPassword 复刻上游改密/设密页的密码规则：
+// 8–32 位非空格 ASCII（0x21-0x7e），大写/小写/数字/特殊字符至少三类。
+// 本地先拦能省一次必然失败的请求，也把规则直接说给用户。
+func validateNewPassword(password string) error {
+	runes := []rune(password)
+	if len(runes) < 8 || len(runes) > 32 {
+		return fmt.Errorf("%w: 需为 8–32 位", ErrPasswordWeak)
+	}
+	var lower, upper, digit, special bool
+	for _, r := range runes {
+		if r < 0x21 || r > 0x7e {
+			return fmt.Errorf("%w: 只能包含非空格的英文字符、数字与符号", ErrPasswordWeak)
+		}
+		switch {
+		case r >= 'a' && r <= 'z':
+			lower = true
+		case r >= 'A' && r <= 'Z':
+			upper = true
+		case r >= '0' && r <= '9':
+			digit = true
+		default:
+			special = true
+		}
+	}
+	classes := 0
+	for _, ok := range []bool{lower, upper, digit, special} {
+		if ok {
+			classes++
+		}
+	}
+	if classes < 3 {
+		return fmt.Errorf("%w: 大写字母、小写字母、数字、特殊字符至少包含三类", ErrPasswordWeak)
+	}
+	return nil
+}
+
 // ConfirmIAM 把 IAM 票从「已签发」推进到「可用」。
 //
 // 幂等：已确认的票重复调用仍返回 {"code":0}（2026-10-29 实测连打三次）。
@@ -495,12 +630,22 @@ func (c *Client) authHeaders(a *auth.Auth) map[string]string {
 	return h
 }
 
-// iamCall 调 IAM 接口。
+// iamCall 调 IAM 接口（POST、不带票：发码 / 登录类）。
 //
 // IAM 的信封与桌面端那套不一样：成功是 `{"code":"OK","data":…}`（**字符串**码），
 // 失败是 `{"code":"COMMON_INVALID_ARGUMENT","message":…}` 且常配 HTTP 400。
 // 所以不能复用 smsCall。
 func (c *Client) iamCall(ctx context.Context, path string, body any, action string) (map[string]any, error) {
+	return c.iamDo(ctx, http.MethodPost, path, "", body, action)
+}
+
+// iamAccountCall 带 IAM 票调账号类接口（设置密码等，需要 Authorization）。
+func (c *Client) iamAccountCall(ctx context.Context, method, path, token string, body any, action string) (map[string]any, error) {
+	return c.iamDo(ctx, method, path, token, body, action)
+}
+
+// iamDo 是 IAM 请求的公共实现（信封解析与错误翻译都在这里）。
+func (c *Client) iamDo(ctx context.Context, method, path, token string, body any, action string) (map[string]any, error) {
 	_, origin := c.Origins()
 	if origin == "" {
 		origin = Origin
@@ -515,8 +660,11 @@ func (c *Client) iamCall(ctx context.Context, path string, body any, action stri
 	//
 	// 补头是安全的：iam/confirm 带与不带都是 {"code":0}，
 	// user_info 也是 200（2026-11-03 线上实测）。
-	resp, err := c.doJSON(ctx, nil, http.MethodPost, strings.TrimRight(origin, "/")+IamBase+path, body,
-		c.clientIDHeaders())
+	headers := c.clientIDHeaders()
+	if token = stripBearerToken(token); token != "" {
+		headers["Authorization"] = "Bearer " + token
+	}
+	resp, err := c.doJSON(ctx, nil, method, strings.TrimRight(origin, "/")+IamBase+path, body, headers)
 	if err != nil {
 		return nil, err
 	}
@@ -558,15 +706,26 @@ func iamBusinessError(code, message string) error {
 		msg = code
 	}
 	lower := strings.ToLower(msg)
+	upper := strings.ToUpper(strings.TrimSpace(code))
 	switch {
+	case upper == "AUTH_ACCOUNT_OR_PASSWORD_INVALID" || upper == "AUTH_CREDENTIAL_INVALID" ||
+		upper == "IAM_PASSWORD_INVALID" || upper == "ACCOUNT_OLD_PASSWORD_INVALID" ||
+		upper == "AUTH_OLD_PASSWORD_INVALID":
+		return fmt.Errorf("%w: %s", ErrPasswordRejected, msg)
+	case upper == "AUTH_ACCOUNT_DISABLED" || upper == "200009":
+		return fmt.Errorf("%w: %s", ErrAccountDisabled, msg)
+	case upper == "AUTH_ACCESS_TOKEN_EXPIRED" || upper == "AUTH_ACCESS_TOKEN_INVALID" ||
+		upper == "AUTH_ACCESS_TOKEN_REVOKED" || upper == "IAM_SESSION_EXPIRED" ||
+		upper == "IAM_SESSION_REVOKED":
+		return &Error{Kind: ErrSessionDead, Status: 401, Msg: "登录态已失效（" + msg + "）"}
 	case strings.Contains(lower, "captcha"):
 		return fmt.Errorf("%w: %s", ErrCaptchaRejected, msg)
 	case strings.Contains(lower, "verification") || strings.Contains(lower, "code"):
 		return fmt.Errorf("%w: %s", ErrSmsCodeRejected, msg)
 	case strings.Contains(lower, "phone"):
 		return fmt.Errorf("%w: %s", ErrPhoneRejected, msg)
-	case strings.HasPrefix(code, "COMMON_RATE") || code == "TOO_MANY_REQUESTS":
-		return fmt.Errorf("%w: %s", ErrSmsCodeRejected, msg)
+	case strings.HasPrefix(upper, "COMMON_RATE") || upper == "TOO_MANY_REQUESTS":
+		return fmt.Errorf("%w: %s", ErrRateLimited, msg)
 	}
 	return &Error{Kind: ErrClient, Status: 400, Msg: msg}
 }

@@ -325,6 +325,11 @@ type Config struct {
 		// 实测三个 raccoon-* 全被标成 false，而默认模型就是其中之一。
 		// 设 false 可以回到「只列上游展示的模型」。
 		IncludeUpstreamHidden *bool `json:"include_upstream_hidden"`
+		// Redirect 是模型重定向表（请求名 → 上游 id），例如
+		// deepseek-flash → sn-deepseek-v4-1-flash-1017：上游 id 常带 `sn-` 这类
+		// 非标准前缀，客户端想用干净名字调时在这里配。与 Aliases 同义、合并生效，
+		// 冲突时 Redirect 优先；重定向名会出现在 /v1/models 里供客户端发现。
+		Redirect map[string]string `json:"redirect,omitempty"`
 	} `json:"models"`
 
 	ShutdownTimeoutSeconds int `json:"shutdown_timeout_seconds"`
@@ -1155,19 +1160,30 @@ func boolStr(b bool) string {
 // 这类段提交即全量：深合并会把用户删掉的行用旧值补回来，表现就是
 // 「删了保存又出现」。所以它们整段替换，不做递归合并。
 var setSectionKeys = map[string]bool{
-	"aliases": true,
+	"aliases":         true,
+	"models.redirect": true,
 }
 
 // mergeMaps 深合并（嵌套对象逐键覆盖），集合型段整段替换。
+// 支持点分路径（models.redirect）：嵌套段里的集合型 map 同样不能深合并，
+// 否则面板删掉一行重定向、保存后又被磁盘旧值补回来。
 func mergeMaps(cur, incoming map[string]any) map[string]any {
+	return mergeMapsAt(cur, incoming, "")
+}
+
+func mergeMapsAt(cur, incoming map[string]any, prefix string) map[string]any {
 	for k, v := range incoming {
-		if setSectionKeys[k] {
+		full := k
+		if prefix != "" {
+			full = prefix + "." + k
+		}
+		if setSectionKeys[full] {
 			cur[k] = v
 			continue
 		}
 		if inMap, ok := v.(map[string]any); ok {
 			if curMap, ok := cur[k].(map[string]any); ok {
-				cur[k] = mergeMaps(curMap, inMap)
+				cur[k] = mergeMapsAt(curMap, inMap, full)
 				continue
 			}
 		}

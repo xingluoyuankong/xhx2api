@@ -32,3 +32,24 @@ func TestAliasLookup(t *testing.T) {
 		t.Fatal("空别名表不应命中")
 	}
 }
+
+// TestMergeAliasesRedirectWins 守住 models.redirect 与 aliases 的合并口径：
+// 两张表都生效、冲突时 redirect 优先、空白裁剪、空表返回 nil。
+func TestMergeAliasesRedirectWins(t *testing.T) {
+	got := MergeAliases(
+		map[string]string{"gpt-4o": "raccoon-chat-ml-5-5", "deepseek-flash": "old-target"},
+		map[string]string{"deepseek-flash": "sn-deepseek-v4-1-flash-1017", " deepseek-v4-1-flash-1017 ": " sn-deepseek-v4-1-flash-1017 "},
+	)
+	if got["gpt-4o"] != "raccoon-chat-ml-5-5" {
+		t.Fatalf("aliases 应保留: %v", got)
+	}
+	if got["deepseek-flash"] != "sn-deepseek-v4-1-flash-1017" {
+		t.Fatalf("redirect 应覆盖 aliases: %v", got)
+	}
+	if got["deepseek-v4-1-flash-1017"] != "sn-deepseek-v4-1-flash-1017" {
+		t.Fatalf("键值空白应裁剪: %v", got)
+	}
+	if MergeAliases(nil, nil) != nil {
+		t.Fatal("两张空表应返回 nil")
+	}
+}

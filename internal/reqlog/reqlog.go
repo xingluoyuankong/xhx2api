@@ -48,7 +48,13 @@ type Event struct {
 	Attempts     int    `json:"attempts,omitempty"`
 	Rotations    int    `json:"rotations,omitempty"`
 	ClientIP     string `json:"client_ip,omitempty"`
-	UserAgent    string `json:"user_agent,omitempty"`
+	// EgressIP 是这次请求的出站 IP（与 ClientIP 配对成「入口 → 出口」）。
+	//
+	// 本机多 IP 出口时是账号绑定的公网 IP，代理出口是缓存到的实测出口；
+	// 直连或出口未启用时留空——不确定就不写，面板显示「?」而不是编地址。
+	// 记在事件里而不是事后按 uid 反查：账号换绑/配置热改后历史记录就对不上了。
+	EgressIP  string `json:"egress_ip,omitempty"`
+	UserAgent string `json:"user_agent,omitempty"`
 	// C2PASigner 是生图响应里 C2PA 清单的签名者（如 "OpenAI Media Service"）。
 	//
 	// 同一个模型名在上游可能落到不同厂商的后端——`raccoon-image-gen` 是

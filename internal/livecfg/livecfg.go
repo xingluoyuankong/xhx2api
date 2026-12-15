@@ -118,6 +118,30 @@ func (s Snapshot) Alias(name string) (string, bool) {
 	return "", false
 }
 
+// MergeAliases 合并两张模型映射表（aliases 与 models.redirect），后者优先。
+//
+// 返回新 map，不改入参；两边都为空时返回 nil，保持「空 = 无别名」语义，
+// 让调用方还能按旧约定回退到启动时注入的静态表。键值两端的空白顺手裁掉——
+// 配置文件里手写 `"deepseek-flash ": "sn-..."` 不该变成一条永远匹配不上的别名。
+func MergeAliases(aliases, redirect map[string]string) map[string]string {
+	if len(aliases) == 0 && len(redirect) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(aliases)+len(redirect))
+	add := func(src map[string]string) {
+		for k, v := range src {
+			k, v = strings.TrimSpace(k), strings.TrimSpace(v)
+			if k == "" || v == "" {
+				continue
+			}
+			out[k] = v
+		}
+	}
+	add(aliases)
+	add(redirect)
+	return out
+}
+
 // Hidden 判断模型是否在黑名单里（大小写不敏感）。
 func (s Snapshot) Hidden(model string) bool {
 	return hiddenIn(s.HiddenModels, model)

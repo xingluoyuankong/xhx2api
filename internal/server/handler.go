@@ -245,21 +245,58 @@ func protocolOf(path string) string {
 	return ""
 }
 
+// clientIP 返回请求的入口 IP。
+//
+// 只有对端是可信反代（回环 / 内网）时才采信转发头：nginx 用
+// X-Real-IP $remote_addr 覆盖写入（客户端自填的同名头会被盖掉），优先；
+// X-Forwarded-For 是追加链（$proxy_add_x_forwarded_for 把客户端自带的
+// 值留在前面），取最后一段才是反代看到的那一跳——原来的实现在取第一段，
+// 客户端随手带个 X-Forwarded-For 就能把日志里的入口 IP 改成任意值。
+// 头值必须是合法 IP 才采信（不把任意字符串写进请求账本）；直连（对端
+// 不是反代）一律用 TCP 对端地址，转发头可以伪造。
 func clientIP(r *http.Request) string {
-	if v := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); v != "" {
-		if i := strings.Index(v, ","); i > 0 {
-			return strings.TrimSpace(v[:i])
-		}
-		return v
-	}
-	if v := strings.TrimSpace(r.Header.Get("X-Real-IP")); v != "" {
-		return v
-	}
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	peer, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
-		return r.RemoteAddr
+		peer = r.RemoteAddr
 	}
-	return host
+	if !trustedProxyIP(peer) {
+		return peer
+	}
+	if ip := headerIP(r.Header.Get("X-Real-IP")); ip != "" {
+		return ip
+	}
+	parts := strings.Split(r.Header.Get("X-Forwarded-For"), ",")
+	for i := len(parts) - 1; i >= 0; i-- {
+		if ip := headerIP(parts[i]); ip != "" {
+			return ip
+		}
+	}
+	return peer
+}
+
+// trustedProxyIP 报告对端地址是否可信反代（本机或私网）。
+//
+// 生产是 nginx 在本机回环反代（127.0.0.1 / ::1）；内网多机反代也在私网段。
+// 公网直连对端出现的转发头不可信。
+func trustedProxyIP(addr string) bool {
+	ip := net.ParseIP(strings.TrimSpace(addr))
+	if ip == nil {
+		return false
+	}
+	return ip.IsLoopback() || ip.IsPrivate()
+}
+
+// headerIP 解析一个转发头里的 IP；空串或非法值返回 ""。
+func headerIP(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	ip := net.ParseIP(raw)
+	if ip == nil {
+		return ""
+	}
+	return ip.String()
 }
 
 type traceKey struct{}
@@ -284,6 +321,9 @@ type requestTrace struct {
 	total      int64
 	clientIP   string
 	userAgent  string
+	// egressIP 是最近一次选号得到的账号绑定的出口 IP（与 clientIP 配成
+	// 「入口 → 出口」）；未启用出口或未知时为空。
+	egressIP string
 	// c2pa 是生图响应的 C2PA 签名者，只有 images 协议会填（见 images_url.go）。
 	c2pa string
 }
@@ -305,7 +345,7 @@ func (t *requestTrace) event(status int) reqlog.Event {
 		Prompt: t.prompt, Completion: t.completion, Total: t.total,
 		UsageMissing: t.usageMissing(),
 		Stream:       t.stream, Attempts: t.attempts, Rotations: t.rotations,
-		ClientIP: t.clientIP, UserAgent: t.userAgent, C2PASigner: t.c2pa,
+		ClientIP: t.clientIP, EgressIP: t.egressIP, UserAgent: t.userAgent, C2PASigner: t.c2pa,
 	}
 }
 
@@ -484,6 +524,7 @@ func (h *Handler) models(w http.ResponseWriter, r *http.Request) {
 	}
 	data := make([]map[string]any, 0, 16)
 	seen := map[string]bool{}
+	seenLower := map[string]bool{}
 	for _, mi := range h.cfg.Upstream.Catalog() {
 		// 上游的 visible=false 只表示「不在官网模型选择器里」，不代表不可调用：
 		// 实测三个 raccoon-* 都被标成 false，而其中一个正是网关的默认模型。
@@ -492,6 +533,7 @@ func (h *Handler) models(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		seen[mi.ID] = true
+		seenLower[strings.ToLower(mi.ID)] = true
 		entry := map[string]any{
 			"id": mi.ID, "object": "model", "created": 0, "owned_by": "raccoon",
 			"name": mi.Name, "context_length": mi.ContextWindow,
@@ -514,6 +556,51 @@ func (h *Handler) models(w http.ResponseWriter, r *http.Request) {
 			entry["unlisted"] = true
 		}
 		data = append(data, entry)
+	}
+	// 模型重定向 / 别名也列出来：客户端靠 /v1/models 发现模型，别名不进列表就只能
+	// 手填；上游 id 带 sn- 前缀（非标准名）时，下拉里只看到 sn-* 更没法用。
+	// alias_of 指回上游 id，能力与上下文从目标目录项继承；目标不在目录里也照列
+	// （这类目标实测可调用，如 raccoon-chat-ml-5-5）。
+	if table := h.aliasTable(); len(table) > 0 {
+		names := make([]string, 0, len(table))
+		for name := range table {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			target := table[name]
+			lower := strings.ToLower(name)
+			if seen[name] || seenLower[lower] || h.hidden(name) || h.hidden(target) ||
+				upstream.IsImageModel(name, h.imageAliases()) {
+				continue
+			}
+			seen[name] = true
+			seenLower[lower] = true
+			entry := map[string]any{
+				"id": name, "object": "model", "created": 0, "owned_by": "raccoon",
+				"alias_of": target, "note": "模型重定向：请求名映射到上游 " + target,
+				"capabilities": map[string]any{"tools": true, "stream": true},
+			}
+			if mi, ok := h.cfg.Upstream.ResolveModel(target); ok {
+				entry["name"] = mi.Name
+				entry["context_length"] = mi.ContextWindow
+				entry["max_output_tokens"] = mi.MaxOutput
+				entry["capabilities"] = map[string]any{
+					"vision": mi.VL, "reasoning": mi.Reasoning, "tools": true, "stream": true,
+				}
+				if mi.Credits != "" {
+					entry["credits"] = mi.Credits
+				}
+				if mi.BillingStatus != "" {
+					entry["billing_status"] = mi.BillingStatus
+					entry["free_note"] = mi.FreeNote
+					entry["base_credits"] = mi.BaseCredits
+				}
+			} else {
+				entry["name"] = target
+			}
+			data = append(data, entry)
+		}
 	}
 	// 生图模型是网关合成的：上游目录里不列图片模型（model_catalog 只有对话），
 	// 但客户端需要有个名字可填，否则根本发现不了这条能力。
@@ -637,6 +724,11 @@ func (h *Handler) resolveModel(name string) (string, error) {
 			Msg: fmt.Sprintf("模型 %s 已被网关禁用", name)}
 	}
 	if target, ok := h.alias(name); ok {
+		// 目标在隐藏名单里同样拒绝：否则给隐藏模型配个别名就能绕过黑名单。
+		if h.hidden(target) {
+			return "", &modelError{Status: http.StatusForbidden, Code: "model_hidden",
+				Msg: fmt.Sprintf("模型 %s 已被网关禁用", target)}
+		}
 		return target, nil
 	}
 	if _, ok := h.cfg.Upstream.ResolveModel(name); ok {
@@ -669,14 +761,20 @@ type modelError struct {
 
 func (e *modelError) Error() string { return e.Msg }
 
-// alias 查别名表：热配置优先，空表回退启动时注入的静态表。
-func (h *Handler) alias(name string) (string, bool) {
+// aliasTable 取当前生效的模型映射表（aliases 与 models.redirect 已在写入快照时
+// 合并）：热配置优先，空表回退启动时注入的静态表。
+func (h *Handler) aliasTable() map[string]string {
 	if h.cfg.Live != nil {
 		if s := h.cfg.Live.Load(); len(s.Aliases) > 0 {
-			return s.Alias(name)
+			return s.Aliases
 		}
 	}
-	return lookupAlias(h.cfg.Aliases, name)
+	return h.cfg.Aliases
+}
+
+// alias 查别名表：大小写不敏感。
+func (h *Handler) alias(name string) (string, bool) {
+	return lookupAlias(h.aliasTable(), name)
 }
 
 // imageAliases 取当前生效的生图模型别名表（热配置优先）。
@@ -816,6 +914,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		if tr != nil {
 			tr.uid = a.UID
 			tr.account = a.Snapshot().Nickname
+			tr.egressIP = h.egressIPOf(a.UID)
 		}
 		// 续期：临期主动刷，避免把 401 打到上游。
 		if _, rerr := h.cfg.Upstream.RefreshTokenIfNeeded(r.Context(), a, h.cfg.RefreshSkew); rerr != nil {
@@ -1308,6 +1407,17 @@ func (h *Handler) promptText() string {
 		}
 	}
 	return h.cfg.PromptText
+}
+
+// egressIPOf 返回账号当前的出口 IP（只读、不探测）。
+//
+// 换号时每轮覆盖：最终留下的就是最后选到的那个账号的出口。直连/未启用
+// 出口时返回空，不在这里现场探测（请求路径上不花网络时间）。
+func (h *Handler) egressIPOf(uid string) string {
+	if h.cfg.Upstream == nil || uid == "" {
+		return ""
+	}
+	return h.cfg.Upstream.EgressIPFast(uid)
 }
 
 func (h *Handler) requestLogClientInfo() bool {

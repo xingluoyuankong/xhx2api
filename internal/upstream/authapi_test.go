@@ -13,6 +13,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/rsfree/xhx2api/internal/auth"
 )
 
 // TestEncryptCredentialRoundTrip 守卫加密口径：base64(iv‖AES-CFB 密文)，无填充。
@@ -522,5 +524,204 @@ func TestIamCallSendsClientIdentity(t *testing.T) {
 	}
 	if h.Get("X-Client-Version") == "" {
 		t.Error("X-Client-Version 为空")
+	}
+}
+
+// TestLoginWithPasswordEncryptsCredentials 守住 IAM 密码登录口径：
+//
+//	POST /api/iam/v1/auth/login/password/phone
+//	body {nation_code, phone(密文), password(密文)}，不带 Authorization
+//
+// 两个参数都用同一个 EncryptCredential 加密（明文会被上游拒）；拿票后必须
+// 先 confirmIAM 再 user_info，最后补绑可信设备——与短信登录的 IAM 分支同路。
+func TestLoginWithPasswordEncryptsCredentials(t *testing.T) {
+	fakeJWT := "eyJhbGciOiJIUzI1NiJ9." + base64.RawURLEncoding.EncodeToString(
+		[]byte(`{"sub":"pu-01a18645","exp":1795846062}`)) + ".sig"
+
+	var paths []string
+	var loginMethod, loginAuth string
+	var loginBody map[string]string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths = append(paths, r.URL.Path)
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/iam/v1/auth/login/password/phone":
+			loginMethod, loginAuth = r.Method, r.Header.Get("Authorization")
+			if err := json.NewDecoder(r.Body).Decode(&loginBody); err != nil {
+				t.Errorf("登录 body 解析失败: %v", err)
+			}
+			fmt.Fprintf(w, `{"code":"OK","message":"success","data":{"access_token":%q,"token_type":"Bearer"}}`, fakeJWT)
+		case "/api/web/auth/v1/iam/confirm":
+			fmt.Fprint(w, `{"code":0,"message":"success"}`)
+		case "/api/web/auth/v1/user_info":
+			// 故意不带 trusted_device：模拟查不到设备态，断言登录流程仍会补绑
+			fmt.Fprint(w, `{"code":0,"message":"success","data":{"id":"7815106","name":"RaccoonEmily"}}`)
+		case "/api/web/auth/v1/devices_current_bind":
+			fmt.Fprint(w, `{"code":0,"message":"success","data":{"device_id":"dev-x","trusted_device":true}}`)
+		default:
+			t.Errorf("意外端点: %s", r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+
+	c := New()
+	c.SetAgentHosts(srv.URL, srv.URL+"/api/web/auth/v1")
+	c.SetAPIHosts(srv.URL, srv.URL)
+
+	a, err := c.LoginWithPassword(context.Background(), "86", "138 0000-0000", "TestPass123!")
+	if err != nil {
+		t.Fatalf("密码登录失败: %v", err)
+	}
+	if a.UID != "7815106" {
+		t.Fatalf("uid 应纠正为数字，实际 %q", a.UID)
+	}
+	if loginMethod != http.MethodPost {
+		t.Fatalf("密码登录应为 POST，实际 %s", loginMethod)
+	}
+	if loginAuth != "" {
+		t.Fatalf("密码登录请求不应带 Authorization: %q", loginAuth)
+	}
+	if loginBody["nation_code"] != "86" {
+		t.Fatalf("nation_code 丢失: %v", loginBody)
+	}
+	if loginBody["phone"] == "13800000000" || loginBody["password"] == "TestPass123!" {
+		t.Fatalf("手机号/密码不能明文发出: %v", loginBody)
+	}
+	for field, want := range map[string]string{"phone": "13800000000", "password": "TestPass123!"} {
+		raw, derr := base64.StdEncoding.DecodeString(loginBody[field])
+		if derr != nil || len(raw) <= 16 {
+			t.Fatalf("%s 不是 base64(iv‖密文): %q", field, loginBody[field])
+		}
+		plain, derr := decryptCFB(raw[16:], raw[:16], CredentialKey)
+		if derr != nil || plain != want {
+			t.Fatalf("%s 解密结果 %q（err=%v），期望 %q", field, plain, derr, want)
+		}
+	}
+	idx := func(p string) int {
+		for i, v := range paths {
+			if v == p {
+				return i
+			}
+		}
+		return -1
+	}
+	login, confirm, profile := idx("/api/iam/v1/auth/login/password/phone"), idx("/api/web/auth/v1/iam/confirm"), idx("/api/web/auth/v1/user_info")
+	if login < 0 || confirm < 0 || profile < 0 || !(login < confirm && confirm < profile) {
+		t.Fatalf("顺序应为 login → iam/confirm → user_info，实际 %v", paths)
+	}
+	if idx("/api/web/auth/v1/devices_current_bind") < 0 {
+		t.Fatalf("登录后应自动补绑可信设备，实际 %v", paths)
+	}
+}
+
+// TestLoginWithPasswordCredentialError 密码错误归 ErrPasswordRejected（不是服务故障）。
+func TestLoginWithPasswordCredentialError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		fmt.Fprint(w, `{"code":"AUTH_ACCOUNT_OR_PASSWORD_INVALID","message":"account or password invalid","request_id":"reqiam-x","details":{}}`)
+	}))
+	defer srv.Close()
+
+	c := New()
+	c.SetAgentHosts(srv.URL, srv.URL+"/api/web/auth/v1")
+	c.SetAPIHosts(srv.URL, srv.URL)
+
+	_, err := c.LoginWithPassword(context.Background(), "86", "13800000000", "wrong-pass")
+	if !errors.Is(err, ErrPasswordRejected) {
+		t.Fatalf("密码错误应归 ErrPasswordRejected，得到 %v", err)
+	}
+}
+
+// TestIamPasswordErrors 守住 IAM 错误码到哨兵错误的映射：
+// 密码类不能落进 SMS 的 verification/code 分支，限流不能再说成「验证码错误」。
+func TestIamPasswordErrors(t *testing.T) {
+	cases := []struct {
+		code string
+		msg  string
+		want error
+	}{
+		{"AUTH_ACCOUNT_OR_PASSWORD_INVALID", "account or password invalid", ErrPasswordRejected},
+		{"AUTH_CREDENTIAL_INVALID", "credential invalid", ErrPasswordRejected},
+		{"IAM_PASSWORD_INVALID", "password invalid", ErrPasswordRejected},
+		{"AUTH_ACCOUNT_DISABLED", "account disabled", ErrAccountDisabled},
+		{"COMMON_RATE_LIMITED", "too many requests", ErrRateLimited},
+		{"TOO_MANY_REQUESTS", "slow down", ErrRateLimited},
+	}
+	for _, tc := range cases {
+		err := iamBusinessError(tc.code, tc.msg)
+		if !errors.Is(err, tc.want) {
+			t.Fatalf("%s 应映射到 %v，得到 %v", tc.code, tc.want, err)
+		}
+	}
+	err := iamBusinessError("AUTH_ACCESS_TOKEN_EXPIRED", "access token expired")
+	var apiErr *Error
+	if !errors.As(err, &apiErr) || apiErr.Kind != ErrSessionDead || !strings.Contains(err.Error(), "登录态已失效") {
+		t.Fatalf("过期票应归登录态失效，得到 %v", err)
+	}
+}
+
+// TestSetPasswordEncryptsAndSendsBearer 守住设置密码口径：
+// PUT /api/iam/v1/account/password/set，Bearer 票鉴权，body.password 必须是密文。
+func TestSetPasswordEncryptsAndSendsBearer(t *testing.T) {
+	var gotMethod, gotAuth, gotPath string
+	var body map[string]string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotMethod, gotAuth, gotPath = r.Method, r.Header.Get("Authorization"), r.URL.Path
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"code":"OK","message":"success","data":{}}`)
+	}))
+	defer srv.Close()
+
+	c := New()
+	c.SetAPIHosts(srv.URL, srv.URL)
+	a := &auth.Auth{Data: auth.Data{UID: "1", AccessToken: "tok-123"}}
+	if err := c.SetPassword(context.Background(), a, "StrongPass123!"); err != nil {
+		t.Fatalf("设置密码失败: %v", err)
+	}
+	if gotMethod != http.MethodPut || gotPath != "/api/iam/v1/account/password/set" {
+		t.Fatalf("请求形状不对: %s %s", gotMethod, gotPath)
+	}
+	if gotAuth != "Bearer tok-123" {
+		t.Fatalf("Authorization 不对: %q", gotAuth)
+	}
+	if body["password"] == "StrongPass123!" {
+		t.Fatalf("密码不能明文发出: %v", body)
+	}
+	raw, err := base64.StdEncoding.DecodeString(body["password"])
+	if err != nil || len(raw) <= 16 {
+		t.Fatalf("password 不是 base64(iv‖密文): %q", body["password"])
+	}
+	plain, err := decryptCFB(raw[16:], raw[:16], CredentialKey)
+	if err != nil || plain != "StrongPass123!" {
+		t.Fatalf("解密结果 %q（err=%v）", plain, err)
+	}
+}
+
+// TestSetPasswordRejectsWeakLocally 弱密码本地就拦，不发请求。
+func TestSetPasswordRejectsWeakLocally(t *testing.T) {
+	called := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		called = true
+		fmt.Fprint(w, `{"code":"OK","data":{}}`)
+	}))
+	defer srv.Close()
+
+	c := New()
+	c.SetAPIHosts(srv.URL, srv.URL)
+	a := &auth.Auth{Data: auth.Data{UID: "1", AccessToken: "tok"}}
+	for _, weak := range []string{"", "short1A", "alllowercase1", "12345678", "abcdefgh", "Test Pass123!", strings.Repeat("Aa1!", 9)} {
+		if err := c.SetPassword(context.Background(), a, weak); !errors.Is(err, ErrPasswordWeak) {
+			t.Fatalf("弱密码 %q 应本地报 ErrPasswordWeak，得到 %v", weak, err)
+		}
+	}
+	if called {
+		t.Fatal("弱密码不应发请求")
+	}
+	for _, ok := range []string{"StrongPass123!", "Aa1!aaaa", "Abcdef1!", "Passw0rd#"} {
+		if err := validateNewPassword(ok); err != nil {
+			t.Fatalf("%q 应当合规，得到 %v", ok, err)
+		}
 	}
 }

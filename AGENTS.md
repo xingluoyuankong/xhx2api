@@ -65,9 +65,18 @@ tag 与 `latest`（默认分支）。
 - 配置保存有**两种语义**，别混：`SaveConfig` 走合并（表单只提交它管的键，
   没提交的键保持磁盘旧值），`ReplaceConfig` 以提交为准（JSON 编辑器提交整份，
   没提到的已知键就是删除）。合并语义天然「只能加不能删」，所以集合型配置段
-  （`setSectionKeys`，目前是 `aliases`）必须整段替换——否则面板里删掉一行、
-  保存后又冒出来。`?mode=replace` 由前端 JSON 视图带上；replace 模式会拒空对象、
+  （`setSectionKeys`，目前是 `aliases` 与 `models.redirect`）必须整段替换——否则面板里删掉一行、
+  保存后又冒出来。`models.redirect` 是点分路径：`mergeMaps` 递归时按 `prefix.key`
+  命中，嵌套 map 段同样不能深合并。`?mode=replace` 由前端 JSON 视图带上；replace 模式会拒空对象、
   且漏掉 `api_key` 时沿用旧值（否则会重新随机生成，全客户端 401）。
+- 模型重定向 = `models.redirect`（请求名 → 上游 id，热改）+ 兼容 `aliases`，在
+  `applyHotConfig` / 初始快照里用 `livecfg.MergeAliases` 合并（redirect 优先、键值裁空白）。
+  `/v1/models` 把映射表展开成条目（`alias_of` 指回上游 id、继承目标能力/上下文；与目录同名、
+  被隐藏、或目标被隐藏的不列）；`resolveModel` 对隐藏目标同样 403（不能靠别名绕过黑名单）。
+  面板配置表单的 map 字段每行支持 `:` / `=` / `->` / `→`，读取渲染成 `key: value`。
+  模型页（`#models`）顶部另有「模型重定向」行编辑器（`#mdRedirectRows`，请求名 → 上游 id，
+  上游 id 挂 `#mdModelIds` datalist 从目录自动补全；保存走 `POST /panel/api/config` 合并语义
+  只提交 `models.redirect`，保存后重拉 `/panel/api/models` 刷新别名标签）。
 
 ## 上游实测记录（改代码前先读）
 
@@ -90,6 +99,8 @@ tag 与 `latest`（默认分支）。
 | uid 还是 `pu-…` = 资料没取到 | office 域 uid 是纯数字；`pu-` 前缀是 IAM 主体，说明 `user_info` 没通（未确认票/票过期），别当正常账号用 | 同上 |
 | 「无续期令牌」不是坏号 | 只是没有 `refresh_token`（客户端目录 / 手机号导入的 IAM 票都只有 access_token，约 30 天）。号能正常用，到期前必须重新登录/导入 | `panel/app.js` 的 `has_refresh` 标签、`auth.Auth.RefreshToken` |
 | 邀请归因字段：旧 `inviter_user_id` vs 新 `invite_code` | **都不在登录 body 里生效**：官方 1.3.2 把 `?invite_code=`（及 utm 等）构造成归因快照，在首次 `POST /api/web/auth/v1/iam/confirm`（200901 要求确认时）作为 JSON body 提交：`{registration_entry:"register",invite_code?,inviter_user_id?,registration_attribution:{registration_source:"web",…}}`。旧 `inviter_user_id` 仅桌面端 `login_with_sms` 认，实测不落库也不给分 | `upstream.confirmIAM` / `registrationAttribution`、`panel` 短信登录「邀请码」 |
+| 账号密码登录（社区站 / 官网登录页「密码登录」） | 走 IAM：`POST /api/iam/v1/auth/login/password/phone`，body `{nation_code, phone(密文), password(密文)}`；phone/password 都走同一个 `encryptCredential`（AES-128-CFB + `senseraccoon2023` + `base64(iv‖ct)`）；**不带 Authorization、不需要验证码**；成功 `data.access_token`，失败 401 `AUTH_ACCOUNT_OR_PASSWORD_INVALID`（假号 13900000001 实测）/ `AUTH_ACCOUNT_DISABLED` / 429 `COMMON_RATE_LIMITED`。桌面端旧通道 `/api/web/auth/v1/login_with_password` 仍在，但网页/社区走 IAM。拿票后与短信 IAM 分支完全同路（`iam/confirm` → `user_info` → 补绑设备）。前提：账号 `password_status=set` | `upstream.LoginWithPassword`、面板「添加账号 → 账号密码」`POST /panel/api/login/password`；测试 `TestLoginWithPasswordEncryptsCredentials`、`TestLoginWithPasswordCredentialError`、`TestIamPasswordErrors` |
+| 给接码号设登录密码 | 接码注册的号 `password_status` 可能为 `unset`；有有效 IAM 票时可 `PUT /api/iam/v1/account/password/set`，body `{password: 密文}`，Bearer 票鉴权（口径来自 xiaohuanxiong.com/account 账号页 `setPassword(encryptCredential(...))`）。规则：8–32 位非空格 ASCII（0x21–0x7e），大写/小写/数字/特殊字符至少三类；本地先校验（`ErrPasswordWeak`）。密码只加密后转发，不落盘不写日志 | `upstream.SetPassword`/`validateNewPassword`、面板账号行「设密码」`POST /panel/api/accounts/{uid}/set-password`；测试 `TestSetPasswordEncryptsAndSendsBearer`、`TestSetPasswordRejectsWeakLocally`、`TestPasswordStatusNever401` |
 | 邀请好友活动「邀请好友，赚积分」（2026-12-15 上线） | `GET /api/web/points/v1/tasks` 的 `data.invite`：`invite_code`、`register_reward_points:3000`、`granted_points`、`registered_invitee_count`、`remaining_reward_invitees:20`。邀请人：好友注册得 1500 + 好友完成后续任务再得 1500（每人最高 3000，20 人上限 60000）；被邀请新用户最高 12000（注册 3000 + 桌面端 3000 + 移动端 3000 + 7 日活跃 3 天 1000 + 30 日首次有效付费 2000）。落地页 `https://xiaohuanxiong.com/events/refer?code=<invite_code>`；旧的 `/invite` 组织邀请与积分无关 | `panel` 短信登录 `invite_code`、`upstream.registrationAttribution` |
 | 积分来源 / 任务面板（2026-12-15 实测） | 任务页 <https://xiaohuanxiong.com/events/tasks> 的权威接口是 `GET /api/web/points/v1/tasks`：`new_user_task_states`（`register_pack`/`desktop_login`/`mobile_login`）、`invitee_task_states`（受邀专属 `active_7d` 带 `active_days`/`deadline`、`first_payment`）、`invite`（`invite_code`/`register_reward_points`/`granted_points`/`registered_invitee_count`/`remaining_reward_invitees`）。**金额与任务集合都会变**：12-14 新加受邀任务，12-15 页面「赛事加码·双倍积分」把邀请注册奖励从 1500 翻倍成 3000（接口直接回 `register_reward_points:3000`）⇒ 网关不写死清单：已知 key 映射中文名/积分，未知 key 与状态原样透传，面板自动跟随。限时活动另有两项：冬季 21 天打卡（网关自动）、AI 真任务挑战赛（投稿评奖，人工） | `upstream.Tasks`、`upstream.PointAudit.Tasks`（接 `panel` 积分页「任务 / 邀请」列）；测试 `TestTasksParsesKnownAndUnknown`、`TestPointAuditCarriesTasksAndDailyClaim`、`TestPointAuditDegradesWhenTasksUnavailable` |
 | 新号起始额度 | **9000 分**（注册礼 3000 自动 + 桌面端 3000 + 移动端 3000，后两笔入池即领） | `panel.claimWelcome` |
@@ -117,6 +128,7 @@ tag 与 `latest`（默认分支）。
 | 代理失败必须回落直连 + 按账号冷却 | 9 个号直连本来 200，被强制走代理后全部失败 = 自己制造的降级。`retryDirect` 当场用共享 client 重发（**必须用 GetBody 重建 body**，否则空 body 会被上游当参数错误）；`proxyFailCooldown=5min` 让后续请求直接走直连，不再撞建连超时，到期自动重试 | `client.retryDirect`、`proxyManager.inFailCooldown`/`usableFor`；测试 `TestProxyDialFailureFallsBackToDirect`、`TestProxyFailCooldownSkipsProxy` |
 | 代理作用域默认只覆盖积分域 | 供应商往往只给部分用户名开通（实测 11 个号里只有 2 个能建隧道，其余 SOCKS5 码 3 = network unreachable）。全局启用会让另外 9 个号的**聊天**也断，而聊天直连本来是好的。`scope=points`（默认）只让 `/api/web/points/` 与 `/points/grant` 走代理 | `ProxyConfig.appliesTo`；测试 `TestProxyScopeDefaultsToPoints` |
 | 日志要能直接对上「哪个出口出事」 | 启动时逐账号打印 `[proxy] 账号=X 来源=user:***@host:port 出口=IP`；失败时打一行 `[proxy] 账号=… 来源=… 出口=… METHOD /path -> HTTP 403`。密码一律脱敏；出口查不到显示 `?` 而不是编一个地址 | `LogProxyEgress`、`logProxiedFailure`、`ProxyRoute` |
+| 请求账本要能对上「入口 → 出口」IP | `reqlog.Event` 记 `client_ip`（入口，受 `logging.request_client_info` 开关控制）与 `egress_ip`（出口：egress local 是账号绑定 IP，代理出口读已测缓存）；选号时写入、换号时覆盖成最后选到的号。**入口 IP 只信可信反代（回环/私网对端）的转发头**：`X-Real-IP` 优先（nginx 用 `$remote_addr` 覆盖写），没有时取 `X-Forwarded-For` 末段（`$proxy_add_x_forwarded_for` 是追加链，客户端自带的第一段可伪造——旧实现取第一段，随手带头就能改日志里的入口 IP）；头值必须是合法 IP，直连对端一律用 `RemoteAddr`。请求路径上只能调 `EgressIPFast`（只读不探测，代理模式下调 `EgressIP` 会同步回显请求拖慢记账）。面板请求记录「IP 出入口」列显示 `入口 → 出口`（未知显示 `?`），搜索按 IP 可命中 | `reqlog.Event`、`server.requestTrace.egressIP`/`egressIPOf`、`server.clientIP`/`trustedProxyIP`、`upstream.EgressIPFast`、`panel/app.js` 的 `ipRouteTag`；测试 `TestRequestLogRecordsIngressAndEgressIP`、`TestEgressIPFastIsReadOnly`、`TestClientIP` |
 | 登录类错误以 HTTP 400 + 信封 code 返回 | 不能先看状态码，否则业务码被吞，面板只剩「http 400」看不懂 | `upstream.smsCall` / `smsBusinessError` |
 | 上游 `visible:false` | 3 个 `raccoon-*` 全标 false，但可调用（默认模型 `raccoon-8c4485` 就是其中之一）。**不能按它过滤 /v1/models**，否则客户端看不到默认模型 | `server.ExcludeUpstreamHidden`（零值=全列）、`models.include_upstream_hidden` |
 | `raccoon-chat-ml-5-5` | 不在目录里，但实测 HTTP 200；默认别名 `gpt-4o`/`claude-*` 指向它。模型页把它列为「目录外」 | `panel.models` 的 `orphans` |

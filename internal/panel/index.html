@@ -232,6 +232,20 @@
 
     <!-- ══ 模型 ══ -->
     <section class="view" id="view-models" hidden>
+      <div class="box" id="mdRedirectBox">
+        <header>
+          <h3>模型重定向 <span class="hint">客户端用左边名字调用 → 自动改写成右边上游 id；保存即生效</span></h3>
+          <span class="grow"></span>
+          <span class="note" id="mdRedirectNote">—</span>
+          <button class="xs" type="button" id="btnAddRedirect">+ 添加一行</button>
+          <button class="xs primary" type="button" id="btnSaveRedirects">保存重定向</button>
+        </header>
+        <div class="pad">
+          <div class="rdr-list" id="mdRedirectRows"></div>
+          <datalist id="mdModelIds"></datalist>
+          <div class="hint rdr-hint">上游 id 常带 <code>sn-</code> 这类非标准前缀（如 <code>sn-deepseek-v4-1-flash-1017</code>）：左边填客户端习惯调用的名字（如 <code>deepseek-flash</code>），右边填上游 id（可从下拉选）。重定向名会出现在 <code>/v1/models</code> 供客户端发现；旧 <code>aliases</code> 仍生效，冲突时以这里为准；<code>models.hidden</code> 里的目标会被拒绝。按回车可直接保存。</div>
+        </div>
+      </div>
       <div class="box">
         <header>
           <h3>模型目录 <span class="hint">上游目录 · 别名 · 实测耗时 · 点模型 ID 或别名可复制</span></h3>
@@ -322,7 +336,7 @@
           <span class="note" id="reqNote">—</span>
         </header>
         <div class="fbar" id="reqFilter">
-          <input id="reqQ" type="search" placeholder="搜索模型 / 账号 / 协议 / 错误" aria-label="搜索请求记录">
+          <input id="reqQ" type="search" placeholder="搜索模型 / 账号 / 协议 / 错误 / IP" aria-label="搜索请求记录">
           <select id="reqOutcome" aria-label="按结果筛选">
             <option value="">全部结果</option>
             <option value="ok">成功</option>
@@ -341,6 +355,7 @@
           <table class="acc req">
             <thead><tr>
               <th scope="col">时间</th><th scope="col">协议</th><th scope="col">模型</th><th scope="col">账号</th>
+              <th scope="col" title="入口 IP（客户端来源）→ 出口 IP（账号出站）">IP 出入口</th>
               <th scope="col">状态</th><th scope="col" class="num">耗时</th><th scope="col" class="num">首字节</th>
               <th scope="col" class="num">Token</th><th scope="col">溯源</th><th scope="col">备注</th>
             </tr></thead>
@@ -377,6 +392,7 @@
         <button class="tab" data-tab="device">浏览器授权</button>
         <button class="tab" data-tab="client">客户端目录</button>
         <button class="tab" data-tab="sms">手机号</button>
+        <button class="tab" data-tab="password">账号密码</button>
       </div>
     </header>
     <div class="body">
@@ -475,10 +491,53 @@
           </div>
         </details>
       </div>
+
+      <div class="tab-panel" id="addTab-password" hidden>
+        <p class="hint">手机号 + 账号密码登录（账号需已设置密码）。<b>不需要短信验证码</b>，IAM 票到期后也能反复用密码重登；
+          没设过密码的接码号，先在账号池该行点「设密码」。</p>
+        <label class="fld"><span class="lb">手机号</span>
+          <input type="text" id="pwd-phone" placeholder="手机号（默认 +86）" inputmode="numeric" autocomplete="username">
+        </label>
+        <label class="fld"><span class="lb">密码</span>
+          <input type="password" id="pwd-password" placeholder="账号密码" autocomplete="current-password">
+        </label>
+        <div class="row-end">
+          <button class="primary" id="btn-pwd-login">密码登录</button>
+        </div>
+        <div class="hint">密码登录与短信登录走同一套平台身份：拿到的是同一张 IAM 票（30 天、无续期令牌），
+          登录后同样会自动确认会话、补齐资料并补绑可信设备。</div>
+        <div class="hint" id="pwd-status" style="margin-top:8px"></div>
+      </div>
     </div>
     <footer>
       <span class="grow"></span>
       <button id="btnCloseAdd">关闭</button>
+    </footer>
+  </div>
+</div>
+
+<!-- 设置登录密码（账号池行内「设密码」） -->
+<div class="veil" id="setpwdVeil">
+  <div class="dlg" style="width:440px">
+    <header>
+      <h3>设置登录密码</h3>
+      <div class="hint" id="setpwd-target">—</div>
+    </header>
+    <div class="body">
+      <label class="fld"><span class="lb">新密码</span>
+        <input type="password" id="setpwd-new" placeholder="8–32 位，字符类至少三类" autocomplete="new-password">
+      </label>
+      <label class="fld"><span class="lb">确认密码</span>
+        <input type="password" id="setpwd-confirm" placeholder="再输入一次" autocomplete="new-password">
+      </label>
+      <div class="hint">8–32 位非空格英文字符，大写字母 / 小写字母 / 数字 / 特殊字符至少三类。
+        密码加密后随请求发给上游，不写入配置、凭证或日志。设好后可在「添加账号 → 账号密码」用手机号 + 密码登录。</div>
+      <div class="hint" id="setpwd-status" style="margin-top:8px"></div>
+    </div>
+    <footer>
+      <span class="grow"></span>
+      <button id="btn-setpwd-cancel" type="button">取消</button>
+      <button class="primary" id="btn-setpwd-save" type="button">保存</button>
     </footer>
   </div>
 </div>

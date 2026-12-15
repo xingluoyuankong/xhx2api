@@ -257,9 +257,18 @@ env_key = "XHX_API_KEY"
 wire_api = "responses"
 ```
 
-**模型名**：`/v1/models` 来自上游目录。客户端写死的 `gpt-4o` / `claude-*` / `o3`
-这类名字会经 `aliases` 表映射到上游 id；目录非空时未知模型直接 400，不会白打一次
-上游。
+**模型名**：`/v1/models` 来自上游目录，并额外列出模型重定向 / 别名条目（带 `alias_of` 指回上游 id、继承目标的能力与上下文），客户端下拉可直接选到干净名字。上游 id 常带 `sn-` 这类非标准前缀（如 `sn-deepseek-v4-1-flash-1017`），在 `models.redirect`（兼容 `aliases`，冲突时 redirect 优先）里配「请求名 → 上游 id」：
+
+```json
+"models": {
+  "redirect": {
+    "deepseek-v4-1-flash-1017": "sn-deepseek-v4-1-flash-1017",
+    "deepseek-flash": "sn-deepseek-v4-1-flash-1017"
+  }
+}
+```
+
+「模型」页（`#models`）顶部有独立的「模型重定向」编辑器：左边填请求名、右边填上游 id（带下拉建议，可从目录直接选，支持增删行），保存即热生效；「配置 → 模型映射」里也有同一项（每行一条，冒号 / 等号都认）。客户端写死的 `gpt-4o` / `claude-*` / `o3` 仍走 `aliases`；目录非空时未知模型直接 400，不会白打一次上游；隐藏目标（`models.hidden`）的别名同样 403。
 
 ---
 
@@ -274,7 +283,7 @@ wire_api = "responses"
 | `api_key` | 随机生成 | `/v1/*` 与面板的密钥；空 = 不鉴权（仅本机） |
 | `auth_dir` / `state_file` | `./auths` / `./data/state.json` | 凭证目录 / 池状态 |
 | `default_model` | `raccoon-8c4485` | 请求未给 model 时使用 |
-| `aliases` | `gpt-4o → raccoon-chat-ml-5-5` 等 | 通用名映射 |
+| `aliases` | `gpt-4o → raccoon-chat-ml-5-5` 等 | 通用名映射（与 `models.redirect` 合并，冲突时 redirect 优先；热改生效） |
 | `upstream.*` | 见上表 | 四个基址 + 三档超时 + 客户端版本 |
 | `cooldown.plan_credit` | `12h` | 额度不足冷却（`0` = 到次日 04:00） |
 | `cooldown.soft_rate` / `soft_rate_max` | `60s` / `2h` | 限流软冷却基数与封顶 |
@@ -305,6 +314,7 @@ wire_api = "responses"
 | `images.cos.*` | 关闭 | 传腾讯云 COS，url 用 COS 地址。字段：`secret_id` / `secret_key` / `bucket`（含 APPID）/ `region` / `prefix` / `base_url`（CDN 域名）/ `public_read`（带 `x-cos-acl: public-read`）/ `signed_ttl_seconds`（>0 时给临时签名链接）。开了自动启用 `return_url`；**上传失败回落本地盘**，不影响出图 |
 | `models.hidden` | `[]` | 黑名单：不列出 + 点名拒绝 |
 | `models.include_upstream_hidden` | `true` | `/v1/models` 也列出上游 `visible=false` 的模型。关掉则只列它官网展示的（需重启） |
+| `models.redirect` | `{}` | 模型重定向（请求名 → 上游 id），如 `deepseek-flash → sn-deepseek-v4-1-flash-1017`：上游 id 带 `sn-` 非标准前缀时，客户端用干净名字调用；重定向名会出现在 `/v1/models`。热改生效 |
 | `server.min_output_tokens` | `2048` | 出站 `max_tokens` 下限。思考 token 算在额度里，客户端给 16/512 时正文会回空。**负数 = 关闭抬升**（0 会被当默认值 2048） |
 | `import.client_dirs` | `[]` | 额外扫描的客户端凭证路径（文件或目录）。默认按平台查标准位置；服务器部署留空即可 |
 | `login.callback_base` | 空 = 自动推导 | 浏览器授权完成后的回跳地址。本机留空（自动 `http://127.0.0.1:<端口>`）；线上填 `https://xhx2api.1task.cn` |
@@ -701,9 +711,9 @@ go run ./cmd/livecheck -base ... -key ... -all-models
 | 账号池（运营） | 7 项统计条（可点击筛选）、异常汇总条、搜索 / 状态 chips / 排序 / 分页；每号积分/签到/可信设备/冷却原因/在途/成功率/延迟；单号签到、刷新余额、暂停、启用/禁用、解冻、移除（凭证备份到 `auths/removed/`）；批量签到 / 冬季打卡 / 保活 / 刷余额 / 补绑设备；调度器排程与最近执行结果 |
 | 用量（观测） | KPI 卡（请求/成功率/tokens 构成）+ 按账号 / 按日明细（可排序），可重置 |
 | 积分（观测） | 积分来源体检：余额、近 7 天消耗、预计可用、每日 300 领取态（claimable/claimed）、三笔一次性奖励到账、任务 / 邀请列（实时读 `points/v1/tasks`：新人任务、受邀专属任务、邀请码/名额/奖励金额）、补领 |
-| 模型（配置） | 上游目录表格（倍率/标签/上下文/输出/别名/实测耗时），价格/能力筛选 + 排序，一键从上游刷新，点 ID/别名复制 |
+| 模型（配置） | 顶部「模型重定向」编辑器（请求名 → 上游 id，目标下拉建议、增删行、保存热生效）；上游目录表格（倍率/标签/上下文/输出/别名/实测耗时），价格/能力筛选 + 排序，一键从上游刷新，点 ID/别名复制 |
 | 配置（配置） | 表单视图只提交它管的键（服务端合并）+ JSON 全量编辑（替换模式），保存后热应用并列出需重启项 |
-| 运行日志（配置） | 请求记录（最近 N 条、结果筛选/搜索、指标摘要）+ 进程运行日志（终端质感、自动滚动） |
+| 运行日志（配置） | 请求记录（最近 N 条、结果筛选/搜索、指标摘要；每行「IP 出入口」= 入口 IP（客户端来源）→ 出口 IP（账号出站），搜索按 IP 可命中）+ 进程运行日志（终端质感、自动滚动） |
 
 ---
 
@@ -765,7 +775,11 @@ go run ./cmd/livecheck -base ... -key ... -all-models
   容器只有 veth，绑不上宿主机公网 IP。与 `upstream.proxy` 互斥：**egress 生效时
   优先**（一个请求只能从一个源地址出去），且不分 `scope`，所有带账号的出站都走。
   启动日志逐账号打印 `[egress] 账号=… 来源=local:IP 出口=IP`；绑源地址失败同代理
-  失败一样判 `gateway` 并回落直连，不罚号。
+  失败一样判 `gateway` 并回落直连，不罚号。请求记录同时落 `client_ip`（入口）与
+  `egress_ip`（出口，账号绑定 IP；代理模式读已测缓存，不额外探测）——面板「请求记录」
+  的「IP 出入口」列直接显示 `入口 → 出口`，归档 JSONL 里也是这两个字段。入口 IP 只采信
+  本机/内网反代写入的头（`X-Real-IP` 优先，其次 `X-Forwarded-For` 末段；头值须为合法 IP），
+  直连对端用 TCP 地址——客户端自填的 `X-Forwarded-For` 第一段不可信。
 - **归档不含正文**：请求体里有用户的代码与对话，落盘等于把隐私写进运维目录。
 - **`max_tokens` 有下限（2048）+ 空正文自动加额**：上游把思考 token 算进输出额度。
   真号实测 `sn-sensenova-6-8-flash`：`max_tokens=16/512` 时思考吃满、正文空且

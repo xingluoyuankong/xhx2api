@@ -305,3 +305,30 @@ func TestEgressRouteAndIP(t *testing.T) {
 		t.Fatal("关掉后 ProxyEnabled 应为 false")
 	}
 }
+
+// EgressIPFast 只读已知出口：本地模式给绑定 IP，未配置出口时为空，
+// 且不能因为查一次出口去发探测请求（请求路径上的埋点靠它）。
+func TestEgressIPFastIsReadOnly(t *testing.T) {
+	c := New()
+	if got := c.EgressIPFast("u1"); got != "" {
+		t.Fatalf("未配置出口时 EgressIPFast = %q，应为空", got)
+	}
+	c.SetEgress(EgressConfig{Mode: "local", LocalIPs: []string{"127.0.0.2", "127.0.0.3"}}, []string{"u1"})
+	want := c.EgressIP(context.Background(), "u1")
+	if got := c.EgressIPFast("u1"); got != want || got == "" {
+		t.Fatalf("EgressIPFast = %q，应为已绑定出口 %q", got, want)
+	}
+	if got := c.EgressIPFast(""); got != "" {
+		t.Fatalf("空 uid 应返回空，实得 %q", got)
+	}
+	// 未绑定过的 uid 只读返回空，不现场分配也不落盘。
+	if got := c.EgressIPFast("nobody"); got != "" {
+		t.Fatalf("未绑定 uid 应返回空，实得 %q", got)
+	}
+	// 代理模式且尚未探测：只读返回空，不触发同步回显探测。
+	c2 := New()
+	c2.SetProxy(ProxyConfig{Enabled: true, Template: "socks5h://u-{account}:pw@127.0.0.1:1", Scope: ProxyScopeAll})
+	if got := c2.EgressIPFast("u1"); got != "" {
+		t.Fatalf("代理未探测时 EgressIPFast = %q，应为空", got)
+	}
+}

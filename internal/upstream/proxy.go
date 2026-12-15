@@ -640,6 +640,21 @@ func (c *Client) EgressIP(ctx context.Context, uid string) string {
 	return c.proxy.EgressIP(ctx, uid)
 }
 
+// EgressIPFast 只读已知的出口 IP，不发探测请求（日志/请求账本埋点用）。
+//
+// 请求路径上不能调 EgressIP：代理模式下缓存过期会同步探测一次回显，等于
+// 把一句记账拖成一次网络抖动。本地多 IP 出口是内存绑定表、直接可读；代理
+// 出口只读缓存，还没测过就返回空——「不知道」比编一个地址诚实。
+func (c *Client) EgressIPFast(uid string) string {
+	if uid == "" {
+		return ""
+	}
+	if c.egress.usable() {
+		return c.egress.assignOf(uid)
+	}
+	return c.proxy.cachedEgress(uid)
+}
+
 // ProxyRoute 返回一行「来源 + 出口」描述，供日志与面板复用。
 //
 // 来源是「账号 → 出口身份」，出口是实测的公网 IP。两者必须一起看：
