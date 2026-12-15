@@ -16,7 +16,8 @@
     "claude-3-5-sonnet-20241022": "raccoon-090dd3",
     "claude-3-7-sonnet-20250219": "raccoon-090dd3",
     "o3": "raccoon-090dd3",
-    "o4-mini": "raccoon-090dd3"
+    "o4-mini": "raccoon-090dd3",
+    "sn-kimi-k3": "sn-kimi-k3-1-pro"
   },
   "upstream": {
     "llm_base": "",

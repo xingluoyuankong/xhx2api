@@ -285,7 +285,7 @@ wire_api = "responses"
 | `api_key` | 随机生成 | `/v1/*` 与面板的密钥；空 = 不鉴权（仅本机） |
 | `auth_dir` / `state_file` | `./auths` / `./data/state.json` | 凭证目录 / 池状态 |
 | `default_model` | `raccoon-090dd3` | 请求未给 model 时使用（上游目录的默认 chat 模型；改名/下线后请在面板更新） |
-| `aliases` | `gpt-4o → raccoon-090dd3` 等 | 通用名映射（与 `models.redirect` 合并，冲突时 redirect 优先；热改生效） |
+| `aliases` | `gpt-4o → raccoon-090dd3`、`sn-kimi-k3 → sn-kimi-k3-1-pro` 等 | 通用名映射（与 `models.redirect` 合并，冲突时 redirect 优先；热改生效）。上游下线/改名旧模型后，旧名可在这里映射到新 id 兼容写死的客户端 |
 | `upstream.*` | 见上表 | 四个基址 + 三档超时 + 客户端版本 |
 | `cooldown.plan_credit` | `12h` | 额度不足冷却（`0` = 到次日 04:00） |
 | `cooldown.soft_rate` / `soft_rate_max` | `60s` / `2h` | 限流软冷却基数与封顶 |

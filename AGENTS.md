@@ -116,7 +116,8 @@ tag 与 `latest`（默认分支）。
 - 默认配置（`cmd/server/config.go` 的 `defaults()` / `config.example.json`）与 ips-3 生产配置已
   对齐当前目录：`default_model=raccoon-090dd3`，`gpt-*`/`claude-*`/`o3`/`o4-mini` 别名打向
   `raccoon-090dd3`，`kimi-k3 → sn-kimi-k3-1-pro`（旧 `raccoon-8c4485` / `raccoon-chat-ml-5-5` /
-  `sn-kimi-k3` 已不在上游目录）。
+  `sn-kimi-k3` 已不在上游目录）；`sn-kimi-k3 → sn-kimi-k3-1-pro` 作为旧名兼容别名保留，
+  旧客户端写死旧 id 也能直接用（ips-3 已热更新）。
 
 ## 上游实测记录（改代码前先读）
 

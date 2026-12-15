@@ -88,6 +88,10 @@ func TestDefaults(t *testing.T) {
 	if cfg.Aliases["gpt-4o"] != "raccoon-090dd3" {
 		t.Fatalf("别名表不对: %v", cfg.Aliases)
 	}
+	// 上游下线/改名的旧模型名要有兼容映射：旧客户端点名 sn-kimi-k3 不应直接 400。
+	if cfg.Aliases["sn-kimi-k3"] != "sn-kimi-k3-1-pro" {
+		t.Fatalf("sn-kimi-k3 兼容别名缺失: %v", cfg.Aliases)
+	}
 	// 会话粘性默认关闭：它是风控开关，模型目录缓存本来就跨账号共享。
 	if cfg.SessionSticky.Enabled {
 		t.Fatal("会话粘性默认应为关闭")

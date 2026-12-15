@@ -377,6 +377,9 @@ func defaults() *Config {
 			"claude-3-7-sonnet-20250219": "raccoon-090dd3",
 			"o3":                         "raccoon-090dd3",
 			"o4-mini":                    "raccoon-090dd3",
+			// 上游 2026-12-15 下线 sn-kimi-k3（改名 sn-kimi-k3-1-pro）：旧名可能仍被
+			// 写死的客户端点名，映射到新 id 比直接 400 更省事。
+			"sn-kimi-k3": "sn-kimi-k3-1-pro",
 		},
 	}
 	c.Upstream.TimeoutSeconds = 120
