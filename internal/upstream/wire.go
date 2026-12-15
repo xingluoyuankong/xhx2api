@@ -130,9 +130,19 @@ func (p *peekReader) peekFrame() (sseEvent, error) {
 			break
 		}
 	}
-	// reader 里可能还有没读完的字节：全部落进 buf，重放时一起给出去。
-	if rest, err := io.ReadAll(reader); err == nil && len(rest) > 0 {
-		p.buf.Write(rest)
+	// 只把 bufio 已预读进内存的后续字节收进 buf（它们和首帧来自同一次 socket
+	// 读取，不分出来重放就会丢）。
+	//
+	// 🔴 不能在这里 io.ReadAll(reader)：上游是边生成边吐帧的长流，ReadAll 会
+	// 一直读到 EOF——等于等整段生成结束才让 ChatStream 返回，「流式」退化成
+	// 攒完整段一次性下发，客户端首字=总耗时（2026-12-15 实测 sn-minimax-m4
+	// 流式 耗时 26.6s / 首字 26.6s）。只能取 Buffered() 里的字节，绝不越过
+	// buffer 再去读 src。
+	if n := reader.Buffered(); n > 0 {
+		rest := make([]byte, n)
+		if _, err := io.ReadFull(reader, rest); err == nil {
+			p.buf.Write(rest)
+		}
 	}
 	if len(frame) == 0 {
 		p.head = sseEvent{Kind: sseSkip}

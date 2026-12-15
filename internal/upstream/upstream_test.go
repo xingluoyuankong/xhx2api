@@ -489,6 +489,51 @@ func TestPeekReaderReplaysBytes(t *testing.T) {
 	}
 }
 
+// TestPeekFrameDoesNotWaitForStreamEnd 守卫「窥一帧不能等整条流结束」。
+//
+// 旧实现用 io.ReadAll(reader) 收 bufio 里的剩余字节，会一路读到上游 EOF
+// （整段生成结束）才返回，ChatStream 拿不到流：流式请求退化成整段攒完一次性
+// 下发，面板首字耗时≈总耗时（2026-12-15 线上 sn-minimax-m4 流式 26.6s/26.6s）。
+func TestPeekFrameDoesNotWaitForStreamEnd(t *testing.T) {
+	pr, pw := io.Pipe()
+	t.Cleanup(func() { _ = pw.Close() })
+	first := "data: {\"a\":1}\n\n"
+	go func() { _, _ = pw.Write([]byte(first)) }()
+
+	p := newPeekReader(pr)
+	type result struct {
+		ev  sseEvent
+		err error
+	}
+	got := make(chan result, 1)
+	go func() {
+		ev, err := p.peekFrame()
+		got <- result{ev, err}
+	}()
+	var r result
+	select {
+	case r = <-got:
+	case <-time.After(2 * time.Second):
+		t.Fatal("peekFrame 在首帧之后仍阻塞（等整条流结束），流式会退化成一次性下发")
+	}
+	if r.err != nil || r.ev.Kind != sseChunk {
+		t.Fatalf("首帧 = %+v err=%v", r.ev, r.err)
+	}
+	// 后续帧在 peek 返回之后才写：重放仍须一个字节不少（首帧 + 后续帧）。
+	second := "data: {\"a\":2}\n\n"
+	go func() {
+		_, _ = pw.Write([]byte(second))
+		_ = pw.Close()
+	}()
+	replayed, err := io.ReadAll(p.stream())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(replayed) != first+second {
+		t.Fatalf("重放内容不完整:\n got %q\nwant %q", replayed, first+second)
+	}
+}
+
 func TestChatStreamNonStreamJSONWrapped(t *testing.T) {
 	c, _ := fakeUpstream(t, map[string]http.HandlerFunc{
 		"/llm/chat/completions": func(w http.ResponseWriter, r *http.Request) {

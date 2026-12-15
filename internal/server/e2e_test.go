@@ -3850,6 +3850,85 @@ func TestRequestLogRecordsStreamAndTTFB(t *testing.T) {
 	}
 }
 
+// TestGatewayStreamsFirstFrameBeforeUpstreamEnds 守「流式请求真的是流式」：
+// 上游发完首帧后停住（模拟思考模型还在长考），客户端必须马上收到首帧，而不是
+// 等上游整段生成结束才一次性收下。peekFrame 曾用 io.ReadAll 收 bufio 剩余字节，
+// 会一路读到上游 EOF 才让 ChatStream 返回——流式退化成整段攒完下发，面板
+// 「首字耗时」≈ 总耗时（2026-12-15 线上 sn-minimax-m4 流式 26.6s / 26.6s）。
+func TestGatewayStreamsFirstFrameBeforeUpstreamEnds(t *testing.T) {
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseUpstream := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(releaseUpstream)
+
+	env := setupEnv(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(200)
+		fl, _ := w.(http.Flusher)
+		fmt.Fprint(w, `data: {"id":"chatcmpl-test","object":"chat.completion.chunk","created":1,"model":"raccoon-8c4485","choices":[{"index":0,"delta":{"content":"首"},"finish_reason":null}]}`+"\n\n")
+		if fl != nil {
+			fl.Flush()
+		}
+		<-release // 上游还在生成：流不结束、也不再来新帧
+		fmt.Fprint(w, `data: {"id":"chatcmpl-test","object":"chat.completion.chunk","created":1,"model":"raccoon-8c4485","choices":[{"index":0,"delta":{"content":"尾"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":2,"total_tokens":3}}`+"\n\n")
+		fmt.Fprint(w, "data: [DONE]\n\n")
+		if fl != nil {
+			fl.Flush()
+		}
+	})
+
+	client := &http.Client{Timeout: 3 * time.Second}
+	resp, err := client.Post(env.gateway.URL+"/v1/chat/completions", "application/json",
+		strings.NewReader(`{"model":"raccoon-8c4485","stream":true,"messages":[{"role":"user","content":"hi"}]}`))
+	if err != nil {
+		t.Fatalf("上游还没结束，客户端拿不到响应（流式被攒到整段结束？）: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("HTTP %d", resp.StatusCode)
+	}
+
+	lines := make(chan string, 64)
+	go func() {
+		defer close(lines)
+		br := bufio.NewReader(resp.Body)
+		for {
+			line, rerr := br.ReadString('\n')
+			if strings.TrimSpace(line) != "" {
+				lines <- line
+			}
+			if rerr != nil {
+				return
+			}
+		}
+	}()
+
+	deadline := time.After(2 * time.Second)
+	sawFirst := false
+	for !sawFirst {
+		select {
+		case line, ok := <-lines:
+			if !ok {
+				t.Fatal("流在收到首帧之前就结束了")
+			}
+			if strings.Contains(line, `"content":"首"`) {
+				sawFirst = true
+			}
+		case <-deadline:
+			t.Fatal("上游还没结束，网关没有把首帧转发出来（流式被攒到整段结束）")
+		}
+	}
+	// 放行上游：剩余帧（"尾" + [DONE]）仍须完整到达。
+	releaseUpstream()
+	var rest strings.Builder
+	for line := range lines {
+		rest.WriteString(line)
+	}
+	if !strings.Contains(rest.String(), `"content":"尾"`) || !strings.Contains(rest.String(), "[DONE]") {
+		t.Fatalf("放行后的剩余流不完整: %s", rest.String())
+	}
+}
+
 // TestRequestLogRecordsIngressAndEgressIP 守请求账本的「IP 出入口」：入口
 // （客户端来源）与出口（账号绑定的本机公网 IP）都要落进 Event，面板与归档
 // 才能按同一行对上「从哪来、从哪出去」。
