@@ -13,6 +13,9 @@
 //
 // 这里把 agent 的 stage:"generated" 增量翻译成标准 OpenAI chat.completion.chunk
 // 内层帧，后续复用 StreamWithError / Aggregate，和 v2 流式输出同一条管道。
+//
+// 注意：200109 账号级风控锁（现归 risk_lock）不再走这条兜底——锁的是账号，
+// 正确处置是长冷却 + 换号；task 只接 v2 通道自身的瞬时故障（限流/5xx 等）。
 package upstream
 
 import (

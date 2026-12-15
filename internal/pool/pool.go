@@ -676,6 +676,7 @@ func (p *Pool) release(uid string, kind *ErrKind, message string, latency time.D
 		st.LastSuccess = now.Unix()
 		st.LastError = ""
 		st.SoftRateLevel = 0
+		st.RiskLockLevel = 0
 		st.CooldownUntil = 0
 		st.CooldownKind = ""
 		st.CooldownNote = ""
@@ -692,7 +693,7 @@ func (p *Pool) release(uid string, kind *ErrKind, message string, latency time.D
 }
 
 // applyPenaltyLocked 按错误类别决定惩罚。这里是「不误伤」原则的落点：
-// 只有 plan_limit / soft_rate / session_dead(累计) / server(熔断) 会真正影响选号。
+// 只有 plan_limit / soft_rate / risk_lock / session_dead(累计) / server(熔断) 会真正影响选号。
 // cooldownUntil 把时长换算成 unix 秒的截止时刻。
 //
 // 向上取整并保证至少 1 秒：State 里存的是秒级时间戳，500ms 的冷却直接取
@@ -708,6 +709,14 @@ func cooldownUntil(now time.Time, d time.Duration) int64 {
 	}
 	return now.Unix() + secs
 }
+
+// 账号级风控锁（200109）的冷却：实测约 7 小时自动解除，重试还可能加深风控。
+// 30 分钟起指数退避、封顶 8 小时；锁期内整号退出选号（包括仍能走 v1 的非流式），
+// 宁可少一个号也不要在风控眼里持续刷请求。
+const (
+	riskLockBase = 30 * time.Minute
+	riskLockMax  = 8 * time.Hour
+)
 
 func (p *Pool) applyPenaltyLocked(st *State, kind ErrKind, now time.Time) {
 	switch ErrKind(kind) {
@@ -732,6 +741,15 @@ func (p *Pool) applyPenaltyLocked(st *State, kind ErrKind, now time.Time) {
 		st.CooldownUntil = cooldownUntil(now, cool)
 		st.CooldownKind = "soft_rate"
 		st.CooldownNote = fmt.Sprintf("限流，冷却 %s（第 %d 级退避）", shortDur(cool), st.SoftRateLevel)
+	case "risk_lock":
+		st.RiskLockLevel++
+		cool := riskLockBase << minInt(st.RiskLockLevel-1, 10)
+		if cool > riskLockMax || cool <= 0 {
+			cool = riskLockMax
+		}
+		st.CooldownUntil = cooldownUntil(now, cool)
+		st.CooldownKind = "risk_lock"
+		st.CooldownNote = fmt.Sprintf("风控锁定（200109），冷却 %s（第 %d 级退避）", shortDur(cool), st.RiskLockLevel)
 	case "session_dead":
 		st.SessionDead++
 		// 单次 401 可能只是 token 恰好过期（续期还能救）。连续 3 次才认为真失效。
@@ -899,6 +917,7 @@ func (p *Pool) Revive(uid string) bool {
 	st.DegradeUntil = 0
 	st.FailCount = 0
 	st.SessionDead = 0
+	st.RiskLockLevel = 0
 	st.LastError = ""
 	p.markDirtyLocked()
 	return true

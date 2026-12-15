@@ -37,6 +37,7 @@ type State struct {
 
 	FailCount     int `json:"fail_count,omitempty"`
 	SoftRateLevel int `json:"soft_rate_level,omitempty"`
+	RiskLockLevel int `json:"risk_lock_level,omitempty"`
 	SessionDead   int `json:"session_dead,omitempty"`
 
 	// InFlight 是当前在途请求数；不落盘（进程重启后所有在途都随旧进程消失）。

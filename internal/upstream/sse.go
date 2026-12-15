@@ -167,7 +167,7 @@ func parseSSELine(data string) sseEvent {
 	if code, ok := intOf(chunk["code"]); ok && code != 0 {
 		class := classifyErrorText(trimmed)
 		status := 502
-		if class == ErrSoftRate {
+		if class == ErrSoftRate || class == ErrRiskLock {
 			status = http.StatusTooManyRequests
 		}
 		msg := text(chunk, "message", "msg")
@@ -189,7 +189,7 @@ func statusOfError(chunk, errObj map[string]any) int {
 			}
 		}
 	}
-	if classifyErrorText(text(errObj, "message", "type")) == ErrSoftRate {
+	if c := classifyErrorText(text(errObj, "message", "type")); c == ErrSoftRate || c == ErrRiskLock {
 		return http.StatusTooManyRequests
 	}
 	return 502
@@ -203,6 +203,9 @@ func statusOfError(chunk, errObj map[string]any) int {
 // 同样命中，一句参数错换来 12 小时冷却。
 func classifyErrorText(raw string) ErrKind {
 	lower := strings.ToLower(raw)
+	if riskLockSignal(lower) {
+		return ErrRiskLock
+	}
 	if queueUnavailable(raw) {
 		return ErrBusy
 	}
@@ -229,6 +232,8 @@ func messageOf(kind ErrKind) string {
 		return "当前账号额度不足或套餐不支持该模型"
 	case ErrSoftRate:
 		return "请求过于频繁，请稍后重试"
+	case ErrRiskLock:
+		return "账号触发上游风控临时限制"
 	case ErrSessionDead:
 		return "登录态已失效，请重新登录"
 	case ErrBusy:

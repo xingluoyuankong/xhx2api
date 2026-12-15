@@ -830,11 +830,12 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			kind := classifyErr(cerr, status, string(rawErr))
 			msg := cerr.Error()
 			// 流式兜底：v2 流在首字节前失败且属于通道/限流类问题时，改走网页
-			// 工作台 agent 的 running-task SSE（另一套服务，账号被 200109 锁住
-			// v2 时它仍可用）。task 复用当前账号租约：成功就按正常流交给
-			// serveStream，租约记成功、不把账号打进 v2 的软冷却——否则紧接着
-			// 的非流式 v1 也会被这条冷却挡住。同账号只试一次，失败则继续原有
-			// 错误处理。
+			// 工作台 agent 的 running-task SSE（另一套服务，v2 通道自身限流/
+			// 故障时它仍可用）。200109 账号级风控锁不在此列（见
+			// streamTaskFallbackEligible 注释）。task 复用当前账号租约：成功就
+			// 按正常流交给 serveStream，租约记成功、不把账号打进 v2 的软冷却——
+			// 否则紧接着的非流式 v1 也会被这条冷却挡住。同账号只试一次，失败则
+			// 继续原有错误处理。
 			//
 			// 请求带 tools 时不做兜底：task 通道没有工具协议（tools 定义无法
 			// 透传、上游也不会产出客户端可执行的 tool_calls），降级成纯文本会
@@ -1174,10 +1175,13 @@ const chatRateRetryDelay = 2 * time.Second
 
 // streamTaskFallbackEligible 判断 v2 流式失败后是否值得用 task SSE 兜底。
 //
-// soft_rate / server / gateway / busy / not_found 可能是 v2 通道自身不可用
-// （如账号级 200109 锁出成 429），task 走另一套服务仍可能成功；client（参数
-// 错）、plan_limit（积分不足）、session_dead（登录失效）打 task 只会得到
-// 同样的错，还白扣一次积分。
+// soft_rate / server / gateway / busy / not_found 是 v2 通道自身的瞬时问题，
+// task 走另一套服务仍可能成功；client（参数错）、plan_limit（积分不足）、
+// session_dead（登录失效）打 task 只会得到同样的错，还白扣一次积分。
+// risk_lock（200109 账号级风控）同样不兜底：锁的是账号而不是 v2 通道，task
+// 每号只有 1 个 running 名额、按时长扣分；开着兜底会让每个流式请求都先撞一次
+// 200109 再切 task（2026-12-15 10:07 线上 attempt=2 WARN 的来源），还持续给
+// 风控喂流量。正确动作是长冷却账号 + 换号。
 func streamTaskFallbackEligible(kind pool.ErrKind) bool {
 	switch kind {
 	case "soft_rate", "server", "gateway", "busy", "not_found":
@@ -1188,7 +1192,7 @@ func streamTaskFallbackEligible(kind pool.ErrKind) bool {
 
 func shouldRotate(kind pool.ErrKind) bool {
 	switch kind {
-	case "plan_limit", "soft_rate", "session_dead", "server", "busy", "not_found":
+	case "plan_limit", "soft_rate", "risk_lock", "session_dead", "server", "busy", "not_found":
 		return true
 	}
 	return false
@@ -1228,6 +1232,8 @@ func errorResponse(err error, kind pool.ErrKind, counts pool.Counts) (int, strin
 			return http.StatusTooManyRequests, "insufficient_quota", "上游账号额度不足，请稍后重试"
 		case upstream.ErrSoftRate:
 			return http.StatusTooManyRequests, "rate_limit_exceeded", "请求过于频繁，请稍后重试"
+		case upstream.ErrRiskLock:
+			return http.StatusTooManyRequests, "rate_limit_exceeded", "上游账号触发风控临时限制，请稍后重试"
 		case upstream.ErrSessionDead:
 			// 不能回 401：那是「你的 API key 错了」的语义，客户端会去换 key /
 			// 重新认证，而真正要动的是网关侧的账号池。503 才会让客户端按
@@ -1259,6 +1265,8 @@ func errorResponse(err error, kind pool.ErrKind, counts pool.Counts) (int, strin
 		return http.StatusTooManyRequests, "insufficient_quota", "上游账号额度不足，请稍后重试"
 	case "soft_rate":
 		return http.StatusTooManyRequests, "rate_limit_exceeded", "请求过于频繁，请稍后重试"
+	case "risk_lock":
+		return http.StatusTooManyRequests, "rate_limit_exceeded", "上游账号触发风控临时限制，请稍后重试"
 	case "session_dead":
 		return http.StatusServiceUnavailable, "account_session_expired", "上游账号登录态已失效，请重新登录"
 	case "gateway":

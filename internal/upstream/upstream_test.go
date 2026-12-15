@@ -25,6 +25,11 @@ func TestClassify(t *testing.T) {
 		{401, `{}`, ErrSessionDead},
 		{403, `{"message":"forbidden"}`, ErrSessionDead},
 		{429, `{}`, ErrSoftRate},
+		// 200109 是账号级风控锁，不是瞬时限流：必须独立分类，否则会被原地重试 + 短冷却反复撞。
+		{429, `{"error":{"code":200109,"message":"检测到异常调用或非官方客户端访问，账号已临时限制使用，限制将在几小时后自动解除，期间不支持提前恢复 [200109]","type":"rate_limit_error"}}`, ErrRiskLock},
+		{429, `{"error":{"code":200109,"message":"rate limited"}}`, ErrRiskLock},
+		// 普通限流仍是 soft_rate（反例：别让 risk_lock 吞掉 200103）。
+		{429, `{"biz_code":"COMMON_RATE_LIMITED","code":200103,"message":"limiter_request_error","details":"request exceed max time, retry after:0s"}`, ErrSoftRate},
 		{504, `{}`, ErrGateway},
 		{502, `{}`, ErrGateway},
 		{500, `{}`, ErrServer},
@@ -86,6 +91,11 @@ func TestParseSSELine(t *testing.T) {
 	ev = parseSSELine(`{"code":500,"message":"服务器开小差了"}`)
 	if ev.Kind != sseError || ev.Message == "" {
 		t.Fatalf("业务码帧 = %+v", ev)
+	}
+	// 流内 200109（没有 HTTP 状态码）同样要认成 risk_lock + 429。
+	ev = parseSSELine(`{"error":{"code":200109,"message":"检测到异常调用或非官方客户端访问 [200109]"}}`)
+	if ev.Kind != sseError || ev.Class != ErrRiskLock || ev.Status != 429 {
+		t.Fatalf("200109 错误帧 = %+v", ev)
 	}
 }
 

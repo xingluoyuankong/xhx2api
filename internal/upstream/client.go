@@ -108,6 +108,7 @@ const (
 	ErrNone          ErrKind = iota // 与账号无关（模型名/参数/业务码）
 	ErrPlanLimit                    // 额度不足 → 硬冷却（次日或长时）
 	ErrSoftRate                     // 限流 → 软冷却（指数退避）
+	ErrRiskLock                     // 账号级风控锁（200109）→ 长冷却，重试无意义且可能加重
 	ErrSessionDead                  // 登录态失效 → 连续达阈值才禁用
 	ErrNotFound                     // 404 → 短冷却
 	ErrServer                       // 5xx → 熔断计数
@@ -124,6 +125,8 @@ func (k ErrKind) String() string {
 		return "plan_limit"
 	case ErrSoftRate:
 		return "soft_rate"
+	case ErrRiskLock:
+		return "risk_lock"
 	case ErrSessionDead:
 		return "session_dead"
 	case ErrNotFound:
@@ -207,6 +210,18 @@ func limiterSignal(lower string) bool {
 		strings.Contains(lower, "200103")
 }
 
+// riskLockSignal 是账号级风控锁（200109）的固定口令。
+//
+// 2026-12-15 实测：v2 被锁时所有模型都回 HTTP 429 + 200109，账号约 7 小时后
+// 自动解除；同一账号换模型、换出口 IP、换官方 1.3.2 客户端指纹都一样被锁，
+// 是账号级限制而不是瞬时限流。重试不会自愈，还会让账号持续产生异常流量，
+// 所以必须从 soft_rate 里单独拆出来做长冷却。
+func riskLockSignal(lower string) bool {
+	return strings.Contains(lower, "200109") ||
+		strings.Contains(lower, "检测到异常调用") ||
+		strings.Contains(lower, "非官方客户端访问")
+}
+
 // quotaSignal 文案里是否**确实**在说额度/余额不足。
 //
 // 不能只匹配 "insufficient"：上下文超限的报文里也有这个词，会把好号判成欠费。
@@ -267,6 +282,11 @@ func paramErrorSignal(lower string) bool {
 // Classify 按 HTTP 状态与正文判定错误类别。
 func Classify(status int, body string) ErrKind {
 	lower := strings.ToLower(body)
+	// 200109 是账号级风控锁，优先级高于一切 HTTP 状态语义：它同样以 429 返回，
+	// 但等几秒/换模型都不会恢复，必须先于 soft_rate 判出来。
+	if riskLockSignal(lower) {
+		return ErrRiskLock
+	}
 	// 参数类错误必须先判：上游对未知字段严格校验，常常用 5xx 返回
 	// （实测 "Unexpected keyword argument 'title'" → HTTP 500）。先判 5xx
 	// 就会把它记成 server，一次参数错误就把好号熔断。

@@ -295,7 +295,7 @@ function routeFromHash() {
 /* ── 账号池：状态口径只有 accStatus 一处（筛选 / 异常条 / 排序分组共用）── */
 function coolKindLabel(kind) {
   return {
-    plan_limit: '额度冷却', soft_rate: '限流冷却', session_dead: '登录态',
+    plan_limit: '额度冷却', soft_rate: '限流冷却', risk_lock: '风控锁定', session_dead: '登录态',
     gateway: '网关', busy: '排队', not_found: '404',
   }[kind] || '冷却';
 }

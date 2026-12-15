@@ -118,6 +118,49 @@ func TestSoftRateBackoff(t *testing.T) {
 	}
 }
 
+func TestRiskLockLongCooldownAndBackoff(t *testing.T) {
+	p := newTestPool(t, "a")
+	lease, err := p.Pick(nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kind := "risk_lock"
+	lease.Release(&kind, "200109", 0)
+	st, _ := p.Get("a")
+	if st.CooldownKind != "risk_lock" || st.CooldownNote == "" {
+		t.Fatalf("风控锁定应记成 risk_lock: %+v", st)
+	}
+	if left := time.Until(time.Unix(st.CooldownUntil, 0)); left < riskLockBase-5*time.Second || left > riskLockBase+5*time.Second {
+		t.Fatalf("首次风控冷却应约 %s，实际 %s", riskLockBase, left)
+	}
+	for i := 0; i < 8; i++ {
+		p.Update("a", func(st *State) { st.CooldownUntil = 0 })
+		lease, err := p.Pick(nil, 0)
+		if err != nil {
+			t.Fatalf("第 %d 次 Pick: %v", i+2, err)
+		}
+		kind := "risk_lock"
+		lease.Release(&kind, "200109", 0)
+		st, _ = p.Get("a")
+		if left := time.Until(time.Unix(st.CooldownUntil, 0)); left > riskLockMax+5*time.Second {
+			t.Fatalf("第 %d 次风控冷却 %s 超过封顶 %s", i+2, left, riskLockMax)
+		}
+	}
+	if st.RiskLockLevel < 5 {
+		t.Fatalf("风控退避等级应当累加，got %d", st.RiskLockLevel)
+	}
+	p.Update("a", func(st *State) { st.CooldownUntil = 0 })
+	lease, err = p.Pick(nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease.ReleaseSuccess(time.Millisecond)
+	st, _ = p.Get("a")
+	if st.RiskLockLevel != 0 || st.CooldownUntil != 0 {
+		t.Fatalf("成功后没清零: %+v", st)
+	}
+}
+
 func TestSessionDeadDisablesAfterThree(t *testing.T) {
 	p := newTestPool(t, "a")
 	p.Configure(func(c *Config) { c.SoftRateBase = time.Second })

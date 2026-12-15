@@ -369,7 +369,7 @@ func TestChatRoutesNonStreamToV1StreamToV2(t *testing.T) {
 	}
 }
 
-// TestStreamFallsBackToTaskWhenV2Locked 守卫流式兜底：v2 返回账号级 200109
+// TestStreamFallsBackToTaskWhenV2Locked 守卫流式兜底：v2 返回瞬时限流 200103
 // （classified as soft_rate）时，不直接失败也不冷却账号，而是把这次流切到
 // 网页工作台 agent 的 SSE（task 通道），并翻译成标准 OpenAI SSE 帧。
 func TestStreamFallsBackToTaskWhenV2Locked(t *testing.T) {
@@ -377,8 +377,9 @@ func TestStreamFallsBackToTaskWhenV2Locked(t *testing.T) {
 	var taskInput atomic.Value
 	env := setupEnvWith(t, func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 429, map[string]any{"error": map[string]any{
-			"code":    200109,
-			"message": "检测到异常调用或非官方客户端访问，账号已临时限制使用 [200109]",
+			"code":    200103,
+			"message": "limiter_request_error",
+			"details": "request exceed max time, retry after:0s",
 			"type":    "rate_limit_error",
 		}})
 	}, func(mux *http.ServeMux) {
@@ -465,8 +466,9 @@ func TestStreamWithToolsSkipsTaskFallback(t *testing.T) {
 	var sessions, chats atomic.Int64
 	env := setupEnvWith(t, func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 429, map[string]any{"error": map[string]any{
-			"code":    200109,
-			"message": "检测到异常调用或非官方客户端访问，账号已临时限制使用 [200109]",
+			"code":    200103,
+			"message": "limiter_request_error",
+			"details": "request exceed max time, retry after:0s",
 			"type":    "rate_limit_error",
 		}})
 	}, func(mux *http.ServeMux) {
@@ -569,8 +571,9 @@ func TestToolsSkipTaskFallbackAcrossEntrypoints(t *testing.T) {
 				gotBody = raw
 				mu.Unlock()
 				writeJSON(w, 429, map[string]any{"error": map[string]any{
-					"code":    200109,
-					"message": "检测到异常调用或非官方客户端访问，账号已临时限制使用 [200109]",
+					"code":    200103,
+					"message": "limiter_request_error",
+					"details": "request exceed max time, retry after:0s",
 					"type":    "rate_limit_error",
 				}})
 			}, func(mux *http.ServeMux) {
@@ -611,8 +614,9 @@ func TestToolsSkipTaskFallbackAcrossEntrypoints(t *testing.T) {
 			var sessions, chats atomic.Int64
 			env := setupEnvWith(t, func(w http.ResponseWriter, r *http.Request) {
 				writeJSON(w, 429, map[string]any{"error": map[string]any{
-					"code":    200109,
-					"message": "检测到异常调用或非官方客户端访问，账号已临时限制使用 [200109]",
+					"code":    200103,
+					"message": "limiter_request_error",
+					"details": "request exceed max time, retry after:0s",
 					"type":    "rate_limit_error",
 				}})
 			}, func(mux *http.ServeMux) {
@@ -648,8 +652,9 @@ func TestStreamWithToolsRotatesInsteadOfTaskFallback(t *testing.T) {
 		if r.Header.Get("Authorization") == "Bearer tok-1001" {
 			hitA.Add(1)
 			writeJSON(w, 429, map[string]any{"error": map[string]any{
-				"code":    200109,
-				"message": "检测到异常调用或非官方客户端访问，账号已临时限制使用 [200109]",
+				"code":    200103,
+				"message": "limiter_request_error",
+				"details": "request exceed max time, retry after:0s",
 				"type":    "rate_limit_error",
 			}})
 			return
@@ -700,6 +705,105 @@ func TestStreamWithToolsRotatesInsteadOfTaskFallback(t *testing.T) {
 	}
 	if hitA.Load() == 0 || hitB.Load() == 0 {
 		t.Fatalf("应先在 A 失败再换到 B：A=%d B=%d", hitA.Load(), hitB.Load())
+	}
+}
+
+// TestRiskLockCoolsAccountAndRotatesWithoutInPlaceRetry 守 200109 账号级风控锁
+// 的处置：它不是瞬时限流，不能原地等 2s 重试；失败号按 risk_lock 长冷却后换号。
+func TestRiskLockCoolsAccountAndRotatesWithoutInPlaceRetry(t *testing.T) {
+	var calls, hitA, hitB atomic.Int64
+	env := setupEnv(t, func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if r.Header.Get("Authorization") == "Bearer tok-1001" {
+			hitA.Add(1)
+			writeJSON(w, 429, map[string]any{"error": map[string]any{
+				"code":    200109,
+				"message": "检测到异常调用或非官方客户端访问，账号已临时限制使用，限制将在几小时后自动解除，期间不支持提前恢复 [200109]",
+				"type":    "rate_limit_error",
+			}})
+			return
+		}
+		hitB.Add(1)
+		sseChat("raccoon-8c4485", "换号成功")(w, r)
+	}, "1001", "1002")
+
+	resp := env.post(t, "/v1/chat/completions", map[string]any{
+		"model": "raccoon-8c4485", "stream": true,
+		"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+	})
+	if resp.StatusCode != 200 {
+		raw, _ := io.ReadAll(resp.Body)
+		t.Fatalf("应换到下一个账号拿到 200，实际 HTTP %d: %s", resp.StatusCode, raw)
+	}
+	_ = readSSE(t, resp)
+	if hitA.Load() != 1 || hitB.Load() != 1 || calls.Load() != 2 {
+		t.Fatalf("200109 不该原地重试：A=%d B=%d 总调用=%d（期望 1/1/2）", hitA.Load(), hitB.Load(), calls.Load())
+	}
+	for _, e := range env.pool.List() {
+		switch e.UID {
+		case "1001":
+			if e.CooldownKind != "risk_lock" {
+				t.Fatalf("被锁号应记 risk_lock，实际 kind=%q note=%q", e.CooldownKind, e.CooldownNote)
+			}
+			if left := time.Until(time.Unix(e.CooldownUntil, 0)); left < 25*time.Minute || left > 35*time.Minute {
+				t.Fatalf("200109 首次冷却应约 30 分钟，实际 %s", left)
+			}
+		case "1002":
+			if e.CooldownUntil != 0 {
+				t.Fatalf("健康号不该被罚：%+v", e)
+			}
+		}
+	}
+}
+
+// TestRiskLockSkipsTaskFallbackAndFixedPublicError 守 200109 两条边界：
+// 1) 不走 task 兜底（锁的是账号，正确动作是冷却换号，不能拿同账号反复撞 v2/task）；
+// 2) 全部账号锁死时返回固定公开文案，不回显上游原文。
+func TestRiskLockSkipsTaskFallbackAndFixedPublicError(t *testing.T) {
+	var sessions, chats atomic.Int64
+	env := setupEnvWith(t, func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, 429, map[string]any{"error": map[string]any{
+			"code":    200109,
+			"message": "检测到异常调用或非官方客户端访问 INTERNAL-RISK-TEXT [200109]",
+			"type":    "rate_limit_error",
+		}})
+	}, func(mux *http.ServeMux) {
+		mux.HandleFunc("POST /api/web/office/v3/agent/sessions", func(w http.ResponseWriter, r *http.Request) {
+			sessions.Add(1)
+			writeJSON(w, 200, map[string]any{"code": 0, "data": map[string]any{"session_id": "sess-1"}})
+		})
+		mux.HandleFunc("POST /api/web/office/v3/agent/sessions/{sid}/chat", func(w http.ResponseWriter, r *http.Request) {
+			chats.Add(1)
+			w.Header().Set("Content-Type", "text/event-stream;charset=utf-8")
+			fmt.Fprint(w, `data:{"stage":"generated","payload":"不该走到这里","status":{"code":0}}`+"\n\n")
+			fmt.Fprint(w, "data:[DONE]\n\n")
+		})
+	})
+
+	resp := env.post(t, "/v1/chat/completions", map[string]any{
+		"model": "raccoon-8c4485", "stream": true,
+		"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+	})
+	raw, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("HTTP = %d，期望 429：%s", resp.StatusCode, raw)
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		t.Fatalf("错误体不是 JSON: %s", raw)
+	}
+	errObj, _ := obj["error"].(map[string]any)
+	if errObj["code"] != "rate_limit_exceeded" {
+		t.Fatalf("error.code = %v", errObj["code"])
+	}
+	if msg, _ := errObj["message"].(string); msg == "" || strings.Contains(msg, "INTERNAL-RISK-TEXT") || strings.Contains(msg, "非官方客户端") {
+		t.Fatalf("公开 message 应是固定文案，得到 %q", msg)
+	}
+	if sessions.Load() != 0 || chats.Load() != 0 {
+		t.Fatalf("200109 不应走 task 兜底：sessions=%d chats=%d", sessions.Load(), chats.Load())
+	}
+	if env.chatV2Hits.Load() != 1 {
+		t.Fatalf("200109 不应原地重试：v2 命中 %d 次，期望 1", env.chatV2Hits.Load())
 	}
 }
 
