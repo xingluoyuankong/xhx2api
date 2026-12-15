@@ -1487,7 +1487,11 @@ func errorResponse(err error, kind pool.ErrKind, counts pool.Counts) (int, strin
 	if errors.As(err, &ue) {
 		switch ue.Kind {
 		case upstream.ErrPlanLimit:
-			return http.StatusTooManyRequests, "insufficient_quota", "上游账号额度不足，请稍后重试"
+			// 上游 400「积分余额不足」（1000007）是网关账号池里的号打空了，不是
+			// 调用方的请求错。对外不能报 4xx：客户端会当成自己的参数/配额问题直接
+			// 失败，而且 4xx 语义是「别重试」。统一按服务端故障回 500，让调用方
+			// 按 5xx 语义退避重试或换渠道。
+			return http.StatusInternalServerError, "insufficient_quota", "上游账号额度不足，请稍后重试"
 		case upstream.ErrSoftRate:
 			return http.StatusTooManyRequests, "rate_limit_exceeded", "请求过于频繁，请稍后重试"
 		case upstream.ErrRiskLock:
@@ -1522,7 +1526,8 @@ func errorResponse(err error, kind pool.ErrKind, counts pool.Counts) (int, strin
 	}
 	switch kind {
 	case "plan_limit":
-		return http.StatusTooManyRequests, "insufficient_quota", "上游账号额度不足，请稍后重试"
+		// 同 ErrPlanLimit：账号池余额不足对外一律 500，不报 4xx。
+		return http.StatusInternalServerError, "insufficient_quota", "上游账号额度不足，请稍后重试"
 	case "soft_rate":
 		return http.StatusTooManyRequests, "rate_limit_exceeded", "请求过于频繁，请稍后重试"
 	case "risk_lock":

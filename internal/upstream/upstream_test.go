@@ -45,6 +45,10 @@ func TestClassify(t *testing.T) {
 		{400, `{"message":"积分不足，请充值"}`, ErrPlanLimit},
 		{429, `{"message":"quota exceeded"}`, ErrPlanLimit},
 		{402, `{}`, ErrPlanLimit},
+		// 1000007 是实测「积分余额不足」业务码（2026-12-15 sn-deepseek-v4-1-flash-1214）：
+		// 只凭业务码就要判欠费，message 被转译/省略时也不能漏成 client。
+		{400, `{"error":{"code":1000007,"message":"积分余额不足，请充值后重试","param":null,"type":"invalid_request_error"}}`, ErrPlanLimit},
+		{400, `{"error":{"code":1000007}}`, ErrPlanLimit},
 		// 关键反例：上下文超限不该判欠费。
 		{400, `{"message":"context window is insufficient for this model"}`, ErrClient},
 		// 关键反例：max_tokens 不该判登录态失效。
@@ -101,6 +105,11 @@ func TestParseSSELine(t *testing.T) {
 	ev = parseSSELine(`{"error":{"code":200109,"message":"检测到异常调用或非官方客户端访问 [200109]"}}`)
 	if ev.Kind != sseError || ev.Class != ErrRiskLock || ev.Status != 429 {
 		t.Fatalf("200109 错误帧 = %+v", ev)
+	}
+	// 流内 1000007（积分余额不足）同样按业务码归成 plan_limit。
+	ev = parseSSELine(`{"error":{"code":1000007,"message":"积分余额不足，请充值后重试","type":"invalid_request_error"}}`)
+	if ev.Kind != sseError || ev.Class != ErrPlanLimit {
+		t.Fatalf("1000007 错误帧 = %+v", ev)
 	}
 }
 

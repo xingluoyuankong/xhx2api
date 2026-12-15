@@ -36,6 +36,12 @@ tag 与 `latest`（默认分支）。
   不再按 200/300/500 字截断（`capErrorText` 仅保留 64 KiB 安全上限），流内
   错误帧的 `StreamError.Msg` 也带 raw，pool `last_error` 不再截断。测试
   `TestChatStreamHTTPErrorKeepsFullBody`、`TestFailedRequestKeepsFullUpstreamError`；
+- **账号池积分不足（`plan_limit`，上游 400 + `code=1000007`）对外一律 500**
+  （`type=server_error` / `code=insufficient_quota`），三个协议一致，不报 4xx、
+  也不走 429：余额是网关账号池的状态，4xx 会让调用方当成自己的请求/配额错误
+  直接失败且不重试。流内 error 帧（HTTP 200 已发出）的 `type` 同样用 `server_error`。
+  测试 `TestPlanLimitPublicErrorIs500`、`TestPlanLimitStreamErrorFrameIsServerError`；
+  `quotaSignal` 认业务码 `1000007` 而不只认中文文案；
 - **前缀缓存统计只有一份口径**（`upstream.UsageCacheTokens`）：5 个别名取最大
   值（兼容别名常写 0，不能信第一个非空）、字段显式 0 视为可观测的整段未命中、
   只有 miss 时按 prompt-miss 反推命中；文本对话请求上游没给缓存维度时按整段

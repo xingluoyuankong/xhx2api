@@ -230,8 +230,11 @@ func riskLockSignal(lower string) bool {
 //
 // 不能只匹配 "insufficient"：上下文超限的报文里也有这个词，会把好号判成欠费。
 func quotaSignal(lower string) bool {
-	if strings.Contains(lower, "14018") || strings.Contains(lower, "credits exhausted") ||
-		strings.Contains(lower, "point_exhausted") {
+	// 1000007 是实测上游「积分余额不足」的业务码（2026-12-15 sn-deepseek-v4-1-flash-1214
+	// 线上返回 HTTP 400 + {"code":1000007,"type":"invalid_request_error","message":"积分余额不足，请充值后重试"}）。
+	// 认业务码而不是只认中文文案：message 可能被转译、省略或换措辞，码是稳定的。
+	if strings.Contains(lower, "14018") || strings.Contains(lower, "1000007") ||
+		strings.Contains(lower, "credits exhausted") || strings.Contains(lower, "point_exhausted") {
 		return true
 	}
 	if strings.Contains(lower, "insufficient") {

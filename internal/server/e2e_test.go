@@ -812,6 +812,148 @@ func TestRiskLockSkipsTaskFallbackAndFixedPublicError(t *testing.T) {
 	}
 }
 
+// TestPlanLimitPublicErrorIs500 守「账号池积分不足对外一律 500，不报 4xx」。
+//
+// 上游 400 + code 1000007「积分余额不足」说的是网关账号池里某个号的余额，不是
+// 调用方的请求错：对外回 4xx 会让客户端当成自己的参数/配额问题立刻失败（4xx 语义
+// 也是不重试）。三个入口都按 500 返回，公开体仍是固定文案、不回显上游原文。
+func TestPlanLimitPublicErrorIs500(t *testing.T) {
+	const upstreamBody = `{"error":{"code":1000007,"message":"积分余额不足，请充值后重试","param":null,"type":"invalid_request_error"},"raccoon_request_id":"18f16dbdb5c77139-9eea68ba-69d0-41a0-b945-677ffba7d9f5-LEAK"}`
+	planLimitUpstream := func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(upstreamBody))
+	}
+
+	t.Run("chat", func(t *testing.T) {
+		env := setupEnv(t, planLimitUpstream)
+		resp := env.post(t, "/v1/chat/completions", map[string]any{
+			"model": "raccoon-8c4485", "messages": []any{map[string]any{"role": "user", "content": "hi"}},
+		})
+		raw, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode != http.StatusInternalServerError {
+			t.Fatalf("HTTP = %d，期望 500：%s", resp.StatusCode, raw)
+		}
+		for _, banned := range []string{"积分余额不足", "1000007", "raccoon_request_id", "LEAK", "invalid_request_error"} {
+			if strings.Contains(string(raw), banned) {
+				t.Fatalf("公开错误回显了上游内容 %q：%s", banned, raw)
+			}
+		}
+		var obj map[string]any
+		if err := json.Unmarshal(raw, &obj); err != nil {
+			t.Fatalf("错误体不是 JSON: %s", raw)
+		}
+		e, _ := obj["error"].(map[string]any)
+		assertPublicErrorKeys(t, e)
+		if e["code"] != "insufficient_quota" || e["type"] != "server_error" || e["message"] != "上游账号额度不足，请稍后重试" {
+			t.Fatalf("公开错误体不对: %v", e)
+		}
+		// 改的只是对外状态码：账号仍按 plan_limit 冷却。
+		locked := false
+		for _, it := range env.pool.List() {
+			if it.CooldownKind == "plan_limit" {
+				locked = true
+			}
+		}
+		if !locked {
+			t.Fatalf("账号应记 plan_limit 冷却: %+v", env.pool.List())
+		}
+	})
+
+	t.Run("messages", func(t *testing.T) {
+		env := setupEnv(t, planLimitUpstream)
+		resp := env.post(t, "/v1/messages", map[string]any{
+			"model": "raccoon-8c4485", "max_tokens": 1024,
+			"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+		})
+		raw, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode != http.StatusInternalServerError {
+			t.Fatalf("HTTP = %d，期望 500：%s", resp.StatusCode, raw)
+		}
+		for _, banned := range []string{"积分余额不足", "1000007", "raccoon_request_id", "LEAK"} {
+			if strings.Contains(string(raw), banned) {
+				t.Fatalf("公开错误回显了上游内容 %q：%s", banned, raw)
+			}
+		}
+		var obj map[string]any
+		if err := json.Unmarshal(raw, &obj); err != nil {
+			t.Fatalf("错误体不是 JSON: %s", raw)
+		}
+		e, _ := obj["error"].(map[string]any)
+		if e["type"] != "api_error" || e["message"] != "上游账号额度不足，请稍后重试" {
+			t.Fatalf("Anthropic 错误体不对: %v", e)
+		}
+	})
+
+	t.Run("responses", func(t *testing.T) {
+		env := setupEnv(t, planLimitUpstream)
+		resp := env.post(t, "/v1/responses", map[string]any{
+			"model": "raccoon-8c4485", "input": "hi",
+		})
+		raw, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode != http.StatusInternalServerError {
+			t.Fatalf("HTTP = %d，期望 500：%s", resp.StatusCode, raw)
+		}
+		for _, banned := range []string{"积分余额不足", "1000007", "raccoon_request_id", "LEAK"} {
+			if strings.Contains(string(raw), banned) {
+				t.Fatalf("公开错误回显了上游内容 %q：%s", banned, raw)
+			}
+		}
+		var obj map[string]any
+		if err := json.Unmarshal(raw, &obj); err != nil {
+			t.Fatalf("错误体不是 JSON: %s", raw)
+		}
+		e, _ := obj["error"].(map[string]any)
+		if e["code"] != "insufficient_quota" || e["type"] != "server_error" {
+			t.Fatalf("Responses 错误体不对: %v", e)
+		}
+	})
+}
+
+// TestPlanLimitStreamErrorFrameIsServerError 守「流已开始后的额度不足错误帧」：
+// HTTP 200 已经发出、状态码改不了，错误帧的 type 与首包前失败的 500 对齐为 server_error。
+func TestPlanLimitStreamErrorFrameIsServerError(t *testing.T) {
+	env := setupEnv(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(200)
+		fmt.Fprint(w, `data: {"id":"c1","object":"chat.completion.chunk","created":1,"model":"raccoon-8c4485","choices":[{"index":0,"delta":{"content":"开头"},"finish_reason":null}]}`+"\n\n")
+		fmt.Fprint(w, `data: {"error":{"code":1000007,"message":"积分余额不足，请充值后重试","type":"invalid_request_error"},"raccoon_request_id":"18f-LEAK"}`+"\n\n")
+	})
+	resp := env.post(t, "/v1/chat/completions", map[string]any{
+		"model": "raccoon-8c4485", "stream": true,
+		"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+	})
+	if resp.StatusCode != 200 {
+		raw, _ := io.ReadAll(resp.Body)
+		t.Fatalf("HTTP = %d: %s", resp.StatusCode, raw)
+	}
+	sawErr := false
+	for _, f := range readSSE(t, resp) {
+		if f[1] == "[DONE]" {
+			continue
+		}
+		var chunk map[string]any
+		if err := json.Unmarshal([]byte(f[1]), &chunk); err != nil {
+			t.Fatalf("坏帧: %s", f[1])
+		}
+		e, ok := chunk["error"].(map[string]any)
+		if !ok {
+			continue
+		}
+		sawErr = true
+		assertPublicErrorKeys(t, e)
+		if e["code"] != "insufficient_quota" || e["type"] != "server_error" {
+			t.Fatalf("error frame = %v，期望 insufficient_quota / server_error", e)
+		}
+		if msg, _ := e["message"].(string); strings.Contains(msg, "积分余额不足") || strings.Contains(msg, "LEAK") {
+			t.Fatalf("错误帧回显上游原文: %q", msg)
+		}
+	}
+	if !sawErr {
+		t.Fatal("流内额度不足应当发一帧 error")
+	}
+}
+
 // TestParseChatRequestHasTools 守卫 tools/functions 的探测口径：
 // 空数组/null/非法类型都不算带工具（不然会误伤普通流式请求的兜底）。
 func TestParseChatRequestHasTools(t *testing.T) {
