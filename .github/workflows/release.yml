@@ -142,12 +142,40 @@ jobs:
 
       - name: Bump version in source
         if: ${{ steps.ver.outputs.mode == 'auto' }}
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
         run: |
           # 把新版本写回源码默认值，本地 go build 也有据可查；提交带 [skip release] 防循环。
-          sed -i "s#^var Version = .*#var Version = \"v${{ steps.ver.outputs.version }}\"#" internal/version/version.go
+          #
+          # checkout 钉在这次 push 的 SHA 上，若期间有人又推了 main，直接
+          # `git push HEAD:main` 会被拒（non-fast-forward）。以前这里写 `|| true`，
+          # 结果 bump 提交被静默丢掉（v0.1.46 就这样没进历史，源码默认版本落后一版）。
+          # 被拒时先 fetch + rebase 到最新 main 再重放；重试耗尽或真冲突就打
+          # ::warning:: 留痕并放行——此时 tag 与附件已建好，绝不能因为版本号回写
+          # 失败让后面的 Create release（默认 if: success()）不跑。
+          sed -i "s#^var Version = .*#var Version = \"v${VERSION}\"#" internal/version/version.go
           git add internal/version/version.go
-          git commit -m "chore(release): v${{ steps.ver.outputs.version }} [skip release]" || true
-          git push origin HEAD:main || true
+          if git diff --cached --quiet; then
+            echo "源码版本号已是 v${VERSION}，无需 bump"
+            exit 0
+          fi
+          git commit -m "chore(release): v${VERSION} [skip release]"
+
+          for attempt in 1 2 3; do
+            if git push origin HEAD:main; then
+              echo "bump 提交已推送（第 ${attempt} 次尝试）"
+              exit 0
+            fi
+            echo "::warning::bump push 被拒（并行 push），同步远端后重试（${attempt}/3）"
+            git fetch origin main:refs/remotes/origin/main
+            if ! git rebase origin/main; then
+              git rebase --abort || true
+              echo "::warning::bump 提交与最新 main 冲突，跳过版本号回写（不影响 tag 与 Release）"
+              exit 0
+            fi
+          done
+          echo "::warning::重试 3 次仍无法推送 bump 提交，跳过版本号回写（不影响 tag 与 Release）"
+          exit 0
 
       - name: Create release
         uses: softprops/action-gh-release@v2
