@@ -1,17 +1,17 @@
-// points_audit.go 积分收入体检：这个号还能从哪拿到分、哪些已经领过了。
+// points_audit.go 积分体检：这个号还能从哪拿到分、哪些已经领过了。
 //
-// 上游的积分来源是「发放制」不是「任务制」（官网定价页：免费版 300 积分/日，
-// 每日 0 点重置、不累计），客户端 i18n 里把来源列得很清楚：
+// 2026-12-15 起上游积分是「任务制 + 每日领取」混合（官网 events/tasks）：
 //
-//	daily        每日积分（0 点发，当天登录会延长有效期到 7 天）
-//	monthly      会员每月积分
-//	newUser      新人注册礼包
-//	desktopLogin 桌面端登录奖励
-//	oldUser      老用户回馈
-//	other        其它奖励
+//	每日积分     每日手动领取 300（points/v2/daily-claim，需过阿里云滑块验证码）
+//	新人任务     新人注册礼包 3000 / 桌面端登录 3000 / 移动端登录 3000（一次性）
+//	受邀专属任务 7 日活跃 3 天 1000 / 30 日首次付费 2000（仅受邀注册的号）
+//	邀请好友     邀请人 1500×2/人（活动加码时注册奖励翻倍，以接口为准），上限 20 人
+//	限时活动     冬季 21 天打卡挑战（scheduler 自动跑）/ AI 真任务挑战赛（人工投稿）
 //
-// 所以「自动化」能做的只有三件事：签到领桌面端那一笔、保活延长有效期、
-// 把已经领过/还没领过的状态摆出来，避免重复撞墙。
+// 网关能自动化的只有「每日 300 领取、新人三笔一次性奖励、冬季打卡」；其余任务
+// 要么要新号/付费，要么要人工投稿，自动化不了。所以体检除了看流水，还要把上游
+// 任务面板（TaskBoard）原样摆出来：任务进度以 points/v1/tasks 为准，流水只用来
+// 核对已经到账多少分；上游加减任务、调整活动金额时面板自动跟着变，不用改网关。
 package upstream
 
 import (
@@ -25,7 +25,7 @@ import (
 
 // PointSource 是一个积分来源。
 type PointSource struct {
-	Key     string `json:"key"`     // new_user / desktop_login / mobile_login / daily / other
+	Key     string `json:"key"`     // new_user / desktop_login / mobile_login / daily / invite / activity / other
 	Name    string `json:"name"`    // 中文名
 	Points  int64  `json:"points"`  // 已到账合计
 	Count   int    `json:"count"`   // 到账笔数
@@ -44,6 +44,13 @@ type PointAudit struct {
 	Topup   int64         `json:"topup"`
 	Expire  int64         `json:"expire"` // unix 秒，0 = 不过期
 	Sources []PointSource `json:"sources"`
+	// DailyClaim 是「每日 300」当前领取态（setting_info.daily_point_claim）；
+	// 老上游没有这套字段时为空，前端退回按余额/流水推断。
+	DailyClaim *DailyClaimState `json:"daily_claim,omitempty"`
+	// Tasks 是上游积分任务面板（points/v1/tasks）的实时状态；老上游没有该接口时为空。
+	Tasks *TaskBoard `json:"tasks,omitempty"`
+	// TasksError 是任务面板拉取失败的原因（非致命，余额/流水体检照常返回）。
+	TasksError string `json:"tasks_error,omitempty"`
 	// Spent7d 是近 7 天消耗的积分（负数流水取绝对值）。
 	Spent7d int64 `json:"spent_7d"`
 	// SpentToday 是今天（东八区）已经消耗的积分。
@@ -54,11 +61,11 @@ type PointAudit struct {
 	DaysLeft float64 `json:"days_left"`
 	// NextDailyAt 是下一次每日发放的预计时间（次日 00:00 东八区）。
 	NextDailyAt string `json:"next_daily_at"`
-	// Note 是给人看的结论（例如「今天 300 已到账」「这个号没有每日资格」）。
+	// Note 是给人看的结论（例如「今天 300 已领取」「今日每日 300 待领取」）。
 	Note string `json:"note"`
 }
 
-// PointAudit 拉余额 + 近期流水，推出各来源的到账情况。
+// PointAudit 拉余额 + 领取态 + 任务面板 + 近期流水，推出各来源的到账情况。
 func (c *Client) PointAudit(ctx context.Context, a *auth.Auth) (*PointAudit, error) {
 	usage, uerr := c.UserEntUsageDetailWithExpiry(ctx, a)
 	if uerr != nil {
@@ -72,6 +79,15 @@ func (c *Client) PointAudit(ctx context.Context, a *auth.Auth) (*PointAudit, err
 	audit := &PointAudit{
 		UID: a.UID, Remain: usage.Remain, Daily: usage.Daily,
 		Reward: usage.Reward, Topup: usage.Topup, Expire: usage.Expire,
+	}
+	// 领取态与任务面板都是「锦上添花」：失败不拖垮体检，只把错误挂出来。
+	if claim, cerr := c.DailyClaimState(ctx, a); cerr == nil {
+		audit.DailyClaim = &claim
+	}
+	if tasks, terr := c.Tasks(ctx, a); terr == nil {
+		audit.Tasks = tasks
+	} else if !tasksUnsupported(terr) {
+		audit.TasksError = terr.Error()
 	}
 
 	agg := map[string]*PointSource{}
@@ -124,6 +140,13 @@ func (c *Client) PointAudit(ctx context.Context, a *auth.Auth) (*PointAudit, err
 			// 上游流水里写的是「移动端登录奖励」，客户端 i18n 里叫 Mobile，
 			// 只匹配「手机」会把它归到 other（实测踩过）。
 			add("mobile_login", "移动端登录奖励", row)
+		case strings.Contains(label, "邀请"):
+			add("invite", "邀请奖励", row)
+		case strings.Contains(label, "活跃") || strings.Contains(label, "付费") ||
+			strings.Contains(label, "打卡") || strings.Contains(label, "抽奖") || strings.Contains(label, "挑战赛"):
+			// 受邀专属任务（7 日活跃 / 首次付费）与限时活动（打卡抽奖等）的流水名
+			// 上游还没公开样例，先按关键词归类；认不出的仍落进 other，不会丢账。
+			add("activity", "活动与受邀任务奖励", row)
 		default:
 			add("other", "其它奖励", row)
 		}
@@ -131,9 +154,11 @@ func (c *Client) PointAudit(ctx context.Context, a *auth.Auth) (*PointAudit, err
 
 	order := []struct{ key, name, hint string }{
 		{"new_user", "新人注册礼包", "一次性，注册时自动发放"},
-		{"desktop_login", "桌面端登录奖励", "一次性；网签到时会去领这一笔"},
-		{"mobile_login", "移动端登录奖励", "一次性；与桌面端额度独立"},
-		{"daily", "每日积分", "每天 0 点发放，当天登录可延长有效期到 7 天"},
+		{"desktop_login", "桌面端登录奖励", "一次性；入池后自动补领"},
+		{"mobile_login", "移动端登录奖励", "一次性；入池后自动补领（与桌面端额度独立）"},
+		{"daily", "每日积分", "12-09 起每日手动领取 300（需过验证码）；有效期 7 天"},
+		{"invite", "邀请奖励", "邀请好友注册/完成任务发放；金额与加码以任务面板为准"},
+		{"activity", "活动与受邀任务奖励", "冬季打卡抽奖、7 日活跃、首次付费等限时任务"},
 		{"other", "其它奖励", "活动/兑换码等"},
 	}
 	for _, item := range order {
@@ -156,7 +181,15 @@ func (c *Client) PointAudit(ctx context.Context, a *auth.Auth) (*PointAudit, err
 	now := time.Now().In(shanghaiTZ)
 	next := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, shanghaiTZ).Add(24 * time.Hour)
 	audit.NextDailyAt = next.Format(time.RFC3339)
+	claimStatus := ""
+	if audit.DailyClaim != nil && audit.DailyClaim.Enabled {
+		claimStatus = audit.DailyClaim.Status
+	}
 	switch {
+	case claimStatus == "claimed":
+		audit.Note = "今日每日 300 已领取"
+	case claimStatus == "claimable":
+		audit.Note = "今日每日 300 待领取（签到/自动任务可代领）"
 	case usage.Daily == 0 && !dailyToday:
 		audit.Note = fmt.Sprintf("今日 300 分未到账，下一轮 %s", next.Format("01-02 15:04"))
 	case dailyToday:

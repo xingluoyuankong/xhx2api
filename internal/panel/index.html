@@ -209,23 +209,24 @@
     <section class="view" id="view-points" hidden>
       <div class="box">
         <header>
-          <h3>积分来源 <span class="hint">发放制额度：每日 300 + 三笔一次性奖励</span></h3>
+          <h3>积分来源 <span class="hint">每日 300 + 任务奖励 + 邀请活动（任务进度实时读上游任务面板）</span></h3>
           <span class="grow"></span>
           <span class="note" id="pointsNote">—</span>
           <button class="xs" id="btnPointsRefresh">刷新</button>
         </header>
-        <div class="pad hint" id="pointsIntro">每日 300 分 0 点后开放领取（次日清零；网关可用无头浏览器自动过滑块代领）；新人礼、桌面端登录奖励和移动端登录奖励各是一次性。下面把每个号的到账情况、消耗速度和还能不能补领列出来。</div>
+        <div class="pad hint" id="pointsIntro">每日 300 改为手动领取（当天领、7 天有效；网关可用无头浏览器自动过滑块代领）；新人三笔一次性奖励入池即领；「任务 / 邀请」列实时读上游任务面板（points/v1/tasks）：新人任务、受邀专属任务（7 日活跃、首次付费）与邀请好友进度，上游新增任务会自动出现。</div>
         <div class="tbl-wrap">
           <table class="acc zebra">
             <thead><tr>
               <th scope="col">账号</th><th scope="col">余额</th><th scope="col">近 7 天消耗</th><th scope="col">预计可用</th>
               <th scope="col">每日 300</th><th scope="col">新人礼</th><th scope="col">桌面端奖励</th><th scope="col">移动端奖励</th>
+              <th scope="col">任务 / 邀请</th>
               <th scope="col">有效期至</th><th scope="col"></th>
             </tr></thead>
             <tbody id="ptsBody"></tbody>
           </table>
         </div>
-        <div class="pad hint" id="pointsHint">「补领」调的是上游的一次性奖励接口，幂等：领过会返回 granted=false，不会重复加分。</div>
+        <div class="pad hint" id="pointsHint">「补领」调的是上游的一次性奖励接口，幂等：领过会返回 granted=false，不会重复加分。任务状态与邀请金额来自上游任务面板：已知任务映射中文名与积分，未知任务按原始 key 展示；邀请码点击可复制。</div>
       </div>
     </section>
 

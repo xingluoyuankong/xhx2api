@@ -211,6 +211,8 @@ button.xs.chip { min-height: 28px; }
   padding: 9px 11px; border-bottom: 1px solid var(--line); white-space: nowrap;
 }
 .acc td { padding: 11px; border-bottom: 1px solid var(--line-soft); vertical-align: middle; }
+.acc td.task-cell { min-width: 190px; max-width: 280px; }
+.acc td.task-cell .chips { margin-bottom: 4px; }
 .acc tr:last-child td { border-bottom: none; }
 .acc tbody tr:hover { background: var(--surface-2); }
 /* 健康色条：默认透明（色条是异常指示灯），只有 cool/off 行着色 */

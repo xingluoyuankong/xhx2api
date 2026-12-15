@@ -1276,27 +1276,92 @@ async function loadUsage(quiet) {
   }
 }
 
-/* ── 积分来源 ─────────────────────────────────────────────────────── */
+/* ── 积分来源 / 任务 ────────────────────────────────────────────────── */
+// 任务 / 邀请列：直接渲染上游 points/v1/tasks 的快照（tasks = {new_user_tasks,
+// invitee_tasks, invite}）。未知任务 key 或未知状态由后端原样透传，这里用
+// t.name || t.key / t.status_label || t.status 兜底，上游加任务面板自动出现。
+function taskCell(a) {
+  const src = key => (a.sources || []).find(s => s.key === key) || {};
+  const tags = [], hints = [];
+  const tasks = a.tasks;
+  if (tasks) {
+    const nu = tasks.new_user_tasks || [];
+    if (nu.length) {
+      const pending = nu.filter(t => t.status !== 'completed');
+      if (!pending.length) {
+        tags.push('<span class="tag ok" title="新人任务全部完成">新人任务 ' + nu.length + '/' + nu.length + '</span>');
+      } else {
+        pending.forEach(t => tags.push('<span class="tag warn">' +
+          esc((t.name || t.key) + ' · ' + (t.status_label || t.status)) + '</span>'));
+      }
+    }
+    (tasks.invitee_tasks || []).forEach(t => {
+      const cls = t.status === 'completed' ? 'ok' : (t.status === 'expired' ? 'mute' : 'warn');
+      const name = t.name || t.key;
+      let label = name + ' · ' + (t.status_label || t.status);
+      if (t.key === 'active_7d' && t.status !== 'completed' && t.status !== 'expired') {
+        label = name + ' ' + (Number(t.active_days) || 0) + '/' + (t.active_target || 3) + ' 天';
+      }
+      const tip = t.deadline ? ' title="截止 ' + esc(t.deadline) + '"' : '';
+      tags.push('<span class="tag ' + cls + '"' + tip + '>' + esc(label) + '</span>');
+    });
+    if (tasks.invite) {
+      const inv = tasks.invite;
+      const total = (Number(inv.registered_invitee_count) || 0) + (Number(inv.remaining_reward_invitees) || 0);
+      hints.push('<div class="hint">邀请 已邀 ' + fmtNum(inv.registered_invitee_count) + '/' + fmtNum(total) +
+        ' 人 · 注册 +' + fmtNum(inv.register_reward_points) + '/人 · 已得 +' + fmtNum(inv.granted_points) + '</div>');
+      if (inv.invite_code) {
+        hints.push('<div class="hint">邀请码 <span class="md-copy" data-copy="' + esc(inv.invite_code) +
+          '" title="点击复制邀请码">' + esc(inv.invite_code) + '</span></div>');
+      }
+    }
+  } else if (a.tasks_error) {
+    hints.push('<div class="hint err-text" title="' + esc(a.tasks_error) + '">任务面板读取失败</div>');
+  }
+  const invReward = src('invite'), actReward = src('activity');
+  if (invReward.claimed) tags.push('<span class="tag ok">邀请到账 +' + fmtNum(invReward.points) + '</span>');
+  if (actReward.claimed) tags.push('<span class="tag ok">活动/任务到账 +' + fmtNum(actReward.points) + '</span>');
+  if (!tags.length && !hints.length) return '<span class="muted">—</span>';
+  return (tags.length ? '<div class="chips">' + tags.join('') + '</div>' : '') + hints.join('');
+}
+
 function renderPoints() {
   const tb = $('ptsBody');
   if (!tb) return;
   const rows = (pointsData && pointsData.accounts) || [];
   if (!rows.length) {
-    tb.innerHTML = '<tr><td colspan="10"><div class="empty">还没有账号</div></td></tr>';
+    tb.innerHTML = '<tr><td colspan="11"><div class="empty">还没有账号</div></td></tr>';
     if ($('pointsNote')) $('pointsNote').textContent = '';
     return;
   }
   tb.innerHTML = rows.map(row => {
     if (!row.audit) {
-      return '<tr><td>' + esc(row.nickname || row.uid) + '</td><td colspan="9"><span class="hint err-text">' + esc(row.error || '读取失败') + '</span></td></tr>';
+      return '<tr><td>' + esc(row.nickname || row.uid) + '</td><td colspan="10"><span class="hint err-text">' + esc(row.error || '读取失败') + '</span></td></tr>';
     }
     const a = row.audit;
     const src = key => (a.sources || []).find(s => s.key === key) || {};
     const daily = src('daily'), newUser = src('new_user'), desktop = src('desktop_login'), mobile = src('mobile_login');
+    // 新人三件套以任务面板状态为准：流水 type=income 只有最近 100 条（约 100 天），
+    // 老号的注册/首登奖励早被每日 300 挤出窗口，只看流水会把已完成的号误报成「未领」。
+    const taskOf = key => ((a.tasks && a.tasks.new_user_tasks) || []).find(t => t.key === key);
+    const nt = taskOf('register_pack'), dt = taskOf('desktop_login'), mt = taskOf('mobile_login');
+    const newDone = nt ? nt.status === 'completed' : !!newUser.claimed;
+    const desktopDone = dt ? dt.status === 'completed' : !!desktop.claimed;
+    const mobileDone = mt ? mt.status === 'completed' : !!mobile.claimed;
+    const ptsOf = (srcRow, task, done) => (srcRow.claimed && srcRow.points) ? srcRow.points : (done && task ? task.points : 0);
     const today = todayStr();
     const dailyOK = !!(daily.claimed && (a.daily > 0 || String(daily.last_at || '').slice(0, 10) === today));
+    const dc = a.daily_claim;
+    let dailyTag;
+    if (dc && dc.enabled) {
+      dailyTag = dc.status === 'claimed' ? '<span class="tag ok">已领取</span>'
+        : dc.status === 'claimable' ? '<span class="tag warn">待领取</span>'
+        : '<span class="tag mute">' + esc(dc.status || '未知') + '</span>';
+    } else {
+      dailyTag = dailyOK ? '<span class="tag ok">已到账</span>' : '<span class="tag warn">未到账</span>';
+    }
     const expire = a.expire ? new Date(a.expire * 1000).toLocaleString('zh-CN') : '不过期';
-    const canClaim = !desktop.claimed || !mobile.claimed;
+    const canClaim = !desktopDone || !mobileDone;
     const burn = a.spent_7d ? '<span class="tag bad">-' + fmtNum(a.spent_7d) + '</span>' : '<span class="muted">—</span>';
     const left = a.days_left < 0 ? '<span class="muted">不消耗</span>'
       : '<b>' + Math.floor(a.days_left) + '</b> <span class="hint">天</span>';
@@ -1305,11 +1370,11 @@ function renderPoints() {
       '<td class="num"><b>' + fmtNum(a.remain) + '</b></td>' +
       '<td>' + burn + (a.spent_today ? '<div class="hint">今日 -' + fmtNum(a.spent_today) + '</div>' : '') + '</td>' +
       '<td>' + left + '</td>' +
-      '<td>' + (dailyOK ? '<span class="tag ok">已到账</span>' : '<span class="tag warn">未到账</span>') +
-        (a.note ? '<div class="hint">' + esc(a.note) + '</div>' : '') + '</td>' +
-      '<td>' + (newUser.claimed ? '<span class="tag ok">+' + fmtNum(newUser.points) + '</span>' : '<span class="tag warn">未领</span>') + '</td>' +
-      '<td>' + (desktop.claimed ? '<span class="tag ok">+' + fmtNum(desktop.points) + '</span>' : '<span class="tag warn">可补领</span>') + '</td>' +
-      '<td>' + (mobile.claimed ? '<span class="tag ok">+' + fmtNum(mobile.points) + '</span>' : '<span class="tag warn">可补领</span>') + '</td>' +
+      '<td>' + dailyTag + (a.note ? '<div class="hint">' + esc(a.note) + '</div>' : '') + '</td>' +
+      '<td>' + (newDone ? '<span class="tag ok">+' + fmtNum(ptsOf(newUser, nt, newDone)) + '</span>' : '<span class="tag warn">未领</span>') + '</td>' +
+      '<td>' + (desktopDone ? '<span class="tag ok">+' + fmtNum(ptsOf(desktop, dt, desktopDone)) + '</span>' : '<span class="tag warn">可补领</span>') + '</td>' +
+      '<td>' + (mobileDone ? '<span class="tag ok">+' + fmtNum(ptsOf(mobile, mt, mobileDone)) + '</span>' : '<span class="tag warn">可补领</span>') + '</td>' +
+      '<td class="task-cell">' + taskCell(a) + '</td>' +
       '<td class="nowrap"><span class="hint">' + esc(expire) + '</span></td>' +
       '<td>' + (canClaim ? '<button class="xs" type="button" data-claim="' + esc(row.uid) + '">补领</button>' : '') + '</td>' +
       '</tr>';
@@ -1317,6 +1382,17 @@ function renderPoints() {
   if ($('pointsNote')) $('pointsNote').textContent = rows.length + ' 个账号 · ' + rows.filter(r => r.audit).length + ' 个已查到';
 }
 if ($('ptsBody')) $('ptsBody').addEventListener('click', async ev => {
+  const cp = ev.target.closest('[data-copy]');
+  if (cp) {
+    const text = cp.getAttribute('data-copy') || '';
+    try {
+      await navigator.clipboard.writeText(text);
+      toast('已复制 ' + text, 'ok');
+    } catch (e) {
+      prompt('复制邀请码：', text);
+    }
+    return;
+  }
   const btn = ev.target.closest('[data-claim]');
   if (!btn) return;
   const uid = btn.dataset.claim;
@@ -1338,14 +1414,14 @@ if ($('ptsBody')) $('ptsBody').addEventListener('click', async ev => {
 if ($('btnPointsRefresh')) $('btnPointsRefresh').onclick = () => loadPoints();
 async function loadPoints(quiet) {
   const tb = $('ptsBody');
-  if (tb && !quiet) tb.innerHTML = '<tr><td colspan="10"><span class="hint">读取中…（逐号查上游，可能要几秒）</span></td></tr>';
+  if (tb && !quiet) tb.innerHTML = '<tr><td colspan="11"><span class="hint">读取中…（逐号查上游，可能要几秒）</span></td></tr>';
   try {
     const d = await api('points', { timeoutMs: 60000 });
     pointsData = d;
     renderPoints();
   } catch (e) {
     if (/密钥无效/.test(e.message || '')) return;
-    if (tb) tb.innerHTML = '<tr><td colspan="10"><span class="hint err-text">' + esc(e.message) + '</span></td></tr>';
+    if (tb) tb.innerHTML = '<tr><td colspan="11"><span class="hint err-text">' + esc(e.message) + '</span></td></tr>';
     if (!quiet) toast(e.message, 'err');
   }
 }
