@@ -38,24 +38,30 @@ tag 与 `latest`（默认分支）。
   `./config.json:/app/config.json` 时，`rename` 的目标是 bind mount 的 mountpoint，
   内核直接 `EBUSY`，面板「配置」页永远存不进去（2026-10-29 ai-prod 实测）。改挂载
   或 `-config` 路径时三处 compose 一起改：根、`deploy/`、`deploy/ai-prod/`；
-- 面板改动后跑一次 `node --check internal/panel/app.js`，并至少手工验证
-  「账号 / 模型 / 请求 / 配置」四页能渲染（无头 Chrome 即可）。
-  **四页「结构在」不等于样式生效**：CSS 解析错误会让整块规则被静默丢弃。
-  2026-11-02 实测踩过——文件头注释里写了 `.mc-*/.cfg-*`，其中的 `*/` 提前闭合了
-  注释，`:root { … }` 整块令牌被浏览器丢掉；表现是浅色下所有卡片背景透明，
+- 面板改动后跑一次 `node --check internal/panel/app.js` 与 `node --check internal/panel/mobile.js`，
+  并至少用无头 Chrome 验证「账号池 / 用量 / 积分 / 模型 / 配置 / 运行日志」六页能渲染、明暗两套各看一遍。
+  壳层/令牌/组件与 workbuddy2api 面板严格对齐：`.shell/.nav/.topbar/.view/.box/.stats/.kpis/.acc/.acc-tools/.fbar/.vtabs/.veil/.dlg/.tst`，
+  左侧 208px 分组导航（运营：账号池；观测：用量、积分；配置：模型、配置、运行日志），`#view-*` + hash 路由；
+  移动端在 `mobile.css`（≤760px 抽屉 + 表格卡片化）与 `mobile.js`（表头文本 → `td[data-l]`）；
+  `favicon.svg` / `mobile.css` / `mobile.js` 已 embed，新增静态资源要同步 `index.go` 的 go:embed 与 `panel.go` 路由。
+  **六页「结构在」不等于样式生效**：CSS 解析错误会让整块规则被静默丢弃。
+  2026-11-02 实测踩过——注释里出现「星号紧跟斜杠」的字符组合，提前闭合注释，
+  `:root { … }` 整块令牌被浏览器丢掉；表现是浅色下所有卡片背景透明，
   而深色一切正常（`[data-theme="dark"]` 排在后面侥幸活下来），极易误判成
   「浅色主题写错了」。验证必须落到计算样式：
   `getComputedStyle(document.documentElement).getPropertyValue('--surface')` 非空、
-  `.card` 的 `backgroundColor` 不是 `rgba(0, 0, 0, 0)`，明暗各看一遍。
-  同理，注释里不要写 `*/` 相邻的字符组合。
+  `.box` / `.stat` 的 `backgroundColor` 不是 `rgba(0, 0, 0, 0)`，明暗各看一遍；
+  390 视口还要确认 `scrollWidth <= innerWidth`（`.shell` 在移动端必须退成单列，否则主区只剩 390-208=182px）。
+  同理，注释里不要写「星号紧跟斜杠」相邻的字符组合。
 - 账号表走「行签名 + 增量更新」（`accRowSig` / `renderAccounts`），不要退回
-  `innerHTML = list.map(...)`：10 秒轮询整表重建会丢滚动位置、hover tooltip 和
+  `innerHTML = list.map(...)`：5 秒轮询整表重建会丢滚动位置、hover tooltip 和
   正在选中的文本。**新增会显示在行里的字段必须同时进签名**，否则会出现
   「数据变了但那一行没重绘」。行的顺序变化用 `insertBefore` 移动节点，保留节点身份。
 - 账号表的筛选/排序/分页全在内存里做（数据源是 overview 快照），顺序固定为
   「过滤 → 排序 → 分页」；先分页会让「第 2 页」的含义随排序漂移。状态口径只有
-  `accStatus()` 一处，筛选、异常汇总条、排序分组共用它——各写一份必然漂移成
-  「条上数了 3 个冷却，点进去只有 2 行」。
+  `accStatus()` 一处，筛选、异常汇总条、统计条、排序分组共用它——后端 `counts.cooling`
+  会把暂停号也算进冷却，统计条数字必须按 `accounts` 用 `accStatus()` 现算，不能直接用后端计数。
+- 配置表单由 `CONFIG_SCHEMA` 生成（字段仍带 `data-path`/`data-type`），保存语义见下条。
 - 配置保存有**两种语义**，别混：`SaveConfig` 走合并（表单只提交它管的键，
   没提交的键保持磁盘旧值），`ReplaceConfig` 以提交为准（JSON 编辑器提交整份，
   没提到的已知键就是删除）。合并语义天然「只能加不能删」，所以集合型配置段
@@ -114,9 +120,9 @@ tag 与 `latest`（默认分支）。
 | 登录类错误以 HTTP 400 + 信封 code 返回 | 不能先看状态码，否则业务码被吞，面板只剩「http 400」看不懂 | `upstream.smsCall` / `smsBusinessError` |
 | 上游 `visible:false` | 3 个 `raccoon-*` 全标 false，但可调用（默认模型 `raccoon-8c4485` 就是其中之一）。**不能按它过滤 /v1/models**，否则客户端看不到默认模型 | `server.ExcludeUpstreamHidden`（零值=全列）、`models.include_upstream_hidden` |
 | `raccoon-chat-ml-5-5` | 不在目录里，但实测 HTTP 200；默认别名 `gpt-4o`/`claude-*` 指向它。模型页把它列为「目录外」 | `panel.models` 的 `orphans` |
-| 前端 `$()` 是 querySelector | 必须写 `#id`；写裸 id 会被当标签名、静默返回 null（踩过：模型页整页空白）。`$` 已加「同 id 存在就告警」 | `panel/app.js` |
-| 扣费口径 | **每请求最低 2 分**（16 token 也扣 2）；x1 约 **0.5 分/千 token**，按倍率线性缩放。实测 1,982 token(x1)=3 分、1,821 token(x0.2)=2 分 | `panel/app.js` 的 `RATE_X1_PER_KTOKEN`；改这个常数要同步 README |
-| `raccoon-chat-ml-5-5` 计费 | 目录未公布倍率；1,990 token 扣 3 分，与 x1 的 `raccoon-8c4485` 一致 → 按 x1 估 | 模型页「目录外」卡片文案 |
+| 前端 `$()` 是 `document.getElementById` | 写裸 id（`$('accBody')`），不带 `#`（与 workbuddy2api 面板同惯例）；`mobile.js` 复用同一全局 `$`。`api('overview')` 自动拼 `/panel/api/` 前缀并统一处理 401 → 密钥门。 | `panel/app.js` |
+| 扣费口径 | **每请求最低 2 分**（16 token 也扣 2）；x1 约 **0.5 分/千 token**，按倍率线性缩放。实测 1,982 token(x1)=3 分、1,821 token(x0.2)=2 分 | `panel/app.js` 模型页 `#mdBilling` 计费口径文案；改这个数要同步 README |
+| `raccoon-chat-ml-5-5` 计费 | 目录未公布倍率；1,990 token 扣 3 分，与 x1 的 `raccoon-8c4485` 一致 → 按 x1 估 | 模型页「目录外」行文案 |
 | 思考吃光额度 | 同一 prompt 的思考量波动 90-4000+ token，`max_tokens=1024` 会偶发「空正文 + finish=length」。默认下限 2048；非流式自动加额到 8192 重试一次；流式补 `reasoning_exhausted` 错误帧 | `bodyfix.go`、`sse.go#finishStream`、`handler.go` 的 escalated |
 | 模型特性 | `sn-*` 全为思考型（一句「收到」烧 21-224 思考 token，首字 5.6-17.4s）；`raccoon-*` 不思考、16 token 结束、首字 14-27s。首字最快 `sn-glm-5-3` | `livecheck -all-models` |
 | `temperature` 只认 1 | `sn-kimi-k3` 带 0.7 直接 HTTP 400 `invalid temperature: only 1 is allowed for this model`（2026-11-02 线上：16 条＝当天 57% 的失败，下游还把 400 当可重试，3 分钟连打 16 次）。温度对思考型模型不生效，出站**一律摘掉**，不做「哪些模型只认 1」的白名单 | `bodyfix.go` 的 `stripTemperature`，测试 `TestStripTemperature` |

@@ -118,6 +118,9 @@ func (p *Panel) routes() {
 	p.mux.HandleFunc("GET /panel/{$}", p.index)
 	p.mux.HandleFunc("GET /panel/app.js", p.appScript)
 	p.mux.HandleFunc("GET /panel/style.css", p.styleSheet)
+	p.mux.HandleFunc("GET /panel/mobile.css", p.staticAsset("mobile.css", "text/css; charset=utf-8"))
+	p.mux.HandleFunc("GET /panel/mobile.js", p.staticAsset("mobile.js", "application/javascript; charset=utf-8"))
+	p.mux.HandleFunc("GET /panel/favicon.svg", p.staticAsset("favicon.svg", "image/svg+xml"))
 
 	p.mux.HandleFunc("GET /panel/api/overview", p.withAuth(p.overview))
 	p.mux.HandleFunc("GET /panel/api/models", p.withAuth(p.models))
@@ -196,7 +199,7 @@ func setSecurityHeaders(w http.ResponseWriter) {
 			"style-src 'self' 'unsafe-inline' https://*.alicdn.com; "+
 			"img-src 'self' data: https://*.alicdn.com https://*.aliyuncs.com; "+
 			"font-src 'self' data: https://*.alicdn.com; "+
-			"connect-src 'self' https://*.alicdn.com https://*.captcha-open.aliyun.com https://*.captcha-open.alibaba.com https://*.aliyuncs.com; "+
+			"connect-src 'self' data: https://*.alicdn.com https://*.captcha-open.aliyun.com https://*.captcha-open.alibaba.com https://*.aliyuncs.com; "+
 			"frame-src https://*.captcha-open.aliyun.com https://*.captcha-open.alibaba.com")
 }
 
@@ -270,6 +273,20 @@ func (p *Panel) styleSheet(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/css; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-cache")
 	_, _ = w.Write(raw)
+}
+
+// staticAsset 提供 go:embed 里的静态资源（mobile.css / mobile.js / favicon.svg）。
+func (p *Panel) staticAsset(name, contentType string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		raw, err := panelFS.ReadFile(name)
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", contentType)
+		w.Header().Set("Cache-Control", "no-cache")
+		_, _ = w.Write(raw)
+	}
 }
 
 // panelFS 由 index.go 里的 go:embed 提供。

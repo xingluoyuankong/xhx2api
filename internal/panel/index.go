@@ -13,7 +13,7 @@ import (
 	"path/filepath"
 )
 
-//go:embed index.html app.js style.css
+//go:embed index.html app.js style.css mobile.css mobile.js favicon.svg
 var panelFS embed.FS
 
 // decodeJSON 解析请求体 JSON（限制 2MiB）。

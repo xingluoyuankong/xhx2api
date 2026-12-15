@@ -244,7 +244,7 @@ func divCloseIndex(s string, start int) int {
 	return -1
 }
 
-// TestPanelHasFavicon 守「控制台不刷 404」：favicon 用内联 data URI，不额外发请求。
+// TestPanelHasFavicon 守「控制台不刷 404」：favicon 由 /panel/favicon.svg 提供。
 func TestPanelHasFavicon(t *testing.T) {
 	raw, err := panelFS.ReadFile("index.html")
 	if err != nil {
@@ -252,6 +252,31 @@ func TestPanelHasFavicon(t *testing.T) {
 	}
 	if !strings.Contains(string(raw), `rel="icon"`) {
 		t.Fatal("index.html 缺少 favicon，浏览器会自动请求 /favicon.ico 并得到 404")
+	}
+}
+
+// TestPanelNewAssetsServed 守对齐 workbuddy2api 面板后新增的静态资源：
+// mobile.css / mobile.js / favicon.svg 必须在 go:embed 与路由里都到位，
+// 只嵌不挂或只挂不嵌都会让手机端退化成桌面表格 / 图标 404。
+func TestPanelNewAssetsServed(t *testing.T) {
+	p := New(Config{})
+	cases := map[string]string{
+		"/panel/mobile.css":  "text/css",
+		"/panel/mobile.js":   "application/javascript",
+		"/panel/favicon.svg": "image/svg+xml",
+	}
+	for path, wantType := range cases {
+		rec := httptest.NewRecorder()
+		p.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s = HTTP %d，期望 200", path, rec.Code)
+		}
+		if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, wantType) {
+			t.Errorf("%s Content-Type = %q，期望前缀 %q", path, ct, wantType)
+		}
+		if rec.Body.Len() == 0 {
+			t.Errorf("%s 响应为空", path)
+		}
 	}
 }
 
