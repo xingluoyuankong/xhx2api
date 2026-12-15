@@ -797,9 +797,9 @@ go run ./cmd/livecheck -base ... -key ... -all-models
   公开响应只给固定文案 + 标准 `code`；原文写进网关日志与面板「请求」明细的
   error 字段，排障照旧。上游账号登录态失效对外是 **503**（`account_session_expired`），
   不是 401——401 会让客户端以为自己的 key 错了，去换 key 而不是等运维续期。
-  账号池积分不足（上游 400 + `code=1000007`，`plan_limit`）对外一律 **500**
-  （`type=server_error` / `code=insufficient_quota`），不报 4xx——余额是网关账号池
-  的状态，4xx 会让调用方当成自己的请求/配额错误直接失败且不重试。
+  账号池积分不足（上游 400 + `code=1000007`，`plan_limit`）对外统一 **429**
+  （`type=rate_limit_error` / `code=insufficient_quota`），不透传上游的 400，
+  与 OpenAI 契约的 `429 | rate_limit_error | insufficient_quota` 一致。
 - **`title` 只走 Header，不进 body**：真号实测 `raccoon-8c4485` 对未声明字段严格校验，
   body 里多一个 `title` 直接 HTTP 500 `Unexpected keyword argument 'title'`。
   网关把它摘出来、转成 `X-RACCOON-Title` 发出去——这一条 Header 会被上游写进

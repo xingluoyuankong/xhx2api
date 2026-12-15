@@ -489,10 +489,8 @@ func (w *responsesWriter) finish() {
 		code, _ := errObj["code"].(string)
 		status := http.StatusBadGateway
 		switch code {
-		case "insufficient_quota":
-			// 同 chat：账号池额度不足对外 500，不报 4xx。
-			status = http.StatusInternalServerError
-		case "rate_limit_exceeded":
+		case "insufficient_quota", "rate_limit_exceeded":
+			// 同 chat：账号池额度不足（insufficient_quota）与限流同为 429。
 			status = http.StatusTooManyRequests
 		case "account_session_expired":
 			status = http.StatusUnauthorized

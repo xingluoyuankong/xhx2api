@@ -812,12 +812,13 @@ func TestRiskLockSkipsTaskFallbackAndFixedPublicError(t *testing.T) {
 	}
 }
 
-// TestPlanLimitPublicErrorIs500 守「账号池积分不足对外一律 500，不报 4xx」。
+// TestPlanLimitPublicErrorIs429 守「账号池积分不足对外统一 429 insufficient_quota」。
 //
-// 上游 400 + code 1000007「积分余额不足」说的是网关账号池里某个号的余额，不是
-// 调用方的请求错：对外回 4xx 会让客户端当成自己的参数/配额问题立刻失败（4xx 语义
-// 也是不重试）。三个入口都按 500 返回，公开体仍是固定文案、不回显上游原文。
-func TestPlanLimitPublicErrorIs500(t *testing.T) {
+// 上游 400 + code 1000007「积分余额不足」说的是网关账号池里某个号的余额，不能把
+// 上游的 400 透给调用方（会被当成请求参数错）：对外按 OpenAI 语义统一成
+// 429 + code=insufficient_quota + type=rate_limit_error，三个协议一致；公开体仍是
+// 固定文案、不回显上游原文。
+func TestPlanLimitPublicErrorIs429(t *testing.T) {
 	const upstreamBody = `{"error":{"code":1000007,"message":"积分余额不足，请充值后重试","param":null,"type":"invalid_request_error"},"raccoon_request_id":"18f16dbdb5c77139-9eea68ba-69d0-41a0-b945-677ffba7d9f5-LEAK"}`
 	planLimitUpstream := func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -831,8 +832,8 @@ func TestPlanLimitPublicErrorIs500(t *testing.T) {
 			"model": "raccoon-8c4485", "messages": []any{map[string]any{"role": "user", "content": "hi"}},
 		})
 		raw, _ := io.ReadAll(resp.Body)
-		if resp.StatusCode != http.StatusInternalServerError {
-			t.Fatalf("HTTP = %d，期望 500：%s", resp.StatusCode, raw)
+		if resp.StatusCode != http.StatusTooManyRequests {
+			t.Fatalf("HTTP = %d，期望 429：%s", resp.StatusCode, raw)
 		}
 		for _, banned := range []string{"积分余额不足", "1000007", "raccoon_request_id", "LEAK", "invalid_request_error"} {
 			if strings.Contains(string(raw), banned) {
@@ -845,7 +846,7 @@ func TestPlanLimitPublicErrorIs500(t *testing.T) {
 		}
 		e, _ := obj["error"].(map[string]any)
 		assertPublicErrorKeys(t, e)
-		if e["code"] != "insufficient_quota" || e["type"] != "server_error" || e["message"] != "上游账号额度不足，请稍后重试" {
+		if e["code"] != "insufficient_quota" || e["type"] != "rate_limit_error" || e["message"] != "上游账号额度不足，请稍后重试" {
 			t.Fatalf("公开错误体不对: %v", e)
 		}
 		// 改的只是对外状态码：账号仍按 plan_limit 冷却。
@@ -867,8 +868,8 @@ func TestPlanLimitPublicErrorIs500(t *testing.T) {
 			"messages": []any{map[string]any{"role": "user", "content": "hi"}},
 		})
 		raw, _ := io.ReadAll(resp.Body)
-		if resp.StatusCode != http.StatusInternalServerError {
-			t.Fatalf("HTTP = %d，期望 500：%s", resp.StatusCode, raw)
+		if resp.StatusCode != http.StatusTooManyRequests {
+			t.Fatalf("HTTP = %d，期望 429：%s", resp.StatusCode, raw)
 		}
 		for _, banned := range []string{"积分余额不足", "1000007", "raccoon_request_id", "LEAK"} {
 			if strings.Contains(string(raw), banned) {
@@ -880,7 +881,7 @@ func TestPlanLimitPublicErrorIs500(t *testing.T) {
 			t.Fatalf("错误体不是 JSON: %s", raw)
 		}
 		e, _ := obj["error"].(map[string]any)
-		if e["type"] != "api_error" || e["message"] != "上游账号额度不足，请稍后重试" {
+		if e["type"] != "rate_limit_error" || e["message"] != "上游账号额度不足，请稍后重试" {
 			t.Fatalf("Anthropic 错误体不对: %v", e)
 		}
 	})
@@ -891,8 +892,8 @@ func TestPlanLimitPublicErrorIs500(t *testing.T) {
 			"model": "raccoon-8c4485", "input": "hi",
 		})
 		raw, _ := io.ReadAll(resp.Body)
-		if resp.StatusCode != http.StatusInternalServerError {
-			t.Fatalf("HTTP = %d，期望 500：%s", resp.StatusCode, raw)
+		if resp.StatusCode != http.StatusTooManyRequests {
+			t.Fatalf("HTTP = %d，期望 429：%s", resp.StatusCode, raw)
 		}
 		for _, banned := range []string{"积分余额不足", "1000007", "raccoon_request_id", "LEAK"} {
 			if strings.Contains(string(raw), banned) {
@@ -904,15 +905,16 @@ func TestPlanLimitPublicErrorIs500(t *testing.T) {
 			t.Fatalf("错误体不是 JSON: %s", raw)
 		}
 		e, _ := obj["error"].(map[string]any)
-		if e["code"] != "insufficient_quota" || e["type"] != "server_error" {
+		if e["code"] != "insufficient_quota" || e["type"] != "rate_limit_error" {
 			t.Fatalf("Responses 错误体不对: %v", e)
 		}
 	})
 }
 
-// TestPlanLimitStreamErrorFrameIsServerError 守「流已开始后的额度不足错误帧」：
-// HTTP 200 已经发出、状态码改不了，错误帧的 type 与首包前失败的 500 对齐为 server_error。
-func TestPlanLimitStreamErrorFrameIsServerError(t *testing.T) {
+// TestPlanLimitStreamErrorFrameIsRateLimit 守「流已开始后的额度不足错误帧」：
+// HTTP 200 已经发出、状态码改不了，错误帧与首包前失败的 429 对齐为
+// code=insufficient_quota / type=rate_limit_error。
+func TestPlanLimitStreamErrorFrameIsRateLimit(t *testing.T) {
 	env := setupEnv(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.WriteHeader(200)
@@ -942,8 +944,8 @@ func TestPlanLimitStreamErrorFrameIsServerError(t *testing.T) {
 		}
 		sawErr = true
 		assertPublicErrorKeys(t, e)
-		if e["code"] != "insufficient_quota" || e["type"] != "server_error" {
-			t.Fatalf("error frame = %v，期望 insufficient_quota / server_error", e)
+		if e["code"] != "insufficient_quota" || e["type"] != "rate_limit_error" {
+			t.Fatalf("error frame = %v，期望 insufficient_quota / rate_limit_error", e)
 		}
 		if msg, _ := e["message"].(string); strings.Contains(msg, "积分余额不足") || strings.Contains(msg, "LEAK") {
 			t.Fatalf("错误帧回显上游原文: %q", msg)

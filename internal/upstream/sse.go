@@ -701,8 +701,8 @@ func StreamWithError(w http.ResponseWriter, r io.Reader, onErr func(*StreamError
 func publicStreamError(k ErrKind) (code, typ, msg string) {
 	switch k {
 	case ErrPlanLimit:
-		// 与首包前失败一致：账号池额度不足对外按服务端故障表达（HTTP 500 的流内版本）。
-		return "insufficient_quota", "server_error", "上游账号额度不足，请稍后重试"
+		// 与首包前失败一致：账号池额度不足对外统一 429 insufficient_quota。
+		return "insufficient_quota", "rate_limit_error", "上游账号额度不足，请稍后重试"
 	case ErrSoftRate:
 		return "rate_limit_exceeded", "rate_limit_error", "上游限流，请稍后重试"
 	case ErrClient:
