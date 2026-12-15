@@ -988,6 +988,8 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	escalated := false
 	// clamped 表示已经为「max_tokens 超上限」收过一次，避免同一份 body 反复撞。
 	clamped := false
+	// topPFixed 表示已经按上游 400 文案修过一次 top_p，同样只修一次。
+	topPFixed := false
 	// truncated 表示已经为「上游截断」换过一次号。
 	//
 	// 截断本身不额外花钱（那次生成上游已经跑过、照价扣了），但**重试**是一次
@@ -1072,6 +1074,20 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 						log.Printf("INFO: [chat] uid=%s model=%s max_tokens 超出 [%d,%d]，收进区间重试", a.UID, model, lo, hi)
 						continue
 					}
+				}
+			}
+			// top_p 被上游拒绝（思考型模型只允许固定档位或不支持该参数）：
+			// 文案里写明了约束，按报错修一次 body 同号重试，不罚号。
+			if kind == "client" && !topPFixed {
+				if fixed, changed := fixTopPFromError(body, msg); changed {
+					topPFixed = true
+					body = fixed
+					lease.ReleaseSuccess(latency)
+					if tr != nil {
+						tr.rotations++
+					}
+					log.Printf("INFO: [chat] uid=%s model=%s top_p 不被上游接受，修正后重试", a.UID, model)
+					continue
 				}
 			}
 			// 登录态失效先试着续期，续上了就**不罚号**：401 往往只是 token 恰好

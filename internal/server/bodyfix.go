@@ -235,6 +235,60 @@ func clampMaxTokens(body []byte, lo, hi int) (out []byte, changed bool) {
 	return raw, true
 }
 
+// topPOnlyRe 从上游报错里取 top_p 唯一允许值。
+//
+// 2026-12-15 线上原文（sn-kimi-k3-1-pro）：
+//
+//	`top_p` only 0.95 is allowed for this model Request id: ...
+var topPOnlyRe = regexp.MustCompile(`top_p[^0-9]{0,24}only\s+([0-9]+(?:\.[0-9]+)?)\s+is allowed`)
+
+// fixTopPFromError 按上游 400 文案修正出站 body 里的 top_p，返回是否改动。
+//
+// 为什么不在出站前一律摘掉（对比 temperature）：top_p 对普通模型仍生效，
+// 摘掉会改变非思考模型的采样分布。上游对 top_p 的约束只出现在 400 文案里
+// （2026-12-15 线上实测 sn-kimi-k3-1-pro 两种写法）：
+//
+//	Parameter 'top_p'=1.0 is not supported for kimi-k3 model. → 删掉字段，用上游默认
+//	`top_p` only 0.95 is allowed for this model               → 改成 0.95
+//
+// 与 clampMaxTokens 同策：只在 kind=client 的拒绝路径上修一次 body、同号重试，
+// 不换号不罚号。body 里没有 top_p、或当前值已是允许值时返回 changed=false，
+// 避免拿同一份 body 反复撞同一条 400（调用方据此不再重试）。
+func fixTopPFromError(body []byte, msg string) ([]byte, bool) {
+	lower := strings.ToLower(msg)
+	if !strings.Contains(lower, "top_p") {
+		return body, false
+	}
+	m := topPOnlyRe.FindStringSubmatch(lower)
+	hasOnly := len(m) == 2
+	if !hasOnly && !strings.Contains(lower, "not supported") {
+		return body, false
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(body, &obj); err != nil {
+		return body, false
+	}
+	raw, ok := obj["top_p"]
+	if !ok {
+		return body, false
+	}
+	if hasOnly {
+		var cur float64
+		want, perr := strconv.ParseFloat(m[1], 64)
+		if json.Unmarshal(raw, &cur) != nil || perr != nil || cur == want {
+			return body, false
+		}
+		obj["top_p"] = json.RawMessage(m[1])
+	} else {
+		delete(obj, "top_p")
+	}
+	out, err := json.Marshal(obj)
+	if err != nil {
+		return body, false
+	}
+	return out, true
+}
+
 // applyDefaultThinkingLevel 给没指定思考档位的请求补上游最高档。
 //
 // 上游目录 params.raccoon_thinking 里每个模型都声明了 supported +

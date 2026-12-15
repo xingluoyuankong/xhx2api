@@ -348,3 +348,48 @@ func TestPrepareChatBodyPreservesLargeInteger(t *testing.T) {
 		t.Fatalf("large integer lost: %s, %v", got, err)
 	}
 }
+
+// TestFixTopPFromError 覆盖 2026-12-15 线上 sn-kimi-k3-1-pro 的两种 top_p 400 文案。
+func TestFixTopPFromError(t *testing.T) {
+	notSupported := `upstream client (http 400): {"error":{"code":"400","message":"Parameter 'top_p'=1.0 is not supported for kimi-k3 model.","param":null,"type":"invalid_request_error"}}`
+	onlyAllowed := "upstream client (http 400): {\"error\":{\"code\":\"400\",\"message\":\"`top_p` only 0.95 is allowed for this model Request id: 02179733478739745323167f444566161ccbd236f48bec5c37018\"}}"
+
+	cases := []struct {
+		name, body, msg, want string
+		changed               bool
+	}{
+		{"不支持则删掉", `{"model":"m","top_p":1.0,"messages":[]}`, notSupported, `{"messages":[],"model":"m"}`, true},
+		{"只允许 0.95 则改成 0.95", `{"model":"m","top_p":0.8,"messages":[]}`, onlyAllowed, `{"messages":[],"model":"m","top_p":0.95}`, true},
+		{"已是允许值不重试", `{"model":"m","top_p":0.95}`, onlyAllowed, ``, false},
+		{"body 没有 top_p 不重试", `{"model":"m","messages":[]}`, notSupported, ``, false},
+		{"无关报错不动", `{"model":"m","top_p":1.0}`, `{"error":{"message":"missing model field"}}`, ``, false},
+		{"top_p 非数字不动", `{"model":"m","top_p":"1.0"}`, onlyAllowed, ``, false},
+		{"非法 body 不动", `not json`, notSupported, ``, false},
+		{"大小写不敏感", `{"top_p":1}`, `Parameter 'TOP_P'=1.0 is not supported`, `{}`, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out, changed := fixTopPFromError([]byte(tc.body), tc.msg)
+			if changed != tc.changed {
+				t.Fatalf("changed = %v, want %v（输出 %s）", changed, tc.changed, out)
+			}
+			if !changed {
+				if string(out) != tc.body {
+					t.Fatalf("未改动时应原样返回，got %s", out)
+				}
+				return
+			}
+			if !jsonEqual(out, []byte(tc.want)) {
+				t.Fatalf("输出 = %s, want 等价于 %s", out, tc.want)
+			}
+		})
+	}
+}
+
+func jsonEqual(a, b []byte) bool {
+	var x, y any
+	if json.Unmarshal(a, &x) != nil || json.Unmarshal(b, &y) != nil {
+		return false
+	}
+	return reflect.DeepEqual(x, y)
+}

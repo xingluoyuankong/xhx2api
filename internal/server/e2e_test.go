@@ -3656,6 +3656,99 @@ func TestChatClampsMaxTokensAndRetries(t *testing.T) {
 	}
 }
 
+// TestChatFixesTopPAndRetries 守「top_p 被上游拒绝时按文案修正后同号重试」。
+//
+// 线上原文（2026-12-15，sn-kimi-k3-1-pro）：
+//
+//	400 Parameter 'top_p'=1.0 is not supported for kimi-k3 model.
+//	400 `top_p` only 0.95 is allowed for this model
+//
+// 这是模型侧对采样参数的约束，与账号无关：不换号、不罚号，按报错修一次 body
+// 就能成（未修前客户端连撞 5 个账号各吃一条 400）。
+func TestChatFixesTopPAndRetries(t *testing.T) {
+	var mu sync.Mutex
+	var bodies []map[string]any
+	env := setupEnv(t, func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var obj map[string]any
+		_ = json.Unmarshal(raw, &obj)
+		mu.Lock()
+		bodies = append(bodies, obj)
+		first := len(bodies) == 1
+		mu.Unlock()
+		if first {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"message":"Parameter 'top_p'=1.0 is not supported for kimi-k3 model.","type":"invalid_request_error"}}`))
+			return
+		}
+		sseChat("raccoon-8c4485", "ok")(w, r)
+	}, "1001")
+
+	resp := env.post(t, "/v1/chat/completions", map[string]any{
+		"model": "raccoon-8c4485", "top_p": 1.0, "stream": true,
+		"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+	})
+	if resp.StatusCode != 200 {
+		raw, _ := io.ReadAll(resp.Body)
+		t.Fatalf("修正 top_p 后应当成功，HTTP %d: %s", resp.StatusCode, raw)
+	}
+	_ = readSSE(t, resp)
+	if n := env.chatHits.Load(); n != 2 {
+		t.Fatalf("应重试一次（上游命中 2 次），实际 %d", n)
+	}
+	mu.Lock()
+	second := bodies[1]
+	mu.Unlock()
+	if _, ok := second["top_p"]; ok {
+		t.Fatalf("重试 body 仍带 top_p: %v", second)
+	}
+	for _, e := range env.pool.List() {
+		if e.Fail != 0 || e.FailCount != 0 || e.CooldownUntil != 0 {
+			t.Fatalf("模型侧参数约束不该记到账号头上: %+v", e)
+		}
+	}
+}
+
+// TestChatFixesTopPOnlyAllowedAndRetries 覆盖「只有 0.95 允许」那条文案：改成 0.95 重试。
+func TestChatFixesTopPOnlyAllowedAndRetries(t *testing.T) {
+	var mu sync.Mutex
+	var bodies []map[string]any
+	env := setupEnv(t, func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var obj map[string]any
+		_ = json.Unmarshal(raw, &obj)
+		mu.Lock()
+		bodies = append(bodies, obj)
+		first := len(bodies) == 1
+		mu.Unlock()
+		if first {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte("{\"error\":{\"message\":\"`top_p` only 0.95 is allowed for this model\",\"type\":\"invalid_request_error\"}}"))
+			return
+		}
+		sseChat("raccoon-8c4485", "ok")(w, r)
+	}, "1001")
+
+	resp := env.post(t, "/v1/chat/completions", map[string]any{
+		"model": "raccoon-8c4485", "top_p": 0.8, "stream": true,
+		"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+	})
+	if resp.StatusCode != 200 {
+		raw, _ := io.ReadAll(resp.Body)
+		t.Fatalf("改成允许值后应当成功，HTTP %d: %s", resp.StatusCode, raw)
+	}
+	_ = readSSE(t, resp)
+	if n := env.chatHits.Load(); n != 2 {
+		t.Fatalf("应重试一次（上游命中 2 次），实际 %d", n)
+	}
+	mu.Lock()
+	second := bodies[1]
+	mu.Unlock()
+	if v, _ := second["top_p"].(float64); v != 0.95 {
+		t.Fatalf("重试 body 的 top_p = %v, want 0.95", second["top_p"])
+	}
+}
+
 // TestChatLiftsNonPositiveMaxTokens 守「负数/0 在出站前就修掉」。
 //
 // 客户端常拿 -1 表示「不限」，上游直接 400（中文报范围、英文报 invalid or
