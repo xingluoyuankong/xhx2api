@@ -1097,6 +1097,12 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			}
 			break
 		}
+		if tr != nil {
+			// 非流式没有增量输出：客户端看到「首字」的那一刻就是整段响应到达，
+			// 首字耗时如实记成完整响应耗时（流式在 serveStream 里记的是上游
+			// 首帧到达的时间）。不记的话面板该列只对流式有数，两种模式没法比。
+			tr.ttfbMS = time.Since(callStart).Milliseconds()
+		}
 		// 思考吃光额度：正文为空、finish=length。额度是上限不是花费，
 		// 所以自动加到 8192 重试一次——用户要的是答案，不是一句「预算不够」。
 		if upstream.ReasoningExhausted(obj) {

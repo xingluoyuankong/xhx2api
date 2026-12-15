@@ -1182,6 +1182,24 @@ function ipRouteTag(e) {
 function reqIsOK(e) {
   return Number(e && e.status || 0) < 400 && !(e && e.error_kind);
 }
+// TPS = 输出 tokens ÷ 生成秒数。
+//
+// 流式的总耗时里含着排队与等首字的空转，扣掉首字之后的时段才是在吐 token；
+// 非流式没有增量输出，首字耗时记的就是完整响应耗时，只能按端到端耗时估算。
+// 上游没回 usage（completion=0）、时长缺失或生成窗口不足 1ms 时返回 0，
+// 面板显示「—」，不硬除出一个失真的尖峰。
+function reqTPS(e) {
+  const comp = Number(e.completion_tokens) || 0;
+  const dur = Number(e.duration_ms) || 0;
+  if (comp <= 0 || dur <= 0) return 0;
+  const gen = e.stream ? dur - (Number(e.ttfb_ms) || 0) : dur;
+  if (gen <= 0) return 0;
+  return comp / (gen / 1000);
+}
+function fmtTPS(tps) {
+  if (!tps) return '—';
+  return tps >= 100 ? String(Math.round(tps)) : tps.toFixed(1);
+}
 function reqMatch(e) {
   if (reqFilter.outcome === 'ok' && !reqIsOK(e)) return false;
   if (reqFilter.outcome === 'err' && reqIsOK(e)) return false;
@@ -1230,13 +1248,24 @@ function renderRequestTable() {
           : '');
     const statusTag = '<span class="tag ' + (ok ? 'ok' : 'bad') + '">' + esc(e.status == null ? '—' : e.status) + '</span>';
     const protoTag = '<span class="tag mute">' + esc(protoLabel(e.protocol)) + '</span>';
+    // 流式 / 非流式两种都显式标出：非流式留白会被读成「记录缺字段」。
+    const modeTag = e.stream
+      ? '<span class="tag mute" title="流式（SSE 逐帧返回）">流式</span>'
+      : '<span class="tag mute" title="非流式（一次返回完整响应）">非流式</span>';
+    const tps = reqTPS(e);
+    const genMs = e.stream ? (Number(e.duration_ms) || 0) - (Number(e.ttfb_ms) || 0) : (Number(e.duration_ms) || 0);
+    const tpsCell = tps
+      ? '<span title="' + (e.stream ? '输出 tokens ÷ 首字之后的生成时段' : '输出 tokens ÷ 端到端耗时（含首字等待）') +
+        '：' + fmtNum(e.completion_tokens) + ' tok / ' + fmtDur(genMs) + '">' + fmtTPS(tps) + '</span>'
+      : '<span class="muted" title="缺少输出用量或时长，无法计算">—</span>';
     const note = e.error_kind
       ? '<span class="tag bad" title="' + esc(e.error || '') + '">' + esc(e.error_kind) + '</span>'
-      : (e.stream ? '<span class="tag mute">流式</span>' : '');
+      : '';
     const rowTitle = e.error ? ('error: ' + e.error) : '';
     return '<tr' + (rowTitle ? ' title="' + esc(rowTitle) + '"' : '') + '>' +
       '<td class="num nowrap">' + esc(fmtTime(e.time)) + '</td>' +
       '<td>' + protoTag + '</td>' +
+      '<td>' + modeTag + '</td>' +
       '<td class="mono">' + esc(e.model || '-') + '</td>' +
       '<td>' + esc(e.account || e.uid || '-') + '</td>' +
       '<td>' + ipRouteTag(e) + '</td>' +
@@ -1244,10 +1273,11 @@ function renderRequestTable() {
       '<td class="num">' + fmtDur(e.duration_ms) + '</td>' +
       '<td class="num">' + fmtDur(e.ttfb_ms) + '</td>' +
       '<td class="num">' + tokens + '</td>' +
+      '<td class="num">' + tpsCell + '</td>' +
       '<td>' + c2paTag(e.c2pa_signer) + '</td>' +
       '<td>' + note + '</td>' +
       '</tr>';
-  }).join('') || '<tr><td colspan="11"><div class="empty">' + (reqEntries.length ? '没有符合当前筛选条件的请求记录' : '还没有请求记录') + '</div></td></tr>';
+  }).join('') || '<tr><td colspan="13"><div class="empty">' + (reqEntries.length ? '没有符合当前筛选条件的请求记录' : '还没有请求记录') + '</div></td></tr>';
 
   if ($('reqCount')) {
     const filtered = list.length !== reqEntries.length;

@@ -121,20 +121,22 @@
   #mdBody tr > td:nth-child(7) { grid-column: 1 / 9; }
   #mdBody tr > td:nth-child(8) { grid-column: 9 / 13; justify-content: flex-end; }
 
-  /* 请求记录（10 列） */
+  /* 请求记录（13 列）：时间/协议、模式、模型、账号、IP、状态/耗时，然后
+     首字耗时 / Token / TPS 三格一行，溯源 + 备注收尾 */
   .acc.req tr > td { grid-column: span 3; }
   .acc.req .clip, .acc.req .clip.rid { max-width: none; white-space: normal; overflow-wrap: anywhere; }
   #reqBody tr > td:nth-child(1) { grid-column: 1 / 7; }
   #reqBody tr > td:nth-child(2) { grid-column: 7 / 13; justify-content: flex-end; }
-  #reqBody tr > td:nth-child(3) { grid-column: 1 / 13; }
+  #reqBody tr > td:nth-child(3) { grid-column: span 4; }
   #reqBody tr > td:nth-child(4) { grid-column: 1 / 13; }
   #reqBody tr > td:nth-child(5) { grid-column: 1 / 13; }
-  #reqBody tr > td:nth-child(6) { grid-column: 1 / 7; }
-  #reqBody tr > td:nth-child(7) { grid-column: 7 / 13; justify-content: flex-end; }
-  #reqBody tr > td:nth-child(8), #reqBody tr > td:nth-child(9) { grid-column: span 6; }
-  #reqBody tr > td:nth-child(9) .note { margin-left: 6px; }
-  #reqBody tr > td:nth-child(10) { grid-column: span 4; }
-  #reqBody tr > td:nth-child(11) { grid-column: span 8; }
+  #reqBody tr > td:nth-child(6) { grid-column: 1 / 13; }
+  #reqBody tr > td:nth-child(7) { grid-column: 1 / 7; }
+  #reqBody tr > td:nth-child(8) { grid-column: 7 / 13; justify-content: flex-end; }
+  #reqBody tr > td:nth-child(9), #reqBody tr > td:nth-child(10), #reqBody tr > td:nth-child(11) { grid-column: span 4; }
+  #reqBody tr > td:nth-child(10) .note { margin-left: 6px; }
+  #reqBody tr > td:nth-child(12) { grid-column: span 4; }
+  #reqBody tr > td:nth-child(13) { grid-column: span 8; }
   .req-wrap { max-height: 70vh; overflow: auto; -webkit-overflow-scrolling: touch; }
 
   /* 用量 / 积分（zebra 表）：首列整行，其余每格 4/12 */

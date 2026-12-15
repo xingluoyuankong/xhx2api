@@ -232,8 +232,8 @@ button.xs.chip { min-height: 28px; }
 .acc .efs { min-width: 150px; }
 .acc .efs .tag { margin: 1px 0; }
 .src-off { color: var(--warn); }
-.acc.req { min-width: 1080px; }
-.acc.req th, .acc.req td { padding: 8px 10px; }
+.acc.req { min-width: 1120px; }
+.acc.req th, .acc.req td { padding: 8px 8px; }
 .acc.req tbody tr { cursor: default; }
 .acc.zebra tbody tr:nth-child(even) { background: color-mix(in srgb, var(--surface-2) 55%, transparent); }
 .acc.zebra tbody tr:hover { background: var(--surface-2); }

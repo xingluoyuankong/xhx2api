@@ -3801,6 +3801,55 @@ func TestRequestLogKeepsRealUsage(t *testing.T) {
 	}
 }
 
+// TestRequestLogRecordsStreamAndTTFB 守面板「模式 / 首字耗时 / TPS」的数据源：
+// 流式与非流式都要记 Stream，且首字耗时都得有值——流式是上游首帧到达，非流式
+// 是完整响应到达（没有增量输出，首字即全文）。非流式原来不记 TTFBMS，面板那列
+// 只对流式有数，两种模式没法放在一起对比。
+func TestRequestLogRecordsStreamAndTTFB(t *testing.T) {
+	// 本地回环响应太快，毫秒取整会把耗时抹成 0，给假上游一点延迟。
+	env := setupEnv(t, func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(15 * time.Millisecond)
+		sseChat("raccoon-8c4485", "你好")(w, r)
+	})
+
+	resp := env.post(t, "/v1/chat/completions", map[string]any{
+		"model":    "raccoon-8c4485",
+		"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+	})
+	if resp.StatusCode != 200 {
+		t.Fatalf("非流式 HTTP %d", resp.StatusCode)
+	}
+	_ = readJSON(t, resp)
+	ev := waitEvent(t, env.reqLog)
+	if ev.Stream {
+		t.Fatalf("非流式被记成流式: %+v", ev)
+	}
+	if ev.TTFBMS < 15 {
+		t.Fatalf("非流式首字耗时 = %dms，期望 ≥15（完整响应到达时间）", ev.TTFBMS)
+	}
+	if ev.Completion != 7 {
+		t.Fatalf("completion_tokens = %d，期望 7（面板 TPS 的分子）", ev.Completion)
+	}
+
+	// 清掉上一条，waitEvent 取的是最近一条。
+	env.reqLog.Reset()
+	resp2 := env.post(t, "/v1/chat/completions", map[string]any{
+		"model": "raccoon-8c4485", "stream": true,
+		"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+	})
+	if resp2.StatusCode != 200 {
+		t.Fatalf("流式 HTTP %d", resp2.StatusCode)
+	}
+	_ = readSSE(t, resp2)
+	ev2 := waitEvent(t, env.reqLog)
+	if !ev2.Stream {
+		t.Fatalf("流式没记成流式: %+v", ev2)
+	}
+	if ev2.TTFBMS < 15 {
+		t.Fatalf("流式首字耗时 = %dms，期望 ≥15（上游首帧到达）", ev2.TTFBMS)
+	}
+}
+
 // TestRequestLogRecordsIngressAndEgressIP 守请求账本的「IP 出入口」：入口
 // （客户端来源）与出口（账号绑定的本机公网 IP）都要落进 Event，面板与归档
 // 才能按同一行对上「从哪来、从哪出去」。
