@@ -3,7 +3,11 @@ package server
 import (
 	"encoding/json"
 	"fmt"
+	"reflect"
+	"strings"
 	"testing"
+
+	"github.com/rsfree/xhx2api/internal/prompt"
 )
 
 // TestLiftMaxTokens 覆盖真号实测出来的那组边界（2026-10-26，sn-sensenova-6-8-flash）：
@@ -272,5 +276,75 @@ func TestApplyDefaultThinkingLevelKeepsInvalidBody(t *testing.T) {
 	in := "not json"
 	if out := applyDefaultThinkingLevel([]byte(in), "level_5"); string(out) != in {
 		t.Fatalf("非法 JSON 被改动了: %s", out)
+	}
+}
+
+func TestPrepareChatBodyMatchesSequentialTransforms(t *testing.T) {
+	messages := `[{"role":"system","content":"old"},{"role":"user","content":"` + strings.Repeat("long context ", 8192) + `"}]`
+	for _, tc := range []struct {
+		name, body, model, thinking string
+		opts                        prompt.Options
+		unchanged                   bool
+	}{
+		{"all fixes", `{"model":"alias","title":"bill","temperature":0.7,"max_tokens":-1,"max_completion_tokens":0,"max_output_tokens":16,"raccoon_thinking_level":"  ","messages":` + messages + `}`, "upstream", "level_5", prompt.Options{}, false},
+		{"non-numbers", " { \"model\" : \"m\", \"max_tokens\": null, \"max_completion_tokens\": \"16\", \"max_output_tokens\": false, \"raccoon_thinking_level\": \"off\" }\n", "m", "level_5", prompt.Options{}, true},
+		{"custom prompt", `{"model":"alias","messages":` + messages + `,"tools":[{"type":"function"}]}`, "m", "", prompt.Options{Mode: " CUSTOM ", Text: "replacement"}, false},
+		{"custom removes system", `{"model":"m","messages":[{"role":"system","content":"old"}]}`, "m", "", prompt.Options{Mode: "custom"}, false},
+		{"custom leaves null messages", `{"model":"m","messages":null,"input":"fallback"}`, "m", "", prompt.Options{Mode: "custom", Text: "replacement"}, true},
+		{"duplicate fields", `{"model":"m","stream":true,"stream":null,"raccoon_thinking_level":"level_1"}`, "m", "level_5", prompt.Options{}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := []byte(tc.body)
+			_, payload, repeated, err := decodeChatBody(body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := prepareChatBody(body, payload, repeated, tc.model, 1024, tc.thinking, tc.opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want, _ := prompt.Apply(body, tc.opts)
+			want, err = rewriteModel(want, tc.model)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want = applyDefaultThinkingLevel(liftMaxTokens(stripTemperature(stripTurnTitle(want)), 1024), tc.thinking)
+			var gotJSON, wantJSON any
+			if json.Unmarshal(got, &gotJSON) != nil || json.Unmarshal(want, &wantJSON) != nil || !reflect.DeepEqual(gotJSON, wantJSON) {
+				t.Fatal("combined body differs from sequential transforms")
+			}
+			if tc.unchanged && string(got) != tc.body {
+				t.Fatal("unchanged body was rewritten")
+			}
+			if tc.name == "all fixes" && string(payload["messages"]) != messages {
+				t.Fatal("messages were rebuilt")
+			}
+		})
+	}
+}
+
+func TestDecodeChatBodyMatchesProbe(t *testing.T) {
+	for _, body := range []string{
+		`{"stream":true,"STREAM":null,"Model":" a ","title":"bill","tools":[{}]}`,
+		`{"model":42,"model":"m","stream":"bad"}`, `{"title":[]}`, `{"stream":"true"}`,
+		`{"model":"m",}`, `{"model":}`, `[]`, `null`, `{}` + "\u00a0",
+	} {
+		want, wantErr := parseChatProbe([]byte(body))
+		got, _, _, err := decodeChatBody([]byte(body))
+		if got != want || fmt.Sprint(err) != fmt.Sprint(wantErr) {
+			t.Errorf("%q: got %+v / %v, want %+v / %v", body, got, err, want, wantErr)
+		}
+	}
+}
+
+func TestPrepareChatBodyPreservesLargeInteger(t *testing.T) {
+	body := []byte(`{"model":"alias","max_tokens":1,"messages":[{"role":"user","content":9007199254740993}]}`)
+	_, payload, repeated, err := decodeChatBody(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := prepareChatBody(body, payload, repeated, "m", 1024, "level_5", prompt.Options{})
+	if err != nil || !strings.Contains(string(got), "9007199254740993") {
+		t.Fatalf("large integer lost: %s, %v", got, err)
 	}
 }

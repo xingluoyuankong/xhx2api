@@ -14,6 +14,7 @@
 package session
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -198,6 +199,45 @@ func Key(headers func(string) string, body []byte) (key string, prefix string) {
 		}
 		// Responses API 用 input 而不是 messages。
 		if input, ok := payload["input"]; ok {
+			return "", "p:" + hashJSON(input)
+		}
+	}
+	return "", ""
+}
+
+// KeyPayload 从已解析的请求对象推导会话键，避免请求热路径重复解码整包 JSON。
+func KeyPayload(headers func(string) string, payload map[string]json.RawMessage) (key string, prefix string) {
+	for _, name := range []string{"X-Session-Id", "X-Conversation-Id", "Conversation-Id"} {
+		if v := strings.TrimSpace(headers(name)); v != "" {
+			return "sid:" + v, ""
+		}
+	}
+	for _, field := range []string{"prompt_cache_key", "conversation_id", "session_id", "user"} {
+		var v string
+		if raw, ok := payload[field]; ok && json.Unmarshal(raw, &v) == nil && strings.TrimSpace(v) != "" {
+			return "sid:" + strings.TrimSpace(v), ""
+		}
+	}
+	if raw := bytes.TrimSpace(payload["messages"]); len(raw) > 0 && raw[0] == '[' {
+		dec := json.NewDecoder(bytes.NewReader(raw))
+		_, _ = dec.Token()
+		var first [2]any
+		n := 0
+		for n < len(first) && dec.More() {
+			var item any
+			if dec.Decode(&item) != nil {
+				return "", ""
+			}
+			if _, ok := item.(map[string]any); ok {
+				first[n] = item
+				n++
+			}
+		}
+		return "", prefixKey(first[:n])
+	}
+	if raw, ok := payload["input"]; ok {
+		var input any
+		if json.Unmarshal(raw, &input) == nil {
 			return "", "p:" + hashJSON(input)
 		}
 	}

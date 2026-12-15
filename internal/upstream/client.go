@@ -655,14 +655,18 @@ func (c *Client) llmBase() string {
 // 2026-12-15 实测：v1 非流式（.../llm/v1/chat/completions）不受账号级 200109 锁影响、
 // 不扣积分，返回标准 OpenAI chat.completion（tools / usage / reasoning_content 都正常）；
 // 但 v1 的 SSE 是坏的（200 只回一帧 invalid upstream stream response），所以流式不能切。
-// 用请求体的 stream 字段判定而不是另加参数：v1/v2 的分歧本质就是「要不要 SSE」。
+// v1/v2 的分歧是「要不要 SSE」。
 // 基址不以 /v2 结尾（测试或自建代理）时保持原样，不猜路径。
 func (c *Client) chatURL(body []byte) string {
-	base := c.llmBase()
 	var probe struct {
 		Stream bool `json:"stream"`
 	}
-	if json.Unmarshal(body, &probe) == nil && !probe.Stream && strings.HasSuffix(base, "/v2") {
+	return c.chatURLMode(json.Unmarshal(body, &probe) != nil || probe.Stream)
+}
+
+func (c *Client) chatURLMode(stream bool) string {
+	base := c.llmBase()
+	if !stream && strings.HasSuffix(base, "/v2") {
 		base = strings.TrimSuffix(base, "/v2") + "/v1"
 	}
 	return base + ChatPath
@@ -1131,6 +1135,11 @@ func (c *Client) GetUserInfo(ctx context.Context, a *auth.Auth) (uid, nickname, 
 // 哪一次请求——积分对账完全靠它。
 func (c *Client) ChatStream(ctx context.Context, a *auth.Auth, body []byte, turnTitle string) (io.ReadCloser, int, []byte, error) {
 	return c.chatStream(ctx, a, body, turnTitle, nil)
+}
+
+// ChatStreamMode forwards a request whose stream field has already been decoded.
+func (c *Client) ChatStreamMode(ctx context.Context, a *auth.Auth, body []byte, turnTitle string, stream bool) (io.ReadCloser, int, []byte, error) {
+	return c.chatStreamAt(ctx, a, c.chatURLMode(stream), body, turnTitle, nil)
 }
 
 // chatStream 是 ChatStream 的实现，extraHeaders 用于追加请求头：

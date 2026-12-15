@@ -34,3 +34,30 @@ func TestMetricsCacheRate(t *testing.T) {
 		t.Fatalf("Reset 后缓存指标没清零: %+v", got)
 	}
 }
+
+func TestMetricsLatencyWindow(t *testing.T) {
+	r := New(Config{RingSize: 8})
+	check := func(avg, p50, p95 int64) {
+		t.Helper()
+		m := r.Metrics()
+		if m.LatencyAvg != avg || m.LatencyP50 != p50 || m.LatencyP95 != p95 {
+			t.Fatalf("avg/p50/p95 = %d/%d/%d, want %d/%d/%d", m.LatencyAvg, m.LatencyP50, m.LatencyP95, avg, p50, p95)
+		}
+		if (m.RPM > 0) != (m.Total > 0) {
+			t.Fatalf("RPM = %v with total %d", m.RPM, m.Total)
+		}
+	}
+	check(0, 0, 0)
+	r.Record(Event{DurationMS: -1})
+	r.Record(Event{DurationMS: 0})
+	check(0, 0, 0)
+	for i := int64(520); i > 0; i-- {
+		r.Record(Event{DurationMS: i})
+	}
+	r.Record(Event{DurationMS: 0})
+	check(256, 257, 487)
+	r.Reset()
+	check(0, 0, 0)
+	r.Record(Event{DurationMS: 42})
+	check(42, 42, 42)
+}

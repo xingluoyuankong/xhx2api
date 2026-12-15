@@ -661,6 +661,69 @@ type chatRequest struct {
 
 // parseChatRequest 轻量解析（不重建 body，避免改变上游看到的字节）。
 func parseChatRequest(body []byte) (chatRequest, error) {
+	req, _, _, err := decodeChatBody(body)
+	return req, err
+}
+
+// decodeChatBody separates the small, ordered metadata probe from the opaque fields.
+func decodeChatBody(body []byte) (chatRequest, map[string]json.RawMessage, bool, error) {
+	dec := json.NewDecoder(bytes.NewReader(body))
+	if token, err := dec.Token(); err == nil && token == json.Delim('{') {
+		payload := make(map[string]json.RawMessage)
+		var metadata bytes.Buffer
+		metadata.WriteByte('{')
+		repeated := false
+		count := 0
+		valid := true
+		for dec.More() {
+			key, err := dec.Token()
+			if err != nil {
+				valid = false
+				break
+			}
+			var raw json.RawMessage
+			if dec.Decode(&raw) != nil {
+				valid = false
+				break
+			}
+			name := key.(string)
+			if _, exists := payload[name]; exists {
+				repeated = true
+			}
+			payload[name] = raw
+			switch strings.ToLower(strings.ReplaceAll(name, "ſ", "s")) {
+			case "model", "stream", "title", "tools", "functions":
+				if count > 0 {
+					metadata.WriteByte(',')
+				}
+				count++
+				encoded, _ := json.Marshal(name)
+				metadata.Write(encoded)
+				metadata.WriteByte(':')
+				if strings.EqualFold(name, "tools") || strings.EqualFold(name, "functions") {
+					if hasNonEmptyJSONArray(raw) {
+						metadata.WriteString("[0]")
+					} else {
+						metadata.WriteString("null")
+					}
+				} else {
+					metadata.Write(raw)
+				}
+			}
+		}
+		if token, err := dec.Token(); valid && err == nil && token == json.Delim('}') &&
+			len(bytes.Trim(body[dec.InputOffset():], " \t\r\n")) == 0 {
+			metadata.WriteByte('}')
+			req, err := parseChatProbe(metadata.Bytes())
+			return req, payload, repeated, err
+		}
+	}
+	// Keep the original syntax and top-level type error text.
+	req, err := parseChatProbe(body)
+	return req, make(map[string]json.RawMessage), true, err
+}
+
+func parseChatProbe(body []byte) (chatRequest, error) {
 	var probe struct {
 		Model     string          `json:"model"`
 		Stream    bool            `json:"stream"`
@@ -687,8 +750,8 @@ func hasNonEmptyJSONArray(raw json.RawMessage) bool {
 	if len(trimmed) == 0 || trimmed[0] != '[' {
 		return false
 	}
-	var items []json.RawMessage
-	return json.Unmarshal(trimmed, &items) == nil && len(items) > 0
+	rest := bytes.TrimSpace(trimmed[1:])
+	return len(rest) > 0 && rest[0] != ']'
 }
 
 // rewriteModel 只改 model 字段，其余字节原样保留（数字精度、字段顺序都不动）。
@@ -862,7 +925,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", "read body: "+err.Error())
 		return
 	}
-	req, err := parseChatRequest(body)
+	req, payload, repeated, err := decodeChatBody(body)
 	if err != nil {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", "invalid JSON: "+err.Error())
 		return
@@ -891,30 +954,28 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	if clientModel == "" {
 		clientModel = h.defaultModel()
 	}
-	// 提示词改写（passthrough 时零成本返回原 body）。
-	body, _ = prompt.Apply(body, prompt.Options{Mode: h.promptMode(), Text: h.promptText()})
-	body, err = rewriteModel(body, model)
+	thinkingMax := ""
+	if mi, ok := h.cfg.Upstream.ResolveModel(model); ok && mi.ThinkingSupported {
+		thinkingMax = mi.ThinkingMaxLevel
+	}
+	body, err = prepareChatBody(body, payload, repeated, model, h.cfg.MinOutputTokens, thinkingMax,
+		prompt.Options{Mode: h.promptMode(), Text: h.promptText()})
 	if err != nil {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", "rewrite model: "+err.Error())
 		return
 	}
-	// title 只走 Header（积分对账），body 里必须摘掉：上游对未知字段严格校验。
-	body = stripTurnTitle(body)
-	// temperature 一律不外发：上游对思考型模型只接受 1，客户端带的 0.7
-	// 会被直接 400（2026-11-02 线上 57% 的失败来自这一条）。
-	body = stripTemperature(body)
-	// 思考 token 算在 max_tokens 里，小额度会让正文回空——统一抬到下限。
-	body = liftMaxTokens(body, h.cfg.MinOutputTokens)
-	// 默认思考最高档：目录声明支持思考管理的模型，客户端没带思考档位时补
-	// 最高档（sn-deepseek-v4-1-flash-1214 默认 off、多数默认 level_1）。
-	// 按目录能力注入：目录外的模型不塞字段，避免撞上游未知字段校验。
-	if mi, ok := h.cfg.Upstream.ResolveModel(model); ok && mi.ThinkingSupported {
-		body = applyDefaultThinkingLevel(body, mi.ThinkingMaxLevel)
-	}
 	body = upstream.PrepareBody(body)
 
-	// 会话键：显式 id 优先，其次消息前缀指纹。
-	sessionKey, prefix := session.Key(r.Header.Get, body)
+	// The old route probe read the normalized object in sorted key order.
+	outboundStream := false
+	lastStreamKey := ""
+	for key, raw := range payload {
+		if key > lastStreamKey && strings.EqualFold(key, "stream") && raw[0] != 'n' {
+			_ = json.Unmarshal(raw, &outboundStream)
+			lastStreamKey = key
+		}
+	}
+	sessionKey, prefix := session.KeyPayload(r.Header.Get, payload)
 	if h.cfg.Session != nil && prefix != "" {
 		h.cfg.Session.NotePrefix(prefix)
 	}
@@ -968,7 +1029,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		// callStart 只量「本次调上游」：选号排队与 token 续期不算——否则 TTFB
 		// 会把排队读成「上游慢」，短请求尤其失真。
 		callStart := time.Now()
-		stream, status, rawErr, cerr := h.cfg.Upstream.ChatStream(r.Context(), a, body, req.TurnTitle)
+		stream, status, rawErr, cerr := h.cfg.Upstream.ChatStreamMode(r.Context(), a, body, req.TurnTitle, outboundStream)
 		latency := time.Since(callStart)
 		if cerr != nil {
 			kind := classifyErr(cerr, status, string(rawErr))

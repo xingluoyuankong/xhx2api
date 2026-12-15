@@ -116,17 +116,18 @@ type Config struct {
 type Recorder struct {
 	cfg Config
 
-	mu        sync.Mutex
-	ring      []Event
-	next      int
-	filled    bool
-	metrics   Metrics
-	latency   []int64 // 最近 512 次延迟，算分位
-	inFlight  int64
-	dayLock   sync.Mutex
-	dayFile   string
-	dayHandle *os.File
-	writeMu   sync.Mutex
+	mu                        sync.Mutex
+	ring                      []Event
+	next                      int
+	filled                    bool
+	metrics                   Metrics
+	latency                   [512]int64
+	latencyNext, latencyCount int
+	inFlight                  int64
+	dayLock                   sync.Mutex
+	dayFile                   string
+	dayHandle                 *os.File
+	writeMu                   sync.Mutex
 }
 
 // New 建记录器。
@@ -205,9 +206,10 @@ func (r *Recorder) Record(ev Event) {
 		r.metrics.Unmetered++
 	}
 	if ev.DurationMS > 0 {
-		r.latency = append(r.latency, ev.DurationMS)
-		if len(r.latency) > 512 {
-			r.latency = r.latency[len(r.latency)-512:]
+		r.latency[r.latencyNext] = ev.DurationMS
+		r.latencyNext = (r.latencyNext + 1) % len(r.latency)
+		if r.latencyCount < len(r.latency) {
+			r.latencyCount++
 		}
 	}
 	r.ring[r.next] = ev
@@ -215,34 +217,8 @@ func (r *Recorder) Record(ev Event) {
 	if r.next == 0 {
 		r.filled = true
 	}
-	r.computeLatencyLocked()
 	r.mu.Unlock()
 	r.archive(ev)
-}
-
-// computeLatencyLocked 重算分位（512 个样本排序开销可忽略；不必做流式分位）。
-func (r *Recorder) computeLatencyLocked() {
-	n := len(r.latency)
-	if n == 0 {
-		return
-	}
-	sorted := make([]int64, n)
-	copy(sorted, r.latency)
-	sort.Slice(sorted, func(i, j int) bool { return sorted[i] < sorted[j] })
-	var sum int64
-	for _, v := range sorted {
-		sum += v
-	}
-	r.metrics.LatencyAvg = sum / int64(n)
-	r.metrics.LatencyP50 = sorted[n/2]
-	idx := int(float64(n) * 0.95)
-	if idx >= n {
-		idx = n - 1
-	}
-	r.metrics.LatencyP95 = sorted[idx]
-	if elapsed := time.Since(r.metrics.Since); elapsed > 0 {
-		r.metrics.RPM = float64(r.metrics.Total) / elapsed.Minutes()
-	}
 }
 
 // Recent 返回最近 n 条（新的在前）。
@@ -277,7 +253,8 @@ func (r *Recorder) Metrics() Metrics {
 		return Metrics{}
 	}
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	var samples [512]int64
+	n := copy(samples[:], r.latency[:r.latencyCount])
 	out := r.metrics
 	out.InFlight = r.inFlight
 	out.ByStatus = copyMapInt(r.metrics.ByStatus)
@@ -286,6 +263,18 @@ func (r *Recorder) Metrics() Metrics {
 	for k, v := range r.metrics.ByModel {
 		cp := *v
 		out.ByModel[k] = &cp
+	}
+	r.mu.Unlock()
+	if n > 0 {
+		sorted := samples[:n]
+		sort.Slice(sorted, func(i, j int) bool { return sorted[i] < sorted[j] })
+		var sum int64
+		for _, v := range sorted {
+			sum += v
+		}
+		out.LatencyAvg = sum / int64(n)
+		out.LatencyP50 = sorted[n/2]
+		out.LatencyP95 = sorted[int(float64(n)*0.95)]
 	}
 	if elapsed := time.Since(out.Since); elapsed > 0 {
 		out.RPM = float64(out.Total) / elapsed.Minutes()
@@ -303,7 +292,7 @@ func (r *Recorder) Reset() {
 	}
 	r.mu.Lock()
 	r.metrics = Metrics{Since: time.Now(), ByStatus: map[int]int64{}, ByProtocol: map[string]int64{}, ByModel: map[string]*ModelMetric{}}
-	r.latency = nil
+	r.latencyNext, r.latencyCount = 0, 0
 	r.ring = make([]Event, r.cfg.RingSize)
 	r.next, r.filled = 0, false
 	r.mu.Unlock()

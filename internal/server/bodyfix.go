@@ -23,6 +23,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+
+	"github.com/rsfree/xhx2api/internal/prompt"
 )
 
 // defaultMinOutputTokens 是出站 max_tokens 的默认下限。
@@ -262,4 +264,81 @@ func applyDefaultThinkingLevel(body []byte, maxLevel string) []byte {
 		return body
 	}
 	return raw
+}
+
+// prepareChatBody 在同一份 RawMessage 映射上完成出站修正，保留大型字段的原始字节。
+func prepareChatBody(body []byte, payload map[string]json.RawMessage, changed bool, model string, minTokens int, thinkingMax string, opts prompt.Options) ([]byte, error) {
+	var originalModel string
+	if json.Unmarshal(payload["model"], &originalModel) != nil || originalModel != model {
+		payload["model"], _ = json.Marshal(model)
+		changed = true
+	}
+	if _, ok := payload["title"]; ok {
+		delete(payload, "title")
+		changed = true
+	}
+	if _, ok := payload["temperature"]; ok {
+		delete(payload, "temperature")
+		changed = true
+	}
+	if minTokens > 0 {
+		for _, key := range []string{"max_tokens", "max_completion_tokens", "max_output_tokens"} {
+			raw := payload[key]
+			if len(raw) == 0 || (raw[0] != '-' && (raw[0] < '0' || raw[0] > '9')) {
+				continue
+			}
+			var n float64
+			if json.Unmarshal(raw, &n) == nil && n < float64(minTokens) {
+				payload[key] = json.RawMessage(strconv.Itoa(minTokens))
+				changed = true
+			}
+		}
+	}
+	if thinkingMax != "" {
+		var level string
+		if raw, ok := payload["raccoon_thinking_level"]; !ok || json.Unmarshal(raw, &level) != nil || strings.TrimSpace(level) == "" {
+			payload["raccoon_thinking_level"], _ = json.Marshal(thinkingMax)
+			changed = true
+		}
+	}
+	if prompt.Normalize(opts.Mode) == prompt.ModeCustom {
+		changed = applyCustomChatPrompt(payload, opts.Text) || changed
+	}
+	if !changed {
+		return body, nil
+	}
+	out, err := json.Marshal(payload)
+	if err != nil {
+		return body, err
+	}
+	return out, nil
+}
+
+func applyCustomChatPrompt(payload map[string]json.RawMessage, text string) bool {
+	raw := payload["messages"]
+	if len(raw) == 0 || raw[0] != '[' {
+		return false
+	}
+	var messages []json.RawMessage
+	if json.Unmarshal(raw, &messages) != nil {
+		return false
+	}
+	out := make([]json.RawMessage, 0, len(messages)+1)
+	if strings.TrimSpace(text) != "" {
+		system, _ := json.Marshal(map[string]string{"role": "system", "content": text})
+		out = append(out, system)
+	}
+	for _, msg := range messages {
+		if msg[0] == '{' {
+			var fields map[string]json.RawMessage
+			_ = json.Unmarshal(msg, &fields)
+			var role string
+			if json.Unmarshal(fields["role"], &role) == nil && role == "system" {
+				continue
+			}
+		}
+		out = append(out, msg)
+	}
+	payload["messages"], _ = json.Marshal(out)
+	return true
 }
