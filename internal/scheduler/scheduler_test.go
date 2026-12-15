@@ -238,3 +238,57 @@ func TestDeviceStateCachedBetweenRuns(t *testing.T) {
 		t.Fatalf("设备态没落盘：%+v", snap)
 	}
 }
+
+// TestRefreshBalancesRevivesPlanLimitOnlyAfterCreditIncrease 守「余额刷新只认
+// 余额相对冷却基线增加才解冻额度冷却」：plan_limit 的号余额往往仍为正数（几十
+// 分残值），按 Remain>0 解冻会让它在每次重启/定时刷新时被放出来撞 1000007 再
+// 冷却 12h；且自动解冻不得动人工暂停。
+func TestRefreshBalancesRevivesPlanLimitOnlyAfterCreditIncrease(t *testing.T) {
+	var balance atomic.Int64
+	balance.Store(95)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/web/points/v1/balance", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, map[string]any{"code": 0, "data": map[string]any{
+			"available_points": balance.Load(), "daily_points": 0, "monthly_points": 0,
+			"reward_points": balance.Load(), "topup_points": 0,
+		}})
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	up := upstream.New()
+	up.SetAgentHosts(srv.URL+"/api/web/llm/v2", srv.URL+"/api/web/auth/v1")
+	up.SetAPIHosts(srv.URL+"/api/web/points/v1", srv.URL)
+	up.SetPersistHook(func(*auth.Auth) error { return nil })
+
+	s, p := schedulerFor(t, up, "7001", "7002")
+	kind := "plan_limit"
+	for _, uid := range []string{"7001", "7002"} {
+		p.NoteCredits(uid, 95)
+		lease, err := p.PickUID(uid)
+		if err != nil {
+			t.Fatalf("PickUID(%s): %v", uid, err)
+		}
+		lease.Release(&kind, "额度不足", time.Second)
+	}
+	// 7002 人工暂停：即使余额涨了也不该被自动解冻/取消暂停。
+	p.SetPaused("7002", true)
+
+	// 1) 余额仍为 95（等于基线）：不能解冻。
+	s.RefreshBalances(context.Background())
+	st, _ := p.Get("7001")
+	if st.CooldownKind != "plan_limit" || st.PlanBaseline != 95 {
+		t.Fatalf("余额未增长不应解冻，且基线应保留: %+v", st)
+	}
+
+	// 2) 每日 300 到账 → 395 > 95：解冻 7001，但不动 7002。
+	balance.Store(395)
+	s.RefreshBalances(context.Background())
+	st1, _ := p.Get("7001")
+	if st1.CooldownKind != "" || st1.CooldownUntil != 0 || st1.PlanBaseline != 0 {
+		t.Fatalf("余额增至 395 应解除额度冷却: %+v", st1)
+	}
+	st2, _ := p.Get("7002")
+	if st2.CooldownKind != "plan_limit" || !st2.Paused {
+		t.Fatalf("人工暂停的号不该自动解冻/取消暂停: %+v", st2)
+	}
+}

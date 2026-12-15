@@ -2,6 +2,8 @@ package pool
 
 import (
 	"context"
+	"os"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -88,6 +90,76 @@ func TestPlanLimitCooldownThenRevive(t *testing.T) {
 		t.Fatalf("解冻后应当可选: %v", err)
 	}
 }
+
+// TestPlanLimitBaselineAndRevivePlanLimit 守「额度冷却记录余额基线、自动解冻只清
+// 额度冷却自身」：plan_limit 的号余额往往仍为正数，只有余额相对基线增加后才能
+// 自动解冻；且自动解冻不能顺手把人工暂停/禁用改掉。
+func TestPlanLimitBaselineAndRevivePlanLimit(t *testing.T) {
+	p := newTestPool(t, "a")
+	p.NoteCredits("a", 95)
+	lease, err := p.PickUID("a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	kind := "plan_limit"
+	lease.Release(&kind, "额度不足", time.Second)
+
+	st, _ := p.Get("a")
+	if st.CooldownKind != "plan_limit" || st.PlanBaseline != 95 {
+		t.Fatalf("额度冷却应记录余额基线 95: %+v", st)
+	}
+	p.SetPaused("a", true)
+	if !p.RevivePlanLimit("a") {
+		t.Fatal("RevivePlanLimit 失败")
+	}
+	st, _ = p.Get("a")
+	if st.CooldownKind != "" || st.CooldownUntil != 0 || st.PlanBaseline != 0 {
+		t.Fatalf("额度冷却/基线应清掉: %+v", st)
+	}
+	if !st.Paused {
+		t.Fatalf("自动解冻不该清除人工暂停: %+v", st)
+	}
+	if _, err := p.PickUID("a"); err == nil {
+		t.Fatal("人工暂停的号解冻后仍不应被选中")
+	}
+	p.SetPaused("a", false)
+	if _, err := p.PickUID("a"); err != nil {
+		t.Fatalf("取消暂停后应可选: %v", err)
+	}
+	// 人工 Revive 仍保持全量清理语义（含基线）。
+	p.NoteCredits("a", 80)
+	lease, _ = p.PickUID("a")
+	lease.Release(&kind, "额度不足", time.Second)
+	p.Revive("a")
+	st, _ = p.Get("a")
+	if st.PlanBaseline != 0 || st.CooldownKind != "" {
+		t.Fatalf("Revive 应清掉基线: %+v", st)
+	}
+}
+
+// TestRestoreLegacyPlanLimitRecordsBaseline 守老 state.json（没有 plan_baseline）
+// 升级后不会在首次余额刷新就被「余额 > 0」误放出来。
+func TestRestoreLegacyPlanLimitRecordsBaseline(t *testing.T) {
+	dir := t.TempDir()
+	path := dir + "/state.json"
+	until := time.Now().Add(12 * time.Hour).Unix()
+	raw := `{"saved_at":"2026-12-15T22:00:00+08:00","pool":[{"uid":"a","cooldown_until":` +
+		itoa(until) + `,"cooldown_kind":"plan_limit","cooldown_note":"额度不足","credits":95,"total":5,"fail":5}]}`
+	if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p := New(Config{StateFile: path})
+	p.SyncToDir([]*auth.Auth{{Data: auth.Data{UID: "a", AccessToken: "tok"}}})
+	if _, err := p.Restore(path); err != nil {
+		t.Fatal(err)
+	}
+	st, ok := p.Get("a")
+	if !ok || st.CooldownKind != "plan_limit" || st.PlanBaseline != 95 {
+		t.Fatalf("老状态应把已知余额 95 记为基线: %+v", st)
+	}
+}
+
+func itoa(n int64) string { return strconv.FormatInt(n, 10) }
 
 func TestSoftRateBackoff(t *testing.T) {
 	p := newTestPool(t, "a")

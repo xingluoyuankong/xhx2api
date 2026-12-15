@@ -680,6 +680,7 @@ func (p *Pool) release(uid string, kind *ErrKind, message string, latency time.D
 		st.CooldownUntil = 0
 		st.CooldownKind = ""
 		st.CooldownNote = ""
+		st.PlanBaseline = 0
 		st.BreakerUntil = 0
 		st.DegradeUntil = 0
 		p.markDirtyLocked()
@@ -721,6 +722,8 @@ const (
 func (p *Pool) applyPenaltyLocked(st *State, kind ErrKind, now time.Time) {
 	switch ErrKind(kind) {
 	case "plan_limit":
+		// 记下冷却时的余额基线：自动解冻只认「余额比它高」，不认「余额 > 0」。
+		st.PlanBaseline = st.Credits
 		cool := p.cfg.PlanCool
 		if cool <= 0 {
 			st.CooldownUntil = NextPlanReset(now).Unix()
@@ -882,6 +885,7 @@ func (p *Pool) SetDisabled(uid string, disabled bool) bool {
 		st.CooldownUntil = 0
 		st.CooldownKind = ""
 		st.CooldownNote = ""
+		st.PlanBaseline = 0
 		st.BreakerUntil = 0
 		st.SessionDead = 0
 		st.LastError = ""
@@ -916,11 +920,34 @@ func (p *Pool) Revive(uid string) bool {
 	st.CooldownUntil = 0
 	st.CooldownKind = ""
 	st.CooldownNote = ""
+	st.PlanBaseline = 0
 	st.BreakerUntil = 0
 	st.DegradeUntil = 0
 	st.FailCount = 0
 	st.SessionDead = 0
 	st.RiskLockLevel = 0
+	st.LastError = ""
+	p.markDirtyLocked()
+	return true
+}
+
+// RevivePlanLimit 在余额相对冷却基线确实增加后解除额度冷却。
+//
+// 与人工 Revive 不同：只清额度冷却自身（以及由它累计的失败计数/错误文案），
+// 不动人工设置的 Disabled/Paused、熔断、登录态与风控计数——余额刷新是后台
+// 任务，不该替人「修」别的状态。
+func (p *Pool) RevivePlanLimit(uid string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	st := p.states[uid]
+	if st == nil || st.CooldownKind != "plan_limit" {
+		return false
+	}
+	st.CooldownUntil = 0
+	st.CooldownKind = ""
+	st.CooldownNote = ""
+	st.PlanBaseline = 0
+	st.FailCount = 0
 	st.LastError = ""
 	p.markDirtyLocked()
 	return true

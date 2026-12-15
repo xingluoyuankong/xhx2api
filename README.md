@@ -800,6 +800,8 @@ go run ./cmd/livecheck -base ... -key ... -all-models
   账号池积分不足（上游 400 + `code=1000007`，`plan_limit`）对外统一 **429**
   （`type=rate_limit_error` / `code=insufficient_quota`），不透传上游的 400，
   与 OpenAI 契约的 `429 | rate_limit_error | insufficient_quota` 一致。
+  额度冷却的自动解冻看「余额相对冷却时基线是否增加」（每日 300/奖励到账），
+  不是「余额 > 0」——后者会在每次重启/余额刷新时把残值号放出来反复撞 1000007。
 - **`title` 只走 Header，不进 body**：真号实测 `raccoon-8c4485` 对未声明字段严格校验，
   body 里多一个 `title` 直接 HTTP 500 `Unexpected keyword argument 'title'`。
   网关把它摘出来、转成 `X-RACCOON-Title` 发出去——这一条 Header 会被上游写进

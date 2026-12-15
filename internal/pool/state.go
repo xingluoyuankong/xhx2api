@@ -29,6 +29,11 @@ type State struct {
 	CooldownUntil int64  `json:"cooldown_until,omitempty"`
 	CooldownKind  string `json:"cooldown_kind,omitempty"`
 	CooldownNote  string `json:"cooldown_note,omitempty"`
+	// PlanBaseline 是触发额度冷却时的余额基线。plan_limit 的成因是「本次请求
+	// 预估消耗 > 余额」，被冷却账号的余额往往仍是正数；余额刷新只有在余额高于
+	// 这个基线（真有新到账）时才允许自动解冻，否则重启/定时刷新会把同一个号
+	// 反复放出来撞 1000007、再冷却 12h（2026-12-15 线上实测）。0 = 老状态未记录。
+	PlanBaseline int64 `json:"plan_baseline,omitempty"`
 
 	// BreakerUntil 是熔断截止（unix 秒）；与 CooldownUntil 分开是因为熔断的
 	// 语义是「上游持续异常」，面板要能单独显示「熔断中」而不是「冷却中」。
@@ -96,7 +101,7 @@ func (p *Pool) Restore(path string) (int, error) {
 			continue
 		}
 		if st.CooldownUntil <= now {
-			st.CooldownUntil, st.CooldownKind, st.CooldownNote = 0, "", ""
+			st.CooldownUntil, st.CooldownKind, st.CooldownNote, st.PlanBaseline = 0, "", "", 0
 		}
 		if st.BreakerUntil <= now {
 			st.BreakerUntil = 0
@@ -118,6 +123,11 @@ func (p *Pool) Restore(path string) (int, error) {
 			if snapAuth.CheckedIn != "" {
 				st.CheckedInAt = snapAuth.CheckedIn
 			}
+		}
+		// 老状态没有 PlanBaseline：把已知余额当作基线落盘，避免升级后第一次
+		// 余额刷新把「余额 > 0」的冷却号全部误放出来（同上）。必须放在积分覆盖之后。
+		if st.CooldownKind == "plan_limit" && st.CooldownUntil > now && st.PlanBaseline <= 0 && st.Credits > 0 {
+			st.PlanBaseline = st.Credits
 		}
 		restored++
 	}

@@ -43,6 +43,15 @@ tag 与 `latest`（默认分支）。
   同样是 `insufficient_quota` / `rate_limit_error`。测试
   `TestPlanLimitPublicErrorIs429`、`TestPlanLimitStreamErrorFrameIsRateLimit`；
   `quotaSignal` 认业务码 `1000007` 而不只认中文文案；
+- **额度冷却自动解冻只认「余额比冷却基线高」（`pool.State.PlanBaseline`）**：
+  `plan_limit` 是「本次请求预估消耗 > 余额」，被冷却号余额往往仍为正数（几十分残值），
+  按「余额 > 0」解冻会让它在每次重启/余额刷新被放出来再撞 1000007、重算 12h 冷却
+  （2026-12-15 21:35 重启后 7 个号集体被放出来 6~15 分钟后再次全灭）。冷却时记录
+  余额基线，`scheduler.RefreshBalances` 仅在 `Remain > 基线`（每日 300/奖励到账）时
+  调 `pool.RevivePlanLimit`（只清额度冷却，不动人工禁用/暂停/熔断/登录态）；
+  老 state.json 在 `Restore` 时把已知余额迁移成基线；成功/人工 Revive 清基线。
+  测试 `TestPlanLimitBaselineAndRevivePlanLimit`、`TestRestoreLegacyPlanLimitRecordsBaseline`、
+  `TestRefreshBalancesRevivesPlanLimitOnlyAfterCreditIncrease`；
 - **前缀缓存统计只有一份口径**（`upstream.UsageCacheTokens`）：5 个别名取最大
   值（兼容别名常写 0，不能信第一个非空）、字段显式 0 视为可观测的整段未命中、
   只有 miss 时按 prompt-miss 反推命中；文本对话请求上游没给缓存维度时按整段

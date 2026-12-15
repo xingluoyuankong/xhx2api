@@ -1112,10 +1112,37 @@ func (s *Scheduler) RefreshBalances(ctx context.Context) JobResult {
 			st.CreditAt = time.Now().Format(time.RFC3339)
 		})
 		_ = a.SaveAtomic()
-		// 额度冷却 + 余额恢复 → 自动解冻（但不动人工禁用）。
-		if usage.Remain > 0 && entry.CooldownKind == "plan_limit" && !entry.Disabled {
-			s.pool.Revive(uid)
-			log.Printf("[scheduler] %s 余额恢复为 %d，已解除额度冷却", uid, usage.Remain)
+		// 额度冷却 + 余额相对冷却时确实增加 → 自动解冻（不动人工禁用/暂停）。
+		//
+		// 不能看 usage.Remain > 0：plan_limit 的成因是「本次请求预估消耗 > 余额」，
+		// 被冷却的号余额往往仍是正数（几十分的残值）。按 >0 解冻会让它们在每次
+		// 重启/余额刷新时被放出来，撞同一个 1000007 再冷却 12h（2026-12-15 线上
+		// 21:35 重启后 7 个号集体被放出来，6 秒~15 分钟后再次全灭）。只有余额
+		// 高于冷却时的基线（每日 300 到账、邀请奖励等）才代表真的恢复可用。
+		if entry.CooldownKind == "plan_limit" && entry.CooldownUntil > time.Now().Unix() && !entry.Disabled && !entry.Paused {
+			base := entry.PlanBaseline
+			if base <= 0 && entry.Credits > 0 {
+				// 老状态没有基线：把已知余额记为基线并落盘（不能拿 NoteCredits 之后
+				// 的值当基线，否则每日 300 到账后会被当成「没增长」永远不解冻）。
+				base = entry.Credits
+				s.pool.Update(uid, func(st *pool.State) {
+					if st.PlanBaseline <= 0 {
+						st.PlanBaseline = base
+					}
+				})
+			}
+			if base <= 0 {
+				// 连基线都不知道（从未刷过余额）：先记基线，不解冻，等下一次增长。
+				if usage.Remain > 0 {
+					s.pool.Update(uid, func(st *pool.State) {
+						if st.PlanBaseline <= 0 {
+							st.PlanBaseline = usage.Remain
+						}
+					})
+				}
+			} else if usage.Remain > base && s.pool.RevivePlanLimit(uid) {
+				log.Printf("[scheduler] %s 余额从 %d 增至 %d，已解除额度冷却", uid, base, usage.Remain)
+			}
 		}
 	}
 	result.EndedAt = time.Now()
