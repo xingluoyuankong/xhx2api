@@ -31,7 +31,13 @@ type ModelInfo struct {
 	MaxOutput     int64  `json:"max_output_tokens"`
 	Reasoning     bool   `json:"reasoning"`
 	VL            bool   `json:"vision"`
-	Credits       string `json:"credits,omitempty"`
+	// ThinkingSupported / ThinkingMaxLevel 来自上游目录 params.raccoon_thinking：
+	// 客户端没带 raccoon_thinking_level 时，网关按它补「最高档」默认值
+	// （最高档 value 通常是 level_5=Max）。目录没声明 supported 的模型绝不注入
+	// 该字段——上游对未知字段的校验各模型宽严不一（raccoon-* 严格），宁可不动。
+	ThinkingSupported bool   `json:"thinking_supported,omitempty"`
+	ThinkingMaxLevel  string `json:"thinking_max_level,omitempty"`
+	Credits           string `json:"credits,omitempty"`
 	// BillingStatus / FreeNote / BaseCredits 是「限时免费」透传：
 	// 上游用 billing_status=limited_free + billing_effective_multiplier=0 标记，
 	// 面板要能直接看出「这个模型现在不扣积分」，所以 Credits 改写成 x0，
@@ -343,21 +349,24 @@ func normalizeEntry(entry map[string]any) (ModelInfo, bool) {
 	} else {
 		billingStatus = ""
 	}
+	thinkingSupported, thinkingMaxLevel := thinkingSpec(params)
 	return ModelInfo{
-		ID:            id,
-		Name:          name,
-		Realm:         auth.RealmCN,
-		ContextWindow: pick("context_window", "contextWindow"),
-		MaxOutput:     pick("max_tokens", "maxTokens"),
-		Reasoning:     tagMatch(tags, "thinking", "reasoning"),
-		VL:            tagMatch(tags, "vision", "image", "vl"),
-		Credits:       credits,
-		BillingStatus: billingStatus,
-		FreeNote:      freeNote,
-		BaseCredits:   baseCredits,
-		Source:        "raccoon",
-		UpstreamKey:   id,
-		Visible:       visible,
+		ID:                id,
+		Name:              name,
+		Realm:             auth.RealmCN,
+		ContextWindow:     pick("context_window", "contextWindow"),
+		MaxOutput:         pick("max_tokens", "maxTokens"),
+		Reasoning:         tagMatch(tags, "thinking", "reasoning"),
+		VL:                tagMatch(tags, "vision", "image", "vl"),
+		ThinkingSupported: thinkingSupported,
+		ThinkingMaxLevel:  thinkingMaxLevel,
+		Credits:           credits,
+		BillingStatus:     billingStatus,
+		FreeNote:          freeNote,
+		BaseCredits:       baseCredits,
+		Source:            "raccoon",
+		UpstreamKey:       id,
+		Visible:           visible,
 	}, true
 }
 
@@ -389,4 +398,49 @@ func tagMatch(tags []string, wanted ...string) bool {
 		}
 	}
 	return false
+}
+
+// thinkingSpec 读上游目录 params.raccoon_thinking 的能力声明。
+//
+// 上游每个模型都带这个对象（managed/supported/display_levels/default_level）：
+// 档位值是 level_1…level_5，最高档 label=Max；default_level 有 off 也有 level_1。
+// 网关只用它做一件事：客户端没带思考档位时默认补最高档（见 server.bodyfix
+// 的 applyDefaultThinkingLevel）。supported=false 的模型返回「不支持」，
+// 调用方就不会往请求体里塞这个字段。
+func thinkingSpec(params map[string]any) (supported bool, maxLevel string) {
+	spec, _ := params["raccoon_thinking"].(map[string]any)
+	if spec == nil {
+		return false, ""
+	}
+	if s, ok := spec["supported"].(bool); !ok || !s {
+		return false, ""
+	}
+	levels, _ := spec["display_levels"].([]any)
+	best := 0
+	for _, item := range levels {
+		entry, _ := item.(map[string]any)
+		if entry == nil {
+			continue
+		}
+		value := text(entry, "value")
+		n := levelOrdinal(value)
+		if n > best {
+			best, maxLevel = n, value
+		}
+	}
+	if maxLevel == "" {
+		// 目录没给可解析的 display_levels：按已知最高档兜底。
+		maxLevel = "level_5"
+	}
+	return true, maxLevel
+}
+
+// levelOrdinal 取 level_N 里的 N（"level_5" → 5）；不是这个形状返回 0。
+func levelOrdinal(value string) int {
+	rest := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(value)), "level_")
+	n, err := strconv.Atoi(rest)
+	if err != nil || n <= 0 {
+		return 0
+	}
+	return n
 }

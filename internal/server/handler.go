@@ -905,6 +905,12 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	body = stripTemperature(body)
 	// 思考 token 算在 max_tokens 里，小额度会让正文回空——统一抬到下限。
 	body = liftMaxTokens(body, h.cfg.MinOutputTokens)
+	// 默认思考最高档：目录声明支持思考管理的模型，客户端没带思考档位时补
+	// 最高档（sn-deepseek-v4-1-flash-1214 默认 off、多数默认 level_1）。
+	// 按目录能力注入：目录外的模型不塞字段，避免撞上游未知字段校验。
+	if mi, ok := h.cfg.Upstream.ResolveModel(model); ok && mi.ThinkingSupported {
+		body = applyDefaultThinkingLevel(body, mi.ThinkingMaxLevel)
+	}
 	body = upstream.PrepareBody(body)
 
 	// 会话键：显式 id 优先，其次消息前缀指纹。

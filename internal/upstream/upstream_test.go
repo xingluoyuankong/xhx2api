@@ -196,6 +196,36 @@ func TestParseCatalogEmpty(t *testing.T) {
 	}
 }
 
+// TestParseCatalogThinkingSpec 守「默认思考最高档」的数据源：目录条目里的
+// params.raccoon_thinking 要归一成模型能力 + 最高档值（顺序打乱也要取
+// level_N 里 N 最大的那个），没声明 supported 的模型不标支持。
+func TestParseCatalogThinkingSpec(t *testing.T) {
+	body := []byte(`{"code":0,"data":{"categories":[{"type":"对话","models":[
+	  {"name":"sn-a","tags":["reasoning"],"params":{"raccoon_thinking":{
+	    "managed":true,"supported":true,"can_disable":true,"default_level":"off",
+	    "display_levels":[{"value":"level_5","label":"Max"},{"value":"level_1","label":"Minimal"},{"value":"level_3","label":"Medium"}]}}},
+	  {"name":"sn-b","params":{"raccoon_thinking":{"supported":false,"display_levels":[{"value":"level_5","label":"Max"}]}}},
+	  {"name":"sn-c"}
+	]}]}}`)
+	models, err := parseCatalog(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(models) != 3 {
+		t.Fatalf("模型数 = %d", len(models))
+	}
+	a := models[0]
+	if !a.ThinkingSupported || a.ThinkingMaxLevel != "level_5" {
+		t.Fatalf("a 思考能力 = supported:%v max:%q，期望 true/level_5", a.ThinkingSupported, a.ThinkingMaxLevel)
+	}
+	if models[1].ThinkingSupported || models[1].ThinkingMaxLevel != "" {
+		t.Fatalf("supported=false 不该标支持: %+v", models[1])
+	}
+	if models[2].ThinkingSupported || models[2].ThinkingMaxLevel != "" {
+		t.Fatalf("没有 params 的模型不该标支持: %+v", models[2])
+	}
+}
+
 // fakeUpstream 起一个假上游，path → handler。
 func fakeUpstream(t *testing.T, handlers map[string]http.HandlerFunc) (*Client, *httptest.Server) {
 	t.Helper()

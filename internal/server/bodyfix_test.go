@@ -230,3 +230,47 @@ func TestClampMaxTokens(t *testing.T) {
 		})
 	}
 }
+
+// TestApplyDefaultThinkingLevel 守「默认思考最高档」的注入规则：
+// 没带档位才补最高档；客户端显式带 off/低档要尊重（保留关思考的出口）；
+// 目录没声明支持（maxLevel 为空）不碰字段。
+func TestApplyDefaultThinkingLevel(t *testing.T) {
+	cases := []struct {
+		name     string
+		in       string
+		maxLevel string
+		want     any // nil = 字段不该出现
+	}{
+		{"没带字段补最高档", `{"model":"m","messages":[]}`, "level_5", "level_5"},
+		{"显式 off 尊重客户端", `{"raccoon_thinking_level":"off"}`, "level_5", "off"},
+		{"显式低档尊重客户端", `{"raccoon_thinking_level":"level_1"}`, "level_5", "level_1"},
+		{"空串按未指定处理", `{"raccoon_thinking_level":""}`, "level_5", "level_5"},
+		{"模型不支持时不动", `{"model":"m"}`, "", nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out := applyDefaultThinkingLevel([]byte(tc.in), tc.maxLevel)
+			var got map[string]any
+			if err := json.Unmarshal(out, &got); err != nil {
+				t.Fatalf("输出不是 JSON: %v", err)
+			}
+			v, has := got["raccoon_thinking_level"]
+			if tc.want == nil {
+				if has {
+					t.Fatalf("不该注入 raccoon_thinking_level: %s", out)
+				}
+				return
+			}
+			if !has || v != tc.want {
+				t.Fatalf("raccoon_thinking_level = %v (has=%v), want %v", v, has, tc.want)
+			}
+		})
+	}
+}
+
+func TestApplyDefaultThinkingLevelKeepsInvalidBody(t *testing.T) {
+	in := "not json"
+	if out := applyDefaultThinkingLevel([]byte(in), "level_5"); string(out) != in {
+		t.Fatalf("非法 JSON 被改动了: %s", out)
+	}
+}

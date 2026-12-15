@@ -3929,6 +3929,75 @@ func TestGatewayStreamsFirstFrameBeforeUpstreamEnds(t *testing.T) {
 	}
 }
 
+// TestGatewayDefaultsThinkingToMaxLevel 守「默认思考最高档」：
+// 目录声明支持思考管理的模型，客户端不传 raccoon_thinking_level 时，网关出站
+// 补目录里的最高档（level_5=Max）；客户端显式传 off/低档时尊重；目录没声明
+// 支持（或目录外）的模型不塞这个字段。
+func TestGatewayDefaultsThinkingToMaxLevel(t *testing.T) {
+	var mu sync.Mutex
+	var lastBody map[string]any
+	env := setupEnv(t, func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var body map[string]any
+		_ = json.Unmarshal(raw, &body)
+		mu.Lock()
+		lastBody = body
+		mu.Unlock()
+		sseChat("m", "ok")(w, r)
+	}, "1001")
+	env.catalogOverride = func(w http.ResponseWriter, r *http.Request) bool {
+		writeJSON(w, 200, map[string]any{"code": 0, "data": map[string]any{"categories": []any{
+			map[string]any{"type": "对话", "models": []any{
+				map[string]any{"name": "sn-think", "visible": true, "tags": []any{"reasoning"},
+					"params": map[string]any{"raccoon_thinking": map[string]any{
+						"supported": true, "default_level": "off",
+						"display_levels": []any{
+							map[string]any{"value": "level_1", "label": "Minimal"},
+							map[string]any{"value": "level_3", "label": "Medium"},
+							map[string]any{"value": "level_5", "label": "Max"},
+						},
+					}}},
+				map[string]any{"name": "sn-plain", "visible": true},
+			}},
+		}}})
+		return true
+	}
+	if _, err := env.upstream.RefreshModels(context.Background(), env.pool.FirstAvailable(), true); err != nil {
+		t.Fatal(err)
+	}
+	levelOfLast := func() (any, bool) {
+		mu.Lock()
+		defer mu.Unlock()
+		v, ok := lastBody["raccoon_thinking_level"]
+		return v, ok
+	}
+	send := func(model string, extra map[string]any) {
+		body := map[string]any{"model": model, "messages": []any{map[string]any{"role": "user", "content": "hi"}}}
+		for k, v := range extra {
+			body[k] = v
+		}
+		resp := env.post(t, "/v1/chat/completions", body)
+		if resp.StatusCode != 200 {
+			raw, _ := io.ReadAll(resp.Body)
+			t.Fatalf("%s HTTP %d: %s", model, resp.StatusCode, raw)
+		}
+		_ = readJSON(t, resp)
+	}
+
+	send("sn-think", nil)
+	if v, ok := levelOfLast(); !ok || v != "level_5" {
+		t.Fatalf("缺省应补最高档 level_5，实际 %v (has=%v)", v, ok)
+	}
+	send("sn-think", map[string]any{"raccoon_thinking_level": "off"})
+	if v, ok := levelOfLast(); !ok || v != "off" {
+		t.Fatalf("客户端显式 off 应原样转发，实际 %v (has=%v)", v, ok)
+	}
+	send("sn-plain", nil)
+	if _, ok := levelOfLast(); ok {
+		t.Fatal("目录未声明思考支持的模型不该注入 raccoon_thinking_level")
+	}
+}
+
 // TestRequestLogRecordsIngressAndEgressIP 守请求账本的「IP 出入口」：入口
 // （客户端来源）与出口（账号绑定的本机公网 IP）都要落进 Event，面板与归档
 // 才能按同一行对上「从哪来、从哪出去」。

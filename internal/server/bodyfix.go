@@ -232,3 +232,34 @@ func clampMaxTokens(body []byte, lo, hi int) (out []byte, changed bool) {
 	}
 	return raw, true
 }
+
+// applyDefaultThinkingLevel 给没指定思考档位的请求补上游最高档。
+//
+// 上游目录 params.raccoon_thinking 里每个模型都声明了 supported +
+// display_levels（最高档 label=Max，通常是 level_5）和 default_level：
+// sn-deepseek-v4-1-flash-1214/1017 默认 off（不传档位就不思考），多数模型
+// 默认 level_1。上游认的是请求体顶层字段 raccoon_thinking_level（2026-12-15
+// 实测 sn-deepseek-v4-1-flash-1214 传 "level_5" 出 14 个 reasoning_content 帧，
+// 传 raccoon_thinking 无效）。maxLevel 来自目录里该模型的最高档；显式传了
+// raccoon_thinking_level（含 off/低档）的请求尊重客户端取值，方便客户端自行关思考。
+//
+// maxLevel 为空（模型目录未声明支持或未知模型）原样返回；非法 JSON 原样返回
+// 交给上游报参数错。
+func applyDefaultThinkingLevel(body []byte, maxLevel string) []byte {
+	if maxLevel == "" {
+		return body
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(body, &obj); err != nil {
+		return body
+	}
+	if v, ok := obj["raccoon_thinking_level"].(string); ok && strings.TrimSpace(v) != "" {
+		return body
+	}
+	obj["raccoon_thinking_level"] = maxLevel
+	raw, err := json.Marshal(obj)
+	if err != nil {
+		return body
+	}
+	return raw
+}
