@@ -296,7 +296,7 @@ wire_api = "responses"
 | `server.refresh_skew_seconds` | `21600`（6h） | 请求路径上「临期多久前主动续期」的窗口，与保活同口径。旧默认 10 分钟对 30 天寿命的票等于不触发 |
 | `schedule.balance_refresh_minutes` | `5` | 余额刷新周期（0 = 关闭） |
 | `schedule.include_disabled_in_tasks` | `false` | 已禁用账号是否也签到/续期 |
-| `session_sticky.*` | `true` / `30m` | 会话粘性：客户端给了 `X-Session-Id` / `prompt_cache_key` 时同一对话尽量同号 |
+| `session_sticky.*` | `false` / `30m` | 会话粘性（默认关闭，`session_sticky.enabled` 开关，改了要重启）：客户端给了 `X-Session-Id` / `prompt_cache_key` 时同一对话尽量同号。为压低上游风控特征而设，与模型目录缓存无关（目录缓存本就跨账号共享） |
 | `session_sticky.prefix_affinity` | `false` | 没有会话 id 时也按消息前缀粘性。打开后同一 system 的**全部**请求会钉在一个号上（多号池退化），只在需要压低风控特征时开 |
 | `prompt.mode` | `passthrough` | `custom` 时用 `prompt.file` 替换 system |
 | `images.enabled` | `true` | 是否开放 `/v1/images/generations`（改了要重启） |
@@ -325,7 +325,7 @@ wire_api = "responses"
 
 面板「配置」页可在线改并**热生效**：`api_key`、`cooldown.*`、`pool.*`、
 `schedule.*`、`models.hidden`、`prompt.*`、`logging.request_client_info`。
-`listen` / `auth_dir` / `upstream.*` / `session_sticky.ttl` 改完会提示需重启。
+`listen` / `auth_dir` / `upstream.*` / `session_sticky.enabled` / `session_sticky.ttl` 改完会提示需重启。
 
 ---
 

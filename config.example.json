@@ -78,7 +78,7 @@
     "winter_checkin_hours": [9, 15]
   },
   "session_sticky": {
-    "enabled": true,
+    "enabled": false,
     "ttl": "30m",
     "gc_interval": "5m",
     "prefix_affinity": false

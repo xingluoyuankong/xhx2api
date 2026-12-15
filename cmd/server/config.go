@@ -156,6 +156,7 @@ type Config struct {
 	} `json:"schedule"`
 
 	SessionSticky struct {
+		// Enabled 会话粘性开关（默认关闭；改了要重启）。
 		Enabled    bool   `json:"enabled"`
 		TTL        string `json:"ttl"`
 		GCInterval string `json:"gc_interval"`
@@ -416,7 +417,9 @@ func defaults() *Config {
 	c.Schedule.DailyClaimEnabled = true
 	c.Schedule.WinterCheckinEnabled = true
 	c.Schedule.WinterCheckinHours = []int{9, 15}
-	c.SessionSticky.Enabled = true
+	// 会话粘性默认关闭：它是风控取舍开关，不是缓存必需品——模型目录缓存
+	// 本来就跨账号共享，不经过会话路由。需要压低同会话跨号特征时再显式打开。
+	c.SessionSticky.Enabled = false
 	c.SessionSticky.TTL = "30m"
 	c.SessionSticky.GCInterval = "5m"
 	c.Prompt.Mode = "passthrough"
@@ -1100,6 +1103,7 @@ func changedRestartFields(oldCfg, newCfg *Config) []string {
 		{"upstream.auth_base", oldCfg.Upstream.AuthBase, newCfg.Upstream.AuthBase},
 		{"upstream.points_base", oldCfg.Upstream.PointsBase, newCfg.Upstream.PointsBase},
 		{"upstream.origin", oldCfg.Upstream.Origin, newCfg.Upstream.Origin},
+		{"session_sticky.enabled", boolStr(oldCfg.SessionSticky.Enabled), boolStr(newCfg.SessionSticky.Enabled)},
 		{"session_sticky.ttl", oldCfg.SessionSticky.TTL, newCfg.SessionSticky.TTL},
 		{"session_sticky.gc_interval", oldCfg.SessionSticky.GCInterval, newCfg.SessionSticky.GCInterval},
 		{"logging.request_archive_enabled", boolStr(oldCfg.Logging.RequestArchiveEnabled), boolStr(newCfg.Logging.RequestArchiveEnabled)},
@@ -1264,7 +1268,7 @@ func restartRequiredFields(c *Config) []string {
 		"upstream.timeout_seconds", "upstream.header_timeout_seconds",
 		"upstream.idle_timeout_seconds", "upstream.user_agent",
 		"upstream.llm_base", "upstream.auth_base", "upstream.points_base", "upstream.origin",
-		"session_sticky.ttl", "session_sticky.gc_interval",
+		"session_sticky.enabled", "session_sticky.ttl", "session_sticky.gc_interval",
 		"logging.request_archive_enabled", "logging.request_retention_days",
 		"logging.request_archive_max_mb", "server.read_timeout",
 		"login.app_name",

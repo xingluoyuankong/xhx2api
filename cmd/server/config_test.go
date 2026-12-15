@@ -88,6 +88,39 @@ func TestDefaults(t *testing.T) {
 	if cfg.Aliases["gpt-4o"] != "raccoon-chat-ml-5-5" {
 		t.Fatalf("别名表不对: %v", cfg.Aliases)
 	}
+	// 会话粘性默认关闭：它是风控开关，模型目录缓存本来就跨账号共享。
+	if cfg.SessionSticky.Enabled {
+		t.Fatal("会话粘性默认应为关闭")
+	}
+}
+
+// TestSessionStickySwitch 守卫「默认关闭但开关仍有效」：显式 enabled=true 必须生效，
+// 且开关切换要进重启提示（router 只在启动时按这个开关创建）。
+func TestSessionStickySwitch(t *testing.T) {
+	on, err := ParseConfig([]byte(`{"session_sticky":{"enabled":true}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !on.SessionSticky.Enabled {
+		t.Fatal("显式 session_sticky.enabled=true 未生效")
+	}
+	off, err := ParseConfig([]byte(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if off.SessionSticky.Enabled {
+		t.Fatal("省略 enabled 时应默认关闭")
+	}
+	changed := changedRestartFields(on, off)
+	found := false
+	for _, name := range changed {
+		if name == "session_sticky.enabled" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("切换 session_sticky.enabled 未提示重启: %v", changed)
+	}
 }
 
 // TestParseConfigMigratesLegacyKeepaliveHours 老配置里写死的 [3] 必须自动升级。

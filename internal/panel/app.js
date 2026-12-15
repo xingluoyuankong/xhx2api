@@ -1599,7 +1599,7 @@ const CONFIG_SCHEMA = [
     { path: 'schedule.new_account_grace_days', label: '新号静默期（天）', type: 'number' },
   ] },
   { title: '会话粘性', fields: [
-    { path: 'session_sticky.enabled', label: '启用', type: 'bool' },
+    { path: 'session_sticky.enabled', label: '启用', type: 'bool', restart: true, hint: '默认关闭；为压低同会话跨号的风控特征而设，与模型目录缓存无关（改了要重启）' },
     { path: 'session_sticky.ttl', label: '绑定有效期', restart: true, hint: '如 30m' },
     { path: 'session_sticky.gc_interval', label: '清理间隔', restart: true, hint: '如 5m' },
     { path: 'session_sticky.prefix_affinity', label: '前缀也粘性', type: 'bool', hint: '同 system 的请求钉在一个号（多号池会退化）' },
