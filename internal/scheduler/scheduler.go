@@ -65,8 +65,9 @@ type Config struct {
 	NewAccountGraceDays int
 	// Concurrency 单轮任务并发账号数（默认 2，避免同一出口瞬间打多个账号）。
 	Concurrency int
-	// DailyClaimEnabled 开启「每日 300 积分自动领取」（2026-12-09 起改为手动领取，
-	// 需要无头浏览器过阿里云滑块验证码；关掉后签到退化回旧的流水观测口径）。
+	// DailyClaimEnabled 开启「每日 300 积分自动领取」（上游 2026-12-09 起改为
+	// 手动领取，网关用无头浏览器过阿里云滑块自动代领；关掉后签到退化回旧的
+	// 流水观测口径，只观测不到账）。
 	DailyClaimEnabled bool
 	// BrowserPath 无头浏览器路径（空 = 自动查找 chromium / chrome）。
 	BrowserPath string
@@ -88,9 +89,13 @@ type Scheduler struct {
 	runMu   sync.Mutex
 	lastRun map[string]string
 
-	// mobileOnce 记录已尝试过手机端首登奖励的账号（上游幂等，进程内记忆即可）。
-	mobileMu   sync.Mutex
-	mobileDone map[string]bool
+	// autoMu 保护后台自动领取的进程内进度：新人两笔一次性奖励是否已结算、
+	// 当天每日 300 是否已领取/失败次数，以及同账号领取动作互斥（签到与每小时
+	// 自动补领可能碰头，不能同时为同一个号开两次浏览器）。
+	autoMu         sync.Mutex
+	welcomeSettled map[string]bool
+	dailyProgress  map[string]*dailyClaimProgress
+	claimBusy      map[string]bool
 
 	// 最近一次执行结果（面板展示）。
 	resultMu sync.RWMutex
@@ -113,9 +118,11 @@ func New(p *pool.Pool, up *upstream.Client, cfg Config) *Scheduler {
 	cfg = normalize(cfg)
 	return &Scheduler{
 		pool: p, up: up, cfg: cfg,
-		lastRun:    map[string]string{},
-		mobileDone: map[string]bool{},
-		results:    map[string]JobResult{},
+		lastRun:        map[string]string{},
+		welcomeSettled: map[string]bool{},
+		dailyProgress:  map[string]*dailyClaimProgress{},
+		claimBusy:      map[string]bool{},
+		results:        map[string]JobResult{},
 	}
 }
 
@@ -217,8 +224,15 @@ func (s *Scheduler) runDueJobs(ctx context.Context, now time.Time) {
 	hourKey := now.In(shanghai()).Format("2006-01-02T15")
 	hour := now.In(shanghai()).Hour()
 
-	if cfg.CheckinEnabled && containsInt(cfg.CheckinHours, hour) && s.markIfNew("checkin", hourKey) {
+	checkinDue := cfg.CheckinEnabled && containsInt(cfg.CheckinHours, hour)
+	if checkinDue && s.markIfNew("checkin", hourKey) {
 		go s.checkinAll(ctx)
+	}
+	// 每小时自动补领积分（新人两笔一次性奖励 + 每日 300）：签到只在配置的小时跑
+	// 一次，浏览器过滑块失败一次就丢掉当天 300 / 3000，必须跨时段自动重试。
+	// 签到时段交给 checkinAll（它内部也会领），避开同一小时重复开浏览器。
+	if (cfg.DailyClaimEnabled || cfg.CheckinEnabled) && !checkinDue && s.markIfNew("points", hourKey) {
+		go s.pointsAutoAll(ctx)
 	}
 	if cfg.KeepaliveEnabled && containsInt(cfg.KeepaliveHours, hour) && s.markIfNew("keepalive", hourKey) {
 		go s.keepaliveAll(ctx)
@@ -279,10 +293,12 @@ func (s *Scheduler) CheckinAccount(ctx context.Context, a *auth.Auth) CheckinOut
 		_ = a.SaveAtomic()
 		return out
 	}
-	// 新版（2026-12-09 起）：每日 300 改成手动领取，先走 daily-claim 自动领。
+	// 新版（2026-12-09 起上游改为手动领取）：先走 daily-claim 自动代领。
 	// 老上游没有 daily_point_claim 字段时返回 ok=false，继续走下面的旧口径。
-	if s.Config().DailyClaimEnabled {
-		if oc, done := s.tryDailyClaim(ctx, a); done {
+	if s.Config().DailyClaimEnabled && s.beginClaim(a.UID) {
+		oc, done := s.tryDailyClaim(ctx, a)
+		s.endClaim(a.UID)
+		if done {
 			if oc.Credits == 0 {
 				oc.Credits = out.Credits
 			}
@@ -374,7 +390,7 @@ func (s *Scheduler) CheckinAccount(ctx context.Context, a *auth.Auth) CheckinOut
 	return out
 }
 
-// tryDailyClaim 走新版「每日 300 手动领取」：setting_info → prepare → 无头浏览器
+// tryDailyClaim 走新版「每日 300 手动领取」的网关自动代领：setting_info → prepare → 无头浏览器
 // 过阿里云滑块验证码 → daily-claim。
 //
 // 返回 done=true 表示已经得出结论（成功或失败），调用方直接采用；
@@ -466,6 +482,276 @@ func (s *Scheduler) refreshCredits(ctx context.Context, a *auth.Auth) int64 {
 	}
 	s.pool.NoteCredits(a.UID, usage.Remain)
 	return usage.Remain
+}
+
+// ---------------------------------------------------------------------------
+// 自动领取积分（新人一次性奖励 + 每日 300）
+
+// maxDailyClaimFailures 是单账号每日 300 自动领取的当天失败上限。
+//
+// 每小时一轮，最多试 6 次（覆盖白天到夜间），避免验证码服务异常时整天空转
+// 无头浏览器；成功一次后当天不再请求上游（内存里记 done）。
+const maxDailyClaimFailures = 6
+
+// dailyClaimProgress 是账号当日每日 300 的进程内进度。
+type dailyClaimProgress struct {
+	day      string
+	done     bool
+	failures int
+}
+
+// beginClaim 占用某账号的领取动作名额；同一账号同时只允许一个领取流程
+// （签到与每小时补领可能在同一时段碰头，不能同时开两个无头浏览器）。
+func (s *Scheduler) beginClaim(uid string) bool {
+	s.autoMu.Lock()
+	defer s.autoMu.Unlock()
+	if s.claimBusy == nil {
+		s.claimBusy = map[string]bool{}
+	}
+	if s.claimBusy[uid] {
+		return false
+	}
+	s.claimBusy[uid] = true
+	return true
+}
+
+func (s *Scheduler) endClaim(uid string) {
+	s.autoMu.Lock()
+	delete(s.claimBusy, uid)
+	s.autoMu.Unlock()
+}
+
+// endpointUnsupported 把「上游没有这个接口」（404）当成已结算：
+// 老上游没有移动端奖励接口时不该每周每小时都重试并刷错误日志。
+func endpointUnsupported(err error) error {
+	if err == nil {
+		return nil
+	}
+	var ue *upstream.Error
+	if errors.As(err, &ue) && (ue.Status == http.StatusNotFound || ue.Kind == upstream.ErrNotFound) {
+		return nil
+	}
+	return err
+}
+
+// ensureWelcomeGrants 自动领取新人两笔一次性奖励（桌面端 + 移动端，各 3000，幂等）。
+//
+// 只在本次进程内两笔请求都确认成功（含「已领过」的 granted=false）后才记
+// settled；任一请求报错就留给下一轮重试——实测桌面端 grant 首次会回 HTTP 500，
+// 重试一次即成功，不能因为一次抖动把 3000 分弄丢。
+func (s *Scheduler) ensureWelcomeGrants(ctx context.Context, a *auth.Auth) (desktop, mobile bool, err error) {
+	if a == nil || a.UID == "" {
+		return false, false, nil
+	}
+	s.autoMu.Lock()
+	settled := s.welcomeSettled[a.UID]
+	s.autoMu.Unlock()
+	if settled {
+		return false, false, nil
+	}
+	if !s.beginClaim(a.UID) {
+		return false, false, nil
+	}
+	defer s.endClaim(a.UID)
+
+	desktop, derr := s.up.CheckinClaim(ctx, a)
+	mobile, merr := s.up.ClaimMobileGrant(ctx, a)
+	derr = endpointUnsupported(derr)
+	merr = endpointUnsupported(merr)
+	if derr == nil && merr == nil {
+		s.autoMu.Lock()
+		if s.welcomeSettled == nil {
+			s.welcomeSettled = map[string]bool{}
+		}
+		s.welcomeSettled[a.UID] = true
+		s.autoMu.Unlock()
+	}
+	if desktop || mobile {
+		gained := int64(0)
+		if desktop {
+			gained += 3000
+		}
+		if mobile {
+			gained += 3000
+		}
+		s.refreshCredits(ctx, a)
+		_ = a.SaveAtomic()
+		log.Printf("[scheduler] 新人一次性奖励 %s +%d 分（桌面端=%v 移动端=%v）", a.UID, gained, desktop, mobile)
+	}
+	switch {
+	case derr != nil && merr != nil:
+		return desktop, mobile, fmt.Errorf("桌面端: %v；移动端: %v", derr, merr)
+	case derr != nil:
+		return desktop, mobile, fmt.Errorf("桌面端: %w", derr)
+	case merr != nil:
+		return desktop, mobile, fmt.Errorf("移动端: %w", merr)
+	}
+	return desktop, mobile, nil
+}
+
+// ensureDailyClaimToday 自动领取该账号当日的每日 300（无头浏览器过滑块）。
+//
+// 返回 done=true 表示本轮有明确结论（成功或失败）；done=false 表示上游没有
+// 这套接口 / 未启用 / 状态未知，交给调用方按跳过处理（下轮再查，不记失败）。
+func (s *Scheduler) ensureDailyClaimToday(ctx context.Context, a *auth.Auth) (CheckinOutcome, bool) {
+	if a == nil || a.UID == "" || !s.Config().DailyClaimEnabled {
+		return CheckinOutcome{}, false
+	}
+	day := time.Now().In(shanghai()).Format("2006-01-02")
+	s.autoMu.Lock()
+	st := s.dailyProgress[a.UID]
+	if st != nil && st.day == day && (st.done || st.failures >= maxDailyClaimFailures) {
+		s.autoMu.Unlock()
+		return CheckinOutcome{UID: a.UID, Nickname: a.Snapshot().Nickname, Status: "skipped"}, false
+	}
+	s.autoMu.Unlock()
+	if !s.beginClaim(a.UID) {
+		return CheckinOutcome{UID: a.UID, Nickname: a.Snapshot().Nickname, Status: "skipped"}, false
+	}
+	defer s.endClaim(a.UID)
+
+	out, done := s.tryDailyClaim(ctx, a)
+	if !done {
+		return out, false
+	}
+	if out.Status == "ok" {
+		s.autoMu.Lock()
+		if s.dailyProgress == nil {
+			s.dailyProgress = map[string]*dailyClaimProgress{}
+		}
+		s.dailyProgress[a.UID] = &dailyClaimProgress{day: day, done: true}
+		s.autoMu.Unlock()
+		s.pool.NoteCheckedIn(a.UID, time.Now())
+		return out, true
+	}
+	s.autoMu.Lock()
+	st = s.dailyProgress[a.UID]
+	if st == nil || st.day != day {
+		st = &dailyClaimProgress{day: day}
+		s.dailyProgress[a.UID] = st
+	}
+	st.failures++
+	s.autoMu.Unlock()
+	return out, true
+}
+
+// ClaimDailyFor 立即尝试一次该账号的每日 300 自动领取（新号入池 / 面板按需调用）。
+func (s *Scheduler) ClaimDailyFor(ctx context.Context, a *auth.Auth) CheckinOutcome {
+	if a == nil {
+		return CheckinOutcome{Status: "skipped"}
+	}
+	out, _ := s.ensureDailyClaimToday(ctx, a)
+	if out.UID == "" {
+		out = CheckinOutcome{UID: a.UID, Nickname: a.Snapshot().Nickname, Status: "skipped"}
+	}
+	return out
+}
+
+// pointsAutoAll 自动领取所有可自动化的积分：新人两笔一次性奖励（幂等）与
+// 每日 300（无头浏览器过滑块）。
+//
+// 签到时段之外每小时跑一次：签到只在配置小时跑一次，浏览器过滑块失败一次
+// 就会丢掉当天 300 / 3000，必须跨时段自动重试。本轮失败的账号下一小时还会
+// 再来（每日 300 有 maxDailyClaimFailures 上限）。
+func (s *Scheduler) pointsAutoAll(ctx context.Context) JobResult {
+	started := time.Now()
+	result := JobResult{Job: "points", StartedAt: started}
+	uids := s.pool.UIDs()
+	cfg := s.Config()
+	workers := cfg.Concurrency
+	if workers <= 0 {
+		workers = 1
+	}
+	run := make(chan string, len(uids))
+	for _, uid := range uids {
+		run <- uid
+	}
+	close(run)
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for uid := range run {
+				if ctx.Err() != nil {
+					return
+				}
+				entry, ok := s.pool.Get(uid)
+				if !ok {
+					continue
+				}
+				if entry.Disabled && !cfg.IncludeDisabled {
+					mu.Lock()
+					result.Skipped++
+					mu.Unlock()
+					continue
+				}
+				a := s.pool.AuthByUID(uid)
+				if a == nil {
+					continue
+				}
+				// 单号设上限：浏览器铸造验证码 90s × 最多 2 次，别让异常号卡住整轮。
+				itemCtx, cancel := context.WithTimeout(ctx, 4*time.Minute)
+				desktop, mobile, werr := s.ensureWelcomeGrants(itemCtx, a)
+				out, dailyDone := s.ensureDailyClaimToday(itemCtx, a)
+				cancel()
+
+				gained := desktop || mobile
+				dailyOK := dailyDone && out.Status == "ok"
+				var errs []string
+				if werr != nil {
+					errs = append(errs, "一次性奖励: "+werr.Error())
+				}
+				if dailyDone && out.Status != "ok" {
+					errs = append(errs, "每日 300: "+orDefaultText(out.Message, out.Status))
+				}
+
+				mu.Lock()
+				switch {
+				case len(errs) > 0:
+					result.Failed++
+				case gained || dailyOK:
+					result.OK++
+				default:
+					result.Skipped++
+				}
+				var parts []string
+				if gained {
+					parts = append(parts, "新人一次性奖励到账")
+				}
+				if dailyOK {
+					parts = append(parts, out.Message)
+				}
+				parts = append(parts, errs...)
+				if len(parts) > 0 {
+					who := a.Snapshot().Nickname
+					if who == "" {
+						who = uid
+					}
+					result.Details = append(result.Details,
+						fmt.Sprintf("%s(%s): %s", who, uid, strings.Join(parts, "；")))
+				}
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+	result.EndedAt = time.Now()
+	s.recordResult(result)
+	if result.OK > 0 || result.Failed > 0 {
+		log.Printf("[scheduler] 自动领积分完成：成功 %d / 跳过 %d / 失败 %d（%s）",
+			result.OK, result.Skipped, result.Failed, result.EndedAt.Sub(result.StartedAt).Round(time.Second))
+	}
+	return result
+}
+
+// orDefaultText 返回 s，空串时返回兜底文案。
+func orDefaultText(s, fallback string) string {
+	if strings.TrimSpace(s) == "" {
+		return fallback
+	}
+	return s
 }
 
 // deviceBindGrace 是「刚绑上设备」的宽限期。
@@ -603,8 +889,11 @@ func (s *Scheduler) checkinAll(ctx context.Context) JobResult {
 				result.Details = append(result.Details,
 					fmt.Sprintf("%s(%s): %s — %s", displayName(outcome), uid, outcome.Status, outcome.Message))
 				mu.Unlock()
-				// 顺手领手机端首登奖励（每号只试一次）。
-				s.tryMobileGrant(ctx, a)
+				// 顺手补齐新人两笔一次性奖励：失败不记失败（下轮自动重试），
+				// 已在后台结算过的号是内存里的空操作。
+				if _, _, werr := s.ensureWelcomeGrants(ctx, a); werr != nil {
+					log.Printf("[scheduler] 新人一次性奖励 %s: %v", a.UID, werr)
+				}
 			}
 		}()
 	}
@@ -614,20 +903,6 @@ func (s *Scheduler) checkinAll(ctx context.Context) JobResult {
 	log.Printf("[scheduler] 签到完成：成功 %d / 跳过 %d / 失败 %d（%s）",
 		result.OK, result.Skipped, result.Failed, result.EndedAt.Sub(result.StartedAt).Round(time.Second))
 	return result
-}
-
-// tryMobileGrant 领手机端首登奖励（与桌面端额度独立的一笔）。
-func (s *Scheduler) tryMobileGrant(ctx context.Context, a *auth.Auth) {
-	s.mobileMu.Lock()
-	if s.mobileDone[a.UID] {
-		s.mobileMu.Unlock()
-		return
-	}
-	s.mobileDone[a.UID] = true
-	s.mobileMu.Unlock()
-	if _, err := s.up.ClaimMobileGrant(ctx, a); err != nil {
-		log.Printf("[scheduler] 手机端首登奖励 %s: %v", a.UID, err)
-	}
 }
 
 // CheckinAll 供面板手动触发。

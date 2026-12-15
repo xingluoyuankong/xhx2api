@@ -713,14 +713,29 @@ func mergeExisting(account *auth.Auth, existing *auth.Auth) {
 	}
 }
 
-// claimWelcome 新号入池就领一次性奖励（桌面端登录 + 移动端登录）。
+// claimWelcome 新号入池就领一次性奖励（桌面端登录 + 移动端登录），并立即
+// 触发一次每日 300 自动领取（若上游已有可领份）。
 //
 // 这两笔各 3000，都是幂等的（领过回 granted=false）。以前只挂在「签到」流程里，
 // 结果是新号要等到下一个签到时段才补上，面板上长时间显示「可补领」。
-// 实测：移动端那一笔在注册当天就能领（6000 → 9000），别等。
+// 实测：移动端那一笔在注册当天就能领（6000 → 9000），别等；桌面端首次可能回
+// 500，调度器每小时会再自动重试，这里的即时领只是让到账更快。
 func (p *Panel) claimWelcome(account *auth.Auth) {
 	if account == nil || account.UID == "" {
 		return
+	}
+	if p.cfg.Scheduler != nil {
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+			defer cancel()
+			out := p.cfg.Scheduler.ClaimDailyFor(ctx, account)
+			switch out.Status {
+			case "ok":
+				log.Printf("[panel] 入池自动领每日 300 %s: %s", account.UID, out.Message)
+			case "failed":
+				log.Printf("[panel] 入池自动领每日 300 %s 失败（调度器稍后重试）: %s", account.UID, out.Message)
+			}
+		}()
 	}
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)

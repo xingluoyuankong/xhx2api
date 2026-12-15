@@ -386,7 +386,7 @@ wire_api = "responses"
 
 ## 积分怎么来（2026-12-15 更新）
 
-上游积分现在是**任务制 + 每日手动领取**混合，权威数据源是任务页 <https://xiaohuanxiong.com/events/tasks> 的 `GET /api/web/points/v1/tasks`：
+上游积分现在是**任务制 + 每日领取**混合（每日 300 需手动领，网关自动代领；见下），权威数据源是任务页 <https://xiaohuanxiong.com/events/tasks> 的 `GET /api/web/points/v1/tasks`：
 
 - `new_user_task_states`：新人任务（`register_pack` / `desktop_login` / `mobile_login`）
 - `invitee_task_states`：受邀专属任务（`active_7d`、`first_payment`，仅受邀注册的号非空）
@@ -399,7 +399,7 @@ wire_api = "responses"
 | 新人注册礼包 | 3000 | 注册即发 | 不用管 |
 | 桌面端登录奖励 | 3000 | 一次性，`desktop/v1/login/points/grant` | ✅ 入池即领（幂等） |
 | 移动端登录奖励 | 3000 | 一次性，`mobile/v1/login/points/grant` | ✅ 入池即领（幂等） |
-| 每日积分 | 300/日 | 2026-12-09 起**手动领取**：`points/v2/daily-claim/prepare` → 阿里云验证码 2.0（滑块）→ `points/v2/daily-claim`；`setting_info.daily_point_claim.status=claimable`；有效期 7 天 | 需真浏览器拖滑块（纯 HTTP 无痕票恒 `1000201 captcha_invalid`）；网关已支持无头浏览器自动领 |
+| 每日积分 | 300/日 | 上游 2026-12-09 起改为**手动领取**：`points/v2/daily-claim/prepare` → 阿里云验证码 2.0（滑块）→ `points/v2/daily-claim`；`setting_info.daily_point_claim.status=claimable`；有效期 7 天 | 需真浏览器拖滑块（纯 HTTP 无痕票恒 `1000201 captcha_invalid`）；网关调度器**每小时自动用无头浏览器过滑块代领**，失败跨时段重试（当天最多 6 次），无需人工操作 |
 | 受邀专属任务 | 7 日活跃 3 天 1000；30 日首次有效付费 2000 | 通过好友邀请链接注册的号额外可见（`invitee_task_states`） | 活跃达标自动发；首次付费要真付费，不自动化 |
 | 邀请好友活动 | 邀请人：注册 1500 + 好友完成后续任务再 1500（每人最高 3000，上限 20 人 = 60000）；**赛事加码·双倍积分**期间注册奖励临时翻倍为 3000（2026-12-14~2027-01-10，页面显示「注册即得 ~~1500~~ 3000」，以接口 `invite.register_reward_points` 为准）；被邀请新用户最高 12000（9000 基础 + 7 日活跃 1000 + 首次付费 2000） | 被邀请人用 `https://xiaohuanxiong.com/events/refer?code=<invite_code>` 注册；面板短信登录填「邀请码」随 `iam/confirm` 归因体提交 | 需新手机号注册（短信滑块验证码绕不开）；`invite_code` 见 `GET /api/web/points/v1/tasks` 的 `invite` 段 |
 | 限时活动 · 冬季 21 天打卡挑战 | 抽奖/阶段奖励 | `2026-winter` 活动（12-14~2-28，28 天内累计打卡 21 天抽奖）：每日 `activity_cases` 案例任务（首轮免积分）→ agent 完成后 `activity_cases/local_turns/complete` 记打卡 | 网关 `scheduler` 已支持自动跑当天案例并结算 |
@@ -407,7 +407,7 @@ wire_api = "responses"
 | 会员/加油包/兑换码 | 付费 | 商城 | 不涉及 |
 
 所以**一个新号进池立刻值 9000 分**（注册 3000 + 桌面端 3000 + 移动端 3000）。
-网关在 `admitQuiet` 后会自动领后两笔（`panel.claimWelcome`），不用等到签到时段。
+网关在 `admit` / `admitQuiet` 后立刻自动领后两笔并触发一次每日 300 尝试（`panel.claimWelcome`），不用等到签到时段；调度器 `pointsAutoAll` 启动即跑、此后每小时（签到时段由 `checkinAll` 覆盖）再对全池自动补领与重试：新人两笔失败下一小时重试（实测桌面端首次可能回 500），每日 300 仅 `claimable` 才开浏览器、成功当天记 done，失败重试直到成功或达当日上限。面板积分页每 60 秒自动刷新任务面板与领取态，状态里的「待自动领取 / 待自动补领」无需点任何按钮。
 
 ### 扣费怎么算（实测）
 
@@ -432,8 +432,8 @@ wire_api = "responses"
 顺带确认：默认别名指向的 `raccoon-chat-ml-5-5` 虽然不在目录里，但**计费与 x1 同档**
 （1,990 token 扣 3 分，和 `raccoon-8c4485` 一致），可以放心用 `gpt-4o` 这个名字调。
 
-面板「积分」页把每个号的来源与到账情况列出来，并可一键补领：
-「每日 300」直接显示 `setting_info.daily_point_claim` 的已领取/待领取态；「任务 / 邀请」列实时渲染上游任务面板（新人任务、受邀专属任务进度、邀请码/已邀人数/注册奖励/已得积分，邀请码点击可复制），
+面板「积分」页把每个号的来源与到账情况列出来，所有可自动化项由网关后台自动领取（「立即补领」按钮仅作应急兜底）：
+「每日 300」直接显示 `setting_info.daily_point_claim` 的已领取/待领取态；「任务 / 邀请」列实时渲染上游任务面板（新人任务、受邀专属任务进度、邀请码/已邀人数/注册奖励/已得积分，邀请码点击可复制）并每 60 秒自动刷新，
 另有「近 7 天消耗 / 预计可用天数」两列（按 100 条流水算日均，流水不够时会偏低）。
 任务面板拉取失败不影响余额与流水体检（列内显示「任务面板读取失败」，老上游 404 则静默显示为空）。
 注意「每日 300」当天注册的号可能不到账（实测第二个号注册当天没有），
@@ -726,9 +726,10 @@ go run ./cmd/livecheck -base ... -key ... -all-models
 - **不做会话存储**：三个协议都无状态，`previous_response_id` / `store` 由客户端维护。
 - **不换算金额**：只记 token。积分单价没有可信公开表，编一个数字出来只会误导对账。
 - **签到 ≠ 调接口发分**：`desktop/v1/login/points/grant` 恒回 `granted:false`，调完
-  流水一条不涨——它是纯幂等空操作，不是发分入口。2026-12-09 起每日 300 改为客户端
+  流水一条不涨——它是纯幂等空操作，不是发分入口。2026-12-09 起每日 300 上游改为客户端
   **手动领取**（`points/v2/daily-claim/prepare` → 阿里云滑块验证码 → `/daily-claim`，
-  无痕票直接调恒回 `1000201 captcha_invalid`），2026-12-14 起另有冬季 21 天打卡挑战
+  无痕票直接调恒回 `1000201 captcha_invalid`），网关用调度器无头浏览器自动代领并按小时
+  重试，2026-12-14 起另有冬季 21 天打卡挑战
   （`activity_cases` 任务 + `local_turns/complete` 登记）。所以
   「签到成功」只能以 `bills` 流水里当天有 `daily_grant` 为准，并且**要查
   `type=income`**：上游 `paging.offset` 无效，`type=all` 只有最近 100 条，重度账号

@@ -38,6 +38,7 @@ let mdFilter = { q: '', promo: '', cap: '', sort: 'default' };
 let reqEntries = [], reqMetrics = null, reqFilter = { q: '', outcome: '' };
 let usageData = null, usDim = 'account', usSort = 'total';
 let pointsData = null;
+let lastPointsLoad = 0;
 let configView = 'form';
 
 const $ = id => document.getElementById(id);
@@ -740,7 +741,8 @@ function renderScheduler(sc, sess) {
   const keepalive = (cfg.KeepaliveHours || []).length >= 24 ? '每小时' : hours(cfg.KeepaliveHours);
   const rows = [
     ['签到', (cfg.CheckinEnabled ? '开启 · ' + hours(cfg.CheckinHours) : '已关闭') +
-      ' · 自动领每日 300：' + (cfg.DailyClaimEnabled === false ? '关（仅观测流水）' : '开'), res.checkin],
+      ' · 自动领每日 300：' + (cfg.DailyClaimEnabled === false ? '关（仅观测流水）' : '开（每小时自动补领/重试）'), res.checkin],
+    ['自动领积分', cfg.DailyClaimEnabled === false ? '新人礼自动补领' : '每小时自动补领每日 300 + 新人礼', res.points],
     ['冬季打卡', cfg.WinterCheckinEnabled ? '开启 · ' + hours(cfg.WinterCheckinHours) : '已关闭', res.winter],
     ['保活续期', cfg.KeepaliveEnabled ? '开启 · ' + keepalive : '已关闭', res.keepalive],
     ['余额刷新', cfg.BalanceRefreshEnabled === false ? '已关闭' : '每 ' + (Number(cfg.BalanceRefreshMinutes) || 5) + ' 分钟', res.balance],
@@ -1558,7 +1560,7 @@ function renderPoints() {
     let dailyTag;
     if (dc && dc.enabled) {
       dailyTag = dc.status === 'claimed' ? '<span class="tag ok">已领取</span>'
-        : dc.status === 'claimable' ? '<span class="tag warn">待领取</span>'
+        : dc.status === 'claimable' ? '<span class="tag warn" title="网关会自动领取，无需手动操作">待自动领取</span>'
         : '<span class="tag mute">' + esc(dc.status || '未知') + '</span>';
     } else {
       dailyTag = dailyOK ? '<span class="tag ok">已到账</span>' : '<span class="tag warn">未到账</span>';
@@ -1575,11 +1577,11 @@ function renderPoints() {
       '<td>' + left + '</td>' +
       '<td>' + dailyTag + (a.note ? '<div class="hint">' + esc(a.note) + '</div>' : '') + '</td>' +
       '<td>' + (newDone ? '<span class="tag ok">+' + fmtNum(ptsOf(newUser, nt, newDone)) + '</span>' : '<span class="tag warn">未领</span>') + '</td>' +
-      '<td>' + (desktopDone ? '<span class="tag ok">+' + fmtNum(ptsOf(desktop, dt, desktopDone)) + '</span>' : '<span class="tag warn">可补领</span>') + '</td>' +
-      '<td>' + (mobileDone ? '<span class="tag ok">+' + fmtNum(ptsOf(mobile, mt, mobileDone)) + '</span>' : '<span class="tag warn">可补领</span>') + '</td>' +
+      '<td>' + (desktopDone ? '<span class="tag ok">+' + fmtNum(ptsOf(desktop, dt, desktopDone)) + '</span>' : '<span class="tag warn" title="网关会自动补领，无需手动操作">待自动补领</span>') + '</td>' +
+      '<td>' + (mobileDone ? '<span class="tag ok">+' + fmtNum(ptsOf(mobile, mt, mobileDone)) + '</span>' : '<span class="tag warn" title="网关会自动补领，无需手动操作">待自动补领</span>') + '</td>' +
       '<td class="task-cell">' + taskCell(a) + '</td>' +
       '<td class="nowrap"><span class="hint">' + esc(expire) + '</span></td>' +
-      '<td>' + (canClaim ? '<button class="xs" type="button" data-claim="' + esc(row.uid) + '">补领</button>' : '') + '</td>' +
+      '<td>' + (canClaim ? '<button class="xs" type="button" data-claim="' + esc(row.uid) + '" title="应急兜底：正常情况下网关会自动补领">立即补领</button>' : '') + '</td>' +
       '</tr>';
   }).join('');
   if ($('pointsNote')) $('pointsNote').textContent = rows.length + ' 个账号 · ' + rows.filter(r => r.audit).length + ' 个已查到';
@@ -1617,6 +1619,7 @@ if ($('ptsBody')) $('ptsBody').addEventListener('click', async ev => {
 if ($('btnPointsRefresh')) $('btnPointsRefresh').onclick = () => loadPoints();
 async function loadPoints(quiet) {
   const tb = $('ptsBody');
+  lastPointsLoad = Date.now();
   if (tb && !quiet) tb.innerHTML = '<tr><td colspan="11"><span class="hint">读取中…（逐号查上游，可能要几秒）</span></td></tr>';
   try {
     const d = await api('points', { timeoutMs: 60000 });
@@ -1624,8 +1627,10 @@ async function loadPoints(quiet) {
     renderPoints();
   } catch (e) {
     if (/密钥无效/.test(e.message || '')) return;
+    // 后台静默刷新失败时保留上一版表格，不要把正在看的列表清成报错行。
+    if (quiet) return;
     if (tb) tb.innerHTML = '<tr><td colspan="11"><span class="hint err-text">' + esc(e.message) + '</span></td></tr>';
-    if (!quiet) toast(e.message, 'err');
+    toast(e.message, 'err');
   }
 }
 
@@ -1658,7 +1663,7 @@ const CONFIG_SCHEMA = [
   ] },
   { title: '定时任务', fields: [
     { path: 'schedule.checkin_enabled', label: '开启签到', type: 'bool' },
-    { path: 'schedule.daily_claim_enabled', label: '自动领每日积分', type: 'bool', hint: '每日 300 改为手动领取（需浏览器过阿里云滑块）；关掉只观测流水' },
+    { path: 'schedule.daily_claim_enabled', label: '自动领每日积分', type: 'bool', hint: '每日 300 由无头浏览器自动过阿里云滑块领取并跨时段重试；关掉只观测流水' },
     { path: 'schedule.winter_checkin_enabled', label: '自动冬季打卡', type: 'bool', hint: '每天自动跑活动案例并结算打卡' },
     { path: 'schedule.keepalive_enabled', label: '开启保活', type: 'bool' },
     { path: 'schedule.balance_refresh_enabled', label: '定时刷余额', type: 'bool' },
@@ -2414,6 +2419,9 @@ function refreshVisible() {
   if (document.visibilityState !== 'visible') return;
   if (view === 'accounts') loadOverview(true);
   else if (view === 'logs') { loadLogs(true); loadRequests(true); }
+  // 积分页自动刷新（60s，一次要逐号查上游，不能跟 5s 账号轮询同频）：
+  // 任务 / 邀请列要“实时”，自动领取后的到账也会随下一轮刷新出现。
+  else if (view === 'points' && Date.now() - lastPointsLoad >= 60000) loadPoints(true);
 }
 function start() {
   loadOverview(true);

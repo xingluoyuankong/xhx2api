@@ -1,7 +1,7 @@
-// dailyclaim.go 每日 300 积分的手动领取（2026-12-09 / v1.3.0 起）。
+// dailyclaim.go 每日 300 积分的领取接口（上游 2026-12-09 / v1.3.0 起改为手动领取）。
 //
 // 旧口径「上游 0 点自动发、desktop grant 恒空操作」已经过时：现在每日积分
-// 改成手动领取，三步：
+// 由客户端手动领取（网关调度器用无头浏览器自动代领并重试），三步：
 //
 //	GET  {origin}/api/web/office/v3/setting_info
 //	     → data.daily_point_claim {enabled, status: claimable|claimed, points, business_date_timestamp}

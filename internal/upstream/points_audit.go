@@ -2,7 +2,8 @@
 //
 // 2026-12-15 起上游积分是「任务制 + 每日领取」混合（官网 events/tasks）：
 //
-//	每日积分     每日手动领取 300（points/v2/daily-claim，需过阿里云滑块验证码）
+//	每日积分     上游改为手动领取 300（points/v2/daily-claim，需过阿里云滑块验证码），
+//	             网关调度器用无头浏览器自动代领
 //	新人任务     新人注册礼包 3000 / 桌面端登录 3000 / 移动端登录 3000（一次性）
 //	受邀专属任务 7 日活跃 3 天 1000 / 30 日首次付费 2000（仅受邀注册的号）
 //	邀请好友     邀请人 1500×2/人（活动加码时注册奖励翻倍，以接口为准），上限 20 人
@@ -156,7 +157,7 @@ func (c *Client) PointAudit(ctx context.Context, a *auth.Auth) (*PointAudit, err
 		{"new_user", "新人注册礼包", "一次性，注册时自动发放"},
 		{"desktop_login", "桌面端登录奖励", "一次性；入池后自动补领"},
 		{"mobile_login", "移动端登录奖励", "一次性；入池后自动补领（与桌面端额度独立）"},
-		{"daily", "每日积分", "12-09 起每日手动领取 300（需过验证码）；有效期 7 天"},
+		{"daily", "每日积分", "网关自动领取 300（无头浏览器过验证码）；有效期 7 天"},
 		{"invite", "邀请奖励", "邀请好友注册/完成任务发放；金额与加码以任务面板为准"},
 		{"activity", "活动与受邀任务奖励", "冬季打卡抽奖、7 日活跃、首次付费等限时任务"},
 		{"other", "其它奖励", "活动/兑换码等"},
@@ -189,7 +190,7 @@ func (c *Client) PointAudit(ctx context.Context, a *auth.Auth) (*PointAudit, err
 	case claimStatus == "claimed":
 		audit.Note = "今日每日 300 已领取"
 	case claimStatus == "claimable":
-		audit.Note = "今日每日 300 待领取（签到/自动任务可代领）"
+		audit.Note = "今日每日 300 待领取（网关会自动领取）"
 	case usage.Daily == 0 && !dailyToday:
 		audit.Note = fmt.Sprintf("今日 300 分未到账，下一轮 %s", next.Format("01-02 15:04"))
 	case dailyToday:

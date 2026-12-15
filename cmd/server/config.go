@@ -144,8 +144,9 @@ type Config struct {
 		NewAccountGraceDays int `json:"new_account_grace_days"`
 		// Concurrency 单轮任务并发账号数。
 		Concurrency int `json:"concurrency"`
-		// DailyClaimEnabled 开启每日 300 积分自动领取（2026-12-09 起改为手动领取，
-		// 需要无头浏览器过阿里云滑块验证码；关掉后退回旧的流水观测口径）。
+		// DailyClaimEnabled 开启每日 300 积分自动领取（上游 2026-12-09 起改为
+		// 手动领取，网关用无头浏览器过阿里云滑块自动代领并跨时段重试；
+		// 关掉后退回旧的流水观测口径，只观测不到账）。
 		DailyClaimEnabled bool `json:"daily_claim_enabled"`
 		// BrowserPath 无头浏览器可执行文件路径（空 = 自动查找 chromium / chrome）。
 		BrowserPath string `json:"browser_path"`

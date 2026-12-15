@@ -214,7 +214,7 @@
           <span class="note" id="pointsNote">—</span>
           <button class="xs" id="btnPointsRefresh">刷新</button>
         </header>
-        <div class="pad hint" id="pointsIntro">每日 300 改为手动领取（当天领、7 天有效；网关可用无头浏览器自动过滑块代领）；新人三笔一次性奖励入池即领；「任务 / 邀请」列实时读上游任务面板（points/v1/tasks）：新人任务、受邀专属任务（7 日活跃、首次付费）与邀请好友进度，上游新增任务会自动出现。</div>
+        <div class="pad hint" id="pointsIntro">积分全自动领取：每日 300 由网关用无头浏览器自动过滑块领取（当天领、7 天有效，失败按小时自动重试）；新人三笔一次性奖励入池即领（注册礼包上游自动发放，桌面端 / 移动端网关自动补领并重试）；「任务 / 邀请」列实时读上游任务面板（points/v1/tasks）并自动刷新：新人任务、受邀专属任务（7 日活跃、首次付费）与邀请好友进度，上游新增任务会自动出现。</div>
         <div class="tbl-wrap">
           <table class="acc zebra">
             <thead><tr>
@@ -226,7 +226,7 @@
             <tbody id="ptsBody"></tbody>
           </table>
         </div>
-        <div class="pad hint" id="pointsHint">「补领」调的是上游的一次性奖励接口，幂等：领过会返回 granted=false，不会重复加分。任务状态与邀请金额来自上游任务面板：已知任务映射中文名与积分，未知任务按原始 key 展示；邀请码点击可复制。</div>
+        <div class="pad hint" id="pointsHint">可自动化的积分（每日 300、桌面端 / 移动端一次性奖励）由网关调度器后台自动领取，无需手动操作；「立即补领」仅作应急兜底，调的是上游幂等接口，领过返回 granted=false，不会重复加分。任务状态与邀请金额来自上游任务面板：已知任务映射中文名与积分，未知任务按原始 key 展示；邀请码点击可复制。</div>
       </div>
     </section>
 
