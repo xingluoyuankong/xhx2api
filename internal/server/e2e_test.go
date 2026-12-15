@@ -507,6 +507,202 @@ func TestStreamWithToolsSkipsTaskFallback(t *testing.T) {
 	}
 }
 
+// TestToolsSkipTaskFallbackAcrossEntrypoints 守卫三个入口（chat / messages /
+// responses）的工具识别一致性：入口转换后的 chat body 带 tools 时必须跳过
+// task 兜底；不带工具（或只声明了被丢弃的内置工具）时仍应正常兜底。
+//
+// 之前只有 /v1/chat/completions 的用例；messages / responses 是先把工具声明
+// 转成 chat 的 tools 再把转好的 body 交给 chatCompletions，这条「转换 → 探测」
+// 链路任何一处漏转换都会退化成「带工具的请求被兜底成 200 纯文本」。
+func TestToolsSkipTaskFallbackAcrossEntrypoints(t *testing.T) {
+	toolsChat := []any{map[string]any{
+		"type": "function",
+		"function": map[string]any{
+			"name": "get_weather", "description": "查天气",
+			"parameters": map[string]any{"type": "object", "properties": map[string]any{"city": map[string]any{"type": "string"}}},
+		},
+	}}
+	toolsAnthropic := []any{map[string]any{
+		"name": "get_weather", "description": "查天气",
+		"input_schema": map[string]any{"type": "object", "properties": map[string]any{"city": map[string]any{"type": "string"}}},
+	}}
+	toolsResponses := []any{map[string]any{
+		"type": "function", "name": "get_weather", "description": "查天气",
+		"parameters": map[string]any{"type": "object", "properties": map[string]any{"city": map[string]any{"type": "string"}}},
+	}}
+	cases := []struct {
+		name       string
+		path       string
+		withTools  map[string]any
+		without    map[string]any
+		wantInBody bool
+	}{
+		{
+			name: "chat", path: "/v1/chat/completions", wantInBody: true,
+			withTools: map[string]any{"model": "raccoon-8c4485", "stream": true,
+				"messages": []any{map[string]any{"role": "user", "content": "查北京天气"}}, "tools": toolsChat},
+			without: map[string]any{"model": "raccoon-8c4485", "stream": true,
+				"messages": []any{map[string]any{"role": "user", "content": "你好"}}},
+		},
+		{
+			name: "messages", path: "/v1/messages", wantInBody: true,
+			withTools: map[string]any{"model": "raccoon-8c4485", "stream": true, "max_tokens": 64,
+				"messages": []any{map[string]any{"role": "user", "content": "查北京天气"}}, "tools": toolsAnthropic},
+			without: map[string]any{"model": "raccoon-8c4485", "stream": true, "max_tokens": 64,
+				"messages": []any{map[string]any{"role": "user", "content": "你好"}}},
+		},
+		{
+			name: "responses", path: "/v1/responses", wantInBody: true,
+			withTools: map[string]any{"model": "raccoon-8c4485", "stream": true,
+				"input": "查北京天气", "tools": toolsResponses},
+			without: map[string]any{"model": "raccoon-8c4485", "stream": true, "input": "你好"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name+"/with-tools", func(t *testing.T) {
+			var sessions, chats atomic.Int64
+			var mu sync.Mutex
+			var gotBody []byte
+			env := setupEnvWith(t, func(w http.ResponseWriter, r *http.Request) {
+				raw, _ := io.ReadAll(r.Body)
+				mu.Lock()
+				gotBody = raw
+				mu.Unlock()
+				writeJSON(w, 429, map[string]any{"error": map[string]any{
+					"code":    200109,
+					"message": "检测到异常调用或非官方客户端访问，账号已临时限制使用 [200109]",
+					"type":    "rate_limit_error",
+				}})
+			}, func(mux *http.ServeMux) {
+				mux.HandleFunc("POST /api/web/office/v3/agent/sessions", func(w http.ResponseWriter, r *http.Request) {
+					sessions.Add(1)
+					writeJSON(w, 200, map[string]any{"code": 0, "data": map[string]any{"session_id": "sess-1"}})
+				})
+				mux.HandleFunc("POST /api/web/office/v3/agent/sessions/{sid}/chat", func(w http.ResponseWriter, r *http.Request) {
+					chats.Add(1)
+					w.Header().Set("Content-Type", "text/event-stream;charset=utf-8")
+					fmt.Fprint(w, `data:{"stage":"generated","payload":"不该走到这里","status":{"code":0}}`+"\n\n")
+					fmt.Fprint(w, `data:[DONE]`+"\n\n")
+				})
+			})
+			resp := env.post(t, tc.path, tc.withTools)
+			if resp.StatusCode == 200 {
+				t.Fatalf("带 tools 不应兜底成 200：HTTP %d", resp.StatusCode)
+			}
+			if ct := resp.Header.Get("Content-Type"); strings.Contains(ct, "text/event-stream") {
+				t.Fatalf("带 tools 不应返回 SSE，Content-Type=%q", ct)
+			}
+			if sessions.Load() != 0 || chats.Load() != 0 {
+				t.Fatalf("带 tools 不应调 task 通道：sessions=%d chats=%d", sessions.Load(), chats.Load())
+			}
+			// 转到上游 v2 的 body 里必须真的有 tools（证明入口转换没有丢）。
+			mu.Lock()
+			raw := append([]byte(nil), gotBody...)
+			mu.Unlock()
+			var sent map[string]any
+			if err := json.Unmarshal(raw, &sent); err != nil {
+				t.Fatalf("上游 body 不是 JSON: %v", err)
+			}
+			if arr, _ := sent["tools"].([]any); len(arr) != 1 {
+				t.Fatalf("上游 body 的 tools 应保留 1 个，实际 %v（body=%s）", sent["tools"], raw)
+			}
+		})
+		t.Run(tc.name+"/without-tools", func(t *testing.T) {
+			var sessions, chats atomic.Int64
+			env := setupEnvWith(t, func(w http.ResponseWriter, r *http.Request) {
+				writeJSON(w, 429, map[string]any{"error": map[string]any{
+					"code":    200109,
+					"message": "检测到异常调用或非官方客户端访问，账号已临时限制使用 [200109]",
+					"type":    "rate_limit_error",
+				}})
+			}, func(mux *http.ServeMux) {
+				mux.HandleFunc("POST /api/web/office/v3/agent/sessions", func(w http.ResponseWriter, r *http.Request) {
+					sessions.Add(1)
+					writeJSON(w, 200, map[string]any{"code": 0, "data": map[string]any{"session_id": "sess-1"}})
+				})
+				mux.HandleFunc("POST /api/web/office/v3/agent/sessions/{sid}/chat", func(w http.ResponseWriter, r *http.Request) {
+					chats.Add(1)
+					w.Header().Set("Content-Type", "text/event-stream;charset=utf-8")
+					fmt.Fprint(w, `data:{"stage":"generated","payload":"兜底","status":{"code":0}}`+"\n\n")
+					fmt.Fprint(w, `data:[DONE]`+"\n\n")
+				})
+			})
+			resp := env.post(t, tc.path, tc.without)
+			if resp.StatusCode != 200 {
+				raw, _ := io.ReadAll(resp.Body)
+				t.Fatalf("不带工具应兜底成 200，实际 HTTP %d: %s", resp.StatusCode, raw)
+			}
+			if sessions.Load() != 1 || chats.Load() != 1 {
+				t.Fatalf("不带工具应兜底一次 task：sessions=%d chats=%d", sessions.Load(), chats.Load())
+			}
+		})
+	}
+}
+
+// TestStreamWithToolsRotatesInsteadOfTaskFallback 守卫策略：
+// 流式请求带工具时 v2 失败不降级 task，而是按换号重试去试下一个账号，
+// 下一个账号正常时客户端拿到的是 v2 原生 tool_calls 流。
+func TestStreamWithToolsRotatesInsteadOfTaskFallback(t *testing.T) {
+	var sessions, chats, hitA, hitB atomic.Int64
+	env := setupEnvWith(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") == "Bearer tok-1001" {
+			hitA.Add(1)
+			writeJSON(w, 429, map[string]any{"error": map[string]any{
+				"code":    200109,
+				"message": "检测到异常调用或非官方客户端访问，账号已临时限制使用 [200109]",
+				"type":    "rate_limit_error",
+			}})
+			return
+		}
+		hitB.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, `data: {"id":"c1","object":"chat.completion.chunk","created":1,"model":"raccoon-8c4485","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"get_weather","arguments":""}}]},"finish_reason":null}]}`+"\n\n")
+		fmt.Fprint(w, `data: {"id":"c1","object":"chat.completion.chunk","created":1,"model":"raccoon-8c4485","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"city\":\"北京\"}"}}]},"finish_reason":null}]}`+"\n\n")
+		fmt.Fprint(w, `data: {"id":"c1","object":"chat.completion.chunk","created":1,"model":"raccoon-8c4485","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}`+"\n\n")
+		fmt.Fprint(w, "data: [DONE]\n\n")
+	}, func(mux *http.ServeMux) {
+		mux.HandleFunc("POST /api/web/office/v3/agent/sessions", func(w http.ResponseWriter, r *http.Request) {
+			sessions.Add(1)
+			writeJSON(w, 200, map[string]any{"code": 0, "data": map[string]any{"session_id": "sess-1"}})
+		})
+		mux.HandleFunc("POST /api/web/office/v3/agent/sessions/{sid}/chat", func(w http.ResponseWriter, r *http.Request) {
+			chats.Add(1)
+			w.Header().Set("Content-Type", "text/event-stream;charset=utf-8")
+			fmt.Fprint(w, `data:{"stage":"generated","payload":"不该走到这里","status":{"code":0}}`+"\n\n")
+			fmt.Fprint(w, "data:[DONE]\n\n")
+		})
+	}, "1001", "1002")
+
+	resp := env.post(t, "/v1/chat/completions", map[string]any{
+		"model": "raccoon-8c4485", "stream": true,
+		"messages": []any{map[string]any{"role": "user", "content": "查北京天气"}},
+		"tools": []any{map[string]any{
+			"type": "function",
+			"function": map[string]any{
+				"name": "get_weather", "description": "查天气",
+				"parameters": map[string]any{"type": "object", "properties": map[string]any{"city": map[string]any{"type": "string"}}},
+			},
+		}},
+	})
+	if resp.StatusCode != 200 {
+		raw, _ := io.ReadAll(resp.Body)
+		t.Fatalf("应换到下一个账号拿到 200，实际 HTTP %d: %s", resp.StatusCode, raw)
+	}
+	if ct := resp.Header.Get("Content-Type"); !strings.Contains(ct, "text/event-stream") {
+		t.Fatalf("应返回 SSE，Content-Type=%q", ct)
+	}
+	raw, _ := io.ReadAll(resp.Body)
+	if !strings.Contains(string(raw), `"tool_calls"`) || !strings.Contains(string(raw), "get_weather") {
+		t.Fatalf("客户端应拿到原生 tool_calls 流，实际 %s", raw)
+	}
+	if sessions.Load() != 0 || chats.Load() != 0 {
+		t.Fatalf("带 tools 不应调 task 通道：sessions=%d chats=%d", sessions.Load(), chats.Load())
+	}
+	if hitA.Load() == 0 || hitB.Load() == 0 {
+		t.Fatalf("应先在 A 失败再换到 B：A=%d B=%d", hitA.Load(), hitB.Load())
+	}
+}
+
 // TestParseChatRequestHasTools 守卫 tools/functions 的探测口径：
 // 空数组/null/非法类型都不算带工具（不然会误伤普通流式请求的兜底）。
 func TestParseChatRequestHasTools(t *testing.T) {
