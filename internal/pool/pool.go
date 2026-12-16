@@ -87,7 +87,16 @@ type Config struct {
 	PlanCool      time.Duration // 额度不足冷却（0 = 到次日 04:00）
 	IdleWeightPer time.Duration // 每闲置多久权重 +1
 	IdleWeightMax float64       // 权重上限
-	StateFile     string
+	// V2TokensPerMin 是单账号 v2（流式）token 预算（每分钟）；0 = 关闭。
+	//
+	// 依据：200109 账号级风控锁与单号 v2 吞吐强相关（2026-12-16 线上实测，
+	// 详见 budget.go）。预算只影响选号，不罚号、不冷却。
+	V2TokensPerMin int64
+	// V2BudgetReject 决定「全池预算都耗尽」时怎么办：
+	// true = 直接拒绝（对外 429，让调用方退避）；false = 软回退，选剩余预算
+	// 最多的号继续服务（宁慢不拒，但预算就压不住了）。
+	V2BudgetReject bool
+	StateFile      string
 }
 
 // Entry 是对外（面板）的账号视图。
@@ -152,6 +161,12 @@ type Pool struct {
 	dirtyMu sync.Mutex
 	dirty   bool
 
+	// v2 是单账号 v2 token 预算的令牌桶（不落盘：重启后各号从满桶开始，
+	// 预算限制的是持续速率，重启不该让一个号立刻又能打满一分钟）。
+	v2           map[string]*v2Bucket
+	v2Overdrafts int64
+	v2Rejections int64
+
 	// hookMu/onChange 是账号集合变化回调（Add/Remove/SyncToDir 之后、池锁外调用）。
 	// 用途：本地多 IP 出口要按最新账号集合分配 IP，不然新号拿不到出口（或落在
 	// 已经删除的号占过的槽上）。hookMu 把通知串行化，避免并发变更的回调乱序。
@@ -166,6 +181,7 @@ func New(cfg Config) *Pool {
 		cfg:    cfg,
 		auths:  map[string]*auth.Auth{},
 		states: map[string]*State{},
+		v2:     map[string]*v2Bucket{},
 	}
 }
 
@@ -405,6 +421,10 @@ type Lease struct {
 	// need 是选号时传入的余额下限（预估消耗/流式门槛），Release 时用于把
 	// plan_limit 学到的「付不起的门槛」记成 PlanCap；0 表示不限额（x0）。
 	need int64
+	// v2 表示这次选号走 v2（流式）通道，ChargeV2 只对 v2 生效。
+	v2 bool
+	// overBudget 表示这是「全池 v2 预算耗尽后」的软回退放行。
+	overBudget bool
 }
 
 // Auth 返回租约对应的凭证。
@@ -419,6 +439,17 @@ func (l *Lease) Auth() *auth.Auth {
 // 已知余额不足以支付 minCredits 时返回 ErrInsufficientCredits，
 // 由调用方决定是回退到普通选号还是换号。
 func (p *Pool) PickUID(uid string, minCredits int64) (*Lease, error) {
+	return p.pickUID(uid, minCredits, false)
+}
+
+// PickUIDV2 与 PickUID 相同，但按 v2 预算判定：本分钟预算已用尽时返回
+// ErrV2Budget（调用方应回退到普通选号，保留粘性映射——号没坏，只是这一分钟
+// 不该再往 v2 打流量）。
+func (p *Pool) PickUIDV2(uid string, minCredits int64) (*Lease, error) {
+	return p.pickUID(uid, minCredits, true)
+}
+
+func (p *Pool) pickUID(uid string, minCredits int64, v2 bool) (*Lease, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	now := time.Now()
@@ -429,9 +460,12 @@ func (p *Pool) PickUID(uid string, minCredits int64) (*Lease, error) {
 	if !p.affordLocked(st, minCredits) {
 		return nil, ErrInsufficientCredits
 	}
+	if v2 && p.v2EnabledLocked() && p.v2AvailLocked(uid, now) <= 0 {
+		return nil, ErrV2Budget
+	}
 	st.InFlight++
 	st.LastUsed = now.Unix()
-	return &Lease{UID: uid, Started: now, pool: p, need: minCredits}, nil
+	return &Lease{UID: uid, Started: now, pool: p, need: minCredits, v2: v2}, nil
 }
 
 // Pick 选一个可用账号并占用一个在途名额。
@@ -442,7 +476,15 @@ func (p *Pool) PickUID(uid string, minCredits int64) (*Lease, error) {
 func (p *Pool) Pick(exclude map[string]bool, minCredits int64) (*Lease, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.pickLocked(exclude, minCredits, false)
+	return p.pickLocked(exclude, minCredits, false, false)
+}
+
+// PickV2 与 Pick 相同，但额外按 v2 token 预算过滤：本分钟已打满的号跳过，
+// 溢出到还有预算的号；全池都打满时按 V2BudgetReject 决定拒绝还是软回退。
+func (p *Pool) PickV2(exclude map[string]bool, minCredits int64) (*Lease, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.pickLocked(exclude, minCredits, false, true)
 }
 
 // PickWait 与 Pick 相同，但「全部账号在途已满」时最多等 wait 再软回退。
@@ -450,13 +492,28 @@ func (p *Pool) Pick(exclude map[string]bool, minCredits int64) (*Lease, error) {
 // 这段时间不是空转：等的是别的请求结束、把在途名额还回来。
 // ctx 取消立刻返回（客户端断开时不要继续占位）。
 func (p *Pool) PickWait(ctx context.Context, exclude map[string]bool, minCredits int64, wait time.Duration) (*Lease, error) {
+	return p.pickWait(ctx, exclude, minCredits, wait, false)
+}
+
+// PickWaitV2 与 PickWait 相同，但走 v2 预算过滤。
+//
+// 预算耗尽（ErrV2Budget）不等待：预算按秒回填，等 2 秒只够补几百 token，
+// 而一次请求就是几万——等待只会让调用方白等再拿到同一个 429。
+func (p *Pool) PickWaitV2(ctx context.Context, exclude map[string]bool, minCredits int64, wait time.Duration) (*Lease, error) {
+	return p.pickWait(ctx, exclude, minCredits, wait, true)
+}
+
+func (p *Pool) pickWait(ctx context.Context, exclude map[string]bool, minCredits int64, wait time.Duration, v2 bool) (*Lease, error) {
 	if wait <= 0 {
+		if v2 {
+			return p.PickV2(exclude, minCredits)
+		}
 		return p.Pick(exclude, minCredits)
 	}
 	deadline := time.Now().Add(wait)
 	for {
 		p.mu.Lock()
-		lease, err := p.pickLocked(exclude, minCredits, true)
+		lease, err := p.pickLocked(exclude, minCredits, true, v2)
 		p.mu.Unlock()
 		if err == nil {
 			return lease, nil
@@ -466,6 +523,9 @@ func (p *Pool) PickWait(ctx context.Context, exclude map[string]bool, minCredits
 		}
 		if time.Now().After(deadline) {
 			// 等不到了：按老行为软回退（多排一个），宁可慢也别拒。
+			if v2 {
+				return p.PickV2(exclude, minCredits)
+			}
 			return p.Pick(exclude, minCredits)
 		}
 		select {
@@ -479,7 +539,8 @@ func (p *Pool) PickWait(ctx context.Context, exclude map[string]bool, minCredits
 // pickLocked 是选号的真实实现（调用方持锁）。
 //
 // requireUnder=true 时，所有账号都在途满会返回 ErrNoCapacity，由 PickWait 决定等不等。
-func (p *Pool) pickLocked(exclude map[string]bool, minCredits int64, requireUnder bool) (*Lease, error) {
+// v2=true 时额外按 v2 token 预算过滤候选（见 budget.go）。
+func (p *Pool) pickLocked(exclude map[string]bool, minCredits int64, requireUnder bool, v2 bool) (*Lease, error) {
 	now := time.Now()
 	candidates := make([]string, 0, len(p.order))
 	inflight := map[string]int{}
@@ -507,6 +568,36 @@ func (p *Pool) pickLocked(exclude map[string]bool, minCredits int64, requireUnde
 			return nil, ErrInsufficientCredits
 		}
 		return nil, ErrNoAccount
+	}
+	// v2 预算：本分钟已经打满的号退出候选，流量溢出到还有预算的号。
+	// 预算只影响选号，不罚号、不冷却——它挡的是「这一分钟别再给风控喂流量」。
+	overBudget := false
+	if v2 && p.v2EnabledLocked() {
+		eligible := candidates[:0]
+		// 透支的号 avail 是负数，所以初值取一个足够小的数而不是 0/-1。
+		best, bestAvail := candidates[0], -1e18
+		for _, uid := range candidates {
+			avail := p.v2AvailLocked(uid, now)
+			if avail > 0 {
+				eligible = append(eligible, uid)
+			}
+			if avail > bestAvail {
+				best, bestAvail = uid, avail
+			}
+		}
+		switch {
+		case len(eligible) > 0:
+			candidates = eligible
+		case p.cfg.V2BudgetReject:
+			p.v2Rejections++
+			return nil, ErrV2Budget
+		default:
+			// 软回退：全池预算都打满了仍然放行，选剩余预算最多的号（通常也是
+			// 最闲的）。宁可慢别拒，但预算就压不住了——记账让面板能看见超了多少。
+			p.v2Overdrafts++
+			overBudget = true
+			candidates = []string{best}
+		}
 	}
 	// 在途上限：先按上限过滤。
 	//
@@ -540,7 +631,7 @@ func (p *Pool) pickLocked(exclude map[string]bool, minCredits int64, requireUnde
 	st := p.states[chosen]
 	st.InFlight++
 	st.LastUsed = now.Unix()
-	return &Lease{UID: chosen, Started: now, pool: p, need: minCredits}, nil
+	return &Lease{UID: chosen, Started: now, pool: p, need: minCredits, v2: v2, overBudget: overBudget}, nil
 }
 
 // affordLocked 报告已知余额能否覆盖本次请求下限（调用方持锁）。

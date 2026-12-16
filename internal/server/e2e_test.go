@@ -812,6 +812,92 @@ func TestRiskLockSkipsTaskFallbackAndFixedPublicError(t *testing.T) {
 	}
 }
 
+// TestV2BudgetShapesStreamTraffic 守单账号 v2 token 预算（P0-1）：
+// 流式请求预扣预算、结束后按真实 usage 对齐；预算耗尽的号退出 v2 选号，
+// 全池耗尽且配置拒绝时对外 429（固定文案），非流式 v1 不受影响。
+func TestV2BudgetShapesStreamTraffic(t *testing.T) {
+	env := setupEnv(t, sseChat("raccoon-8c4485", "ok"), "1001")
+	env.pool.Configure(func(c *pool.Config) {
+		c.V2TokensPerMin = 5 // sseChat 回报 total_tokens=19，一次流式就透支
+		c.V2BudgetReject = true
+	})
+
+	streamReq := map[string]any{
+		"model": "raccoon-8c4485", "stream": true,
+		"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+	}
+	resp := env.post(t, "/v1/chat/completions", streamReq)
+	if resp.StatusCode != 200 {
+		raw, _ := io.ReadAll(resp.Body)
+		t.Fatalf("首次流式应成功，HTTP %d: %s", resp.StatusCode, raw)
+	}
+	_ = readSSE(t, resp)
+	if avail := env.pool.V2Avail("1001"); avail > 0 {
+		t.Fatalf("按真实 usage(19) 对齐后预算应透支，avail=%v", avail)
+	}
+
+	// 第二次流式：全池预算耗尽且 reject=true -> 429，且不打上游。
+	before := env.chatV2Hits.Load()
+	resp = env.post(t, "/v1/chat/completions", streamReq)
+	if resp.StatusCode != http.StatusTooManyRequests {
+		raw, _ := io.ReadAll(resp.Body)
+		t.Fatalf("预算耗尽应 429，实际 HTTP %d: %s", resp.StatusCode, raw)
+	}
+	obj := readJSON(t, resp)
+	errObj, _ := obj["error"].(map[string]any)
+	if errObj["code"] != "rate_limit_exceeded" {
+		t.Fatalf("error.code = %v，期望 rate_limit_exceeded", errObj["code"])
+	}
+	if msg, _ := errObj["message"].(string); msg == "" || strings.Contains(msg, "5") {
+		t.Fatalf("公开文案应是固定文案且不回显预算值，得到 %q", msg)
+	}
+	if env.chatV2Hits.Load() != before {
+		t.Fatalf("预算拒绝不应打上游：v2 命中 %d -> %d", before, env.chatV2Hits.Load())
+	}
+	// 拒绝不罚号：账号没被冷却、没被禁用。
+	for _, e := range env.pool.List() {
+		if e.CooldownUntil != 0 || e.Disabled {
+			t.Fatalf("预算只影响选号，不应罚号: %+v", e)
+		}
+	}
+
+	// 非流式走 v1，不占 v2 预算，仍然成功。
+	plain := map[string]any{
+		"model":    "raccoon-8c4485",
+		"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+	}
+	resp = env.post(t, "/v1/chat/completions", plain)
+	if resp.StatusCode != 200 {
+		raw, _ := io.ReadAll(resp.Body)
+		t.Fatalf("非流式 v1 不应受 v2 预算影响，HTTP %d: %s", resp.StatusCode, raw)
+	}
+}
+
+// TestV2BudgetSoftFallbackKeepsServing 软回退模式（默认）：全池预算耗尽仍放行，
+// 只是记账 Overdrafts；服务不因预算而中断。
+func TestV2BudgetSoftFallbackKeepsServing(t *testing.T) {
+	env := setupEnv(t, sseChat("raccoon-8c4485", "ok"), "1001")
+	env.pool.Configure(func(c *pool.Config) {
+		c.V2TokensPerMin = 5
+		c.V2BudgetReject = false
+	})
+	streamReq := map[string]any{
+		"model": "raccoon-8c4485", "stream": true,
+		"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+	}
+	for i := 0; i < 2; i++ {
+		resp := env.post(t, "/v1/chat/completions", streamReq)
+		if resp.StatusCode != 200 {
+			raw, _ := io.ReadAll(resp.Body)
+			t.Fatalf("第 %d 次流式软回退应仍成功，HTTP %d: %s", i+1, resp.StatusCode, raw)
+		}
+		_ = readSSE(t, resp)
+	}
+	if st := env.pool.V2Budget(); st.Overdrafts == 0 {
+		t.Fatalf("应记录软回退次数，stats=%+v", st)
+	}
+}
+
 // TestPlanLimitPublicErrorIs429 守「账号池积分不足对外统一 429 insufficient_quota」。
 //
 // 上游 400 + code 1000007「积分余额不足」说的是网关账号池里某个号的余额，不能把

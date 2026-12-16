@@ -90,19 +90,21 @@ func main() {
 
 	// 账号池。
 	p := pool.New(pool.Config{
-		Strategy:      pool.Strategy(cfg.Pool.Strategy),
-		MaxInFlight:   cfg.Pool.MaxInFlight,
-		BreakerThresh: cfg.Pool.BreakerThreshold,
-		BreakerCool:   cfg.breakerCooldown,
-		BreakerMax:    cfg.breakerMax,
-		DegradeThresh: cfg.Pool.DegradeThreshold,
-		DegradeCool:   cfg.degradeCooldown,
-		SoftRateBase:  cfg.softRateDur,
-		SoftRateMax:   cfg.softRateMaxDur,
-		PlanCool:      cfg.planCreditDur,
-		IdleWeightPer: time.Duration(float64(time.Hour) / cfg.Pool.IdleWeightPerHour),
-		IdleWeightMax: cfg.Pool.IdleWeightMax,
-		StateFile:     cfg.StateFile,
+		Strategy:       pool.Strategy(cfg.Pool.Strategy),
+		MaxInFlight:    cfg.Pool.MaxInFlight,
+		BreakerThresh:  cfg.Pool.BreakerThreshold,
+		BreakerCool:    cfg.breakerCooldown,
+		BreakerMax:     cfg.breakerMax,
+		DegradeThresh:  cfg.Pool.DegradeThreshold,
+		DegradeCool:    cfg.degradeCooldown,
+		SoftRateBase:   cfg.softRateDur,
+		SoftRateMax:    cfg.softRateMaxDur,
+		PlanCool:       cfg.planCreditDur,
+		IdleWeightPer:  time.Duration(float64(time.Hour) / cfg.Pool.IdleWeightPerHour),
+		IdleWeightMax:  cfg.Pool.IdleWeightMax,
+		V2TokensPerMin: v2TokensPerMinOf(cfg),
+		V2BudgetReject: cfg.Pool.V2BudgetReject,
+		StateFile:      cfg.StateFile,
 	})
 	// 先同步目录再恢复状态：恢复时按 uid 找账号，账号不在池里的状态会被丢弃。
 	if added, removed := p.SyncToDir(auths); added > 0 || removed > 0 {
@@ -416,6 +418,8 @@ func applyHotConfig(c *Config, live *livecfg.Holder, p *pool.Pool, up *upstream.
 		pc.PlanCool = c.planCreditDur
 		pc.IdleWeightPer = time.Duration(float64(time.Hour) / c.Pool.IdleWeightPerHour)
 		pc.IdleWeightMax = c.Pool.IdleWeightMax
+		pc.V2TokensPerMin = v2TokensPerMinOf(c)
+		pc.V2BudgetReject = c.Pool.V2BudgetReject
 	})
 	up.SetIdentity(c.Upstream.UserAgent, c.Upstream.ClientVersion)
 	up.SetProxy(proxyConfigOf(c))

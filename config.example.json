@@ -59,7 +59,9 @@
     "degrade_threshold": 5,
     "degrade_cooldown": "10m",
     "idle_weight_per_hour": 0.5,
-    "idle_weight_max": 5
+    "idle_weight_max": 5,
+    "v2_tokens_per_min": 40000,
+    "v2_budget_reject": false
   },
   "schedule": {
     "checkin_hours": [

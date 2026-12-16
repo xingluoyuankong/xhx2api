@@ -129,6 +129,15 @@ type Config struct {
 		DegradeCooldown    string  `json:"degrade_cooldown"`
 		IdleWeightPerHour  float64 `json:"idle_weight_per_hour"`
 		IdleWeightMax      float64 `json:"idle_weight_max"`
+		// V2TokensPerMin 单账号 v2（流式）token 预算（每分钟）。
+		//
+		// 三态：nil = 未配置（取默认 40000）；0 = 关闭预算；>0 = 预算值。
+		// 用指针是因为「显式关掉」与「没写」必须能区分——写成 int64 时 0 同时
+		// 表示两者，用户就没法在配置文件里把预算关掉。
+		V2TokensPerMin *int64 `json:"v2_tokens_per_min"`
+		// V2BudgetReject 全池 v2 预算都耗尽时直接拒绝（true）还是软回退
+		// （false，默认）：软回退继续放行，预算就压不住，但服务不中断。
+		V2BudgetReject bool `json:"v2_budget_reject"`
 	} `json:"pool"`
 
 	Schedule struct {
@@ -352,6 +361,7 @@ type Config struct {
 	upstreamShort   time.Duration
 	upstreamHeader  time.Duration
 	upstreamIdle    time.Duration
+	v2TokensPerMin  int64
 }
 
 // defaults 返回推荐默认值（与 config.example.json 一致）。
@@ -359,6 +369,15 @@ type Config struct {
 func boolPtr(v bool) *bool { return &v }
 
 func intPtr(v int) *int { return &v }
+
+func int64Ptr(v int64) *int64 { return &v }
+
+// defaultV2TokensPerMin 是单账号 v2 token 预算的默认值。
+//
+// 取 40000 的依据：2026-12-16 线上被 200109 锁掉的号 v2 吞吐在 96k~134k
+// token/分钟，未锁的号在 74k~94k；40000 留了 2.4 倍余量。预算只影响选号
+// （不罚号、不冷却），全池耗尽时默认软回退，所以打开它不会让服务中断。
+const defaultV2TokensPerMin int64 = 40000
 
 func defaults() *Config {
 	c := &Config{
@@ -409,6 +428,8 @@ func defaults() *Config {
 	c.Pool.DegradeCooldown = "10m"
 	c.Pool.IdleWeightPerHour = 0.5
 	c.Pool.IdleWeightMax = 5
+	c.Pool.V2TokensPerMin = int64Ptr(defaultV2TokensPerMin)
+	c.Pool.V2BudgetReject = false
 	c.Schedule.CheckinHours = []int{9}
 	// 保活必须每小时检查：续期窗口 6h，一天只查一次会漏掉 75% 的临期号
 	// （2026-11-26 线上实证）。收窄小时等于主动放弃覆盖。
@@ -732,6 +753,9 @@ func applyDefaults(c *Config) {
 	if c.Pool.IdleWeightMax <= 0 {
 		c.Pool.IdleWeightMax = d.Pool.IdleWeightMax
 	}
+	if c.Pool.V2TokensPerMin == nil {
+		c.Pool.V2TokensPerMin = int64Ptr(defaultV2TokensPerMin)
+	}
 	if len(c.Schedule.CheckinHours) == 0 {
 		c.Schedule.CheckinHours = d.Schedule.CheckinHours
 	}
@@ -970,6 +994,19 @@ func (c *Config) computeDerived() {
 	c.upstreamShort = time.Duration(c.Upstream.TimeoutSeconds) * time.Second
 	c.upstreamHeader = time.Duration(c.Upstream.HeaderTimeoutSeconds) * time.Second
 	c.upstreamIdle = time.Duration(c.Upstream.IdleTimeoutSeconds) * time.Second
+	c.v2TokensPerMin = v2TokensPerMinOf(c)
+}
+
+// v2TokensPerMinOf 取单账号 v2 token 预算：nil = 未配置（默认），0 = 关闭，
+// 负数按关闭处理（只可能是笔误，不能把预算算成负的）。
+func v2TokensPerMinOf(c *Config) int64 {
+	if c == nil || c.Pool.V2TokensPerMin == nil {
+		return defaultV2TokensPerMin
+	}
+	if *c.Pool.V2TokensPerMin < 0 {
+		return 0
+	}
+	return *c.Pool.V2TokensPerMin
 }
 
 // WriteDefault 生成一份推荐配置（含随机 api_key）并落盘，返回生成的密钥。

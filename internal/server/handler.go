@@ -23,6 +23,7 @@ import (
 	"net/http"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/rsfree/xhx2api/internal/livecfg"
@@ -137,6 +138,33 @@ type Config struct {
 type Handler struct {
 	cfg Config
 	mux *http.ServeMux
+	// v2 预算日志节流：透支/拒绝在高压下每秒几十次，全打会把日志盘打满，
+	// 也会把真正的错误淹掉。
+	v2LogMu sync.Mutex
+	v2LogAt time.Time
+}
+
+// logV2Budget 按间隔打 v2 预算相关日志（默认 30s 一条）。
+func (h *Handler) logV2Budget(format string, args ...any) {
+	h.v2LogMu.Lock()
+	defer h.v2LogMu.Unlock()
+	if !h.v2LogAt.IsZero() && time.Since(h.v2LogAt) < 30*time.Second {
+		return
+	}
+	h.v2LogAt = time.Now()
+	log.Printf(format, args...)
+}
+
+// estimateTokens 粗估一次请求的 token 量（v2 预算预扣用）。
+//
+// 只在拿到上游 usage 之前用：按约 4 字节/token 估，之后按实际用量回补差额。
+// 宁高不低——高估只是让该号早几分钟退出选号，低估会让预算形同虚设。
+func estimateTokens(body []byte) int64 {
+	n := int64(len(body)) / 4
+	if n < 1 {
+		n = 1
+	}
+	return n
 }
 
 // NewHandler 装配路由。
@@ -1002,13 +1030,17 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		if tr != nil {
 			tr.attempts = attempt + 1 + bodyFixes
 		}
-		lease, perr := h.pickForRequest(r.Context(), sessionKey, excluded, needCredits)
+		lease, perr := h.pickForRequest(r.Context(), sessionKey, excluded, needCredits, outboundStream)
 		if perr != nil {
 			// 已经有过上游错误时不要用「没有可用账号」盖掉它：单账号部署下，
 			// 第一次 5xx 会把唯一的号排除，第二次 Pick 必然 no_account，
 			// 用户看到的就成了误导性的「没有可用账号」（实测踩过）。
 			if lastErr == nil {
 				lastErr = perr
+			}
+			if errors.Is(perr, pool.ErrV2Budget) {
+				h.logV2Budget("WARN: [chat] model=%s 全池 v2 token 预算已用尽，本次拒绝（预算 %d token/分钟/号）",
+					model, h.cfg.Pool.V2Budget().TokensPerMin)
 			}
 			break
 		}
@@ -1032,7 +1064,23 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		callStart := time.Now()
 		stream, status, rawErr, cerr := h.cfg.Upstream.ChatStreamMode(r.Context(), a, body, req.TurnTitle, outboundStream)
 		latency := time.Since(callStart)
+		// v2 预算：先按请求体估算预扣（让并发的选号立刻看得到这次消耗），
+		// 拿到 usage 后在 serveStream 里按「实际 - 估算」回补。v1 非流式不在
+		// 风控面上，不扣——扣它只会白白挤掉流式容量。
+		estTokens := estimateTokens(body)
+		if outboundStream {
+			lease.ChargeV2(estTokens)
+			if lease.OverBudget() {
+				h.logV2Budget("WARN: [chat] uid=%s model=%s 全池 v2 预算已耗尽，软回退放行（本次预估 %d token）",
+					a.UID, model, estTokens)
+			}
+		}
 		if cerr != nil {
+			// 这次没有真正消耗 v2 容量：退还预扣的预算（否则客户端连发参数错
+			// 就能把所有号的 v2 预算白白耗光）。失败分类之后照常按「失败」处理。
+			if outboundStream && estTokens > 0 {
+				lease.ChargeV2(-estTokens)
+			}
 			kind := classifyErr(cerr, status, string(rawErr))
 			msg := cerr.Error()
 			// 流式兜底：v2 流在首字节前失败且属于通道/限流类问题时，改走网页
@@ -1053,7 +1101,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				tstream, tstatus, _, terr := h.cfg.Upstream.TaskStream(r.Context(), a, body, req.TurnTitle)
 				if terr == nil {
 					log.Printf("INFO: [chat] uid=%s model=%s v2 流式失败（%s），已回退 task SSE", a.UID, model, kind)
-					h.serveStream(w, r, tstream, clientModel, model, lease, time.Since(callStart), tr, tinyBudget)
+					h.serveStream(w, r, tstream, clientModel, model, lease, time.Since(callStart), tr, tinyBudget, 0)
 					return
 				}
 				log.Printf("WARN: [chat] uid=%s model=%s v2 流式失败（%s），task 兜底也失败(http %d): %v", a.UID, model, kind, tstatus, terr)
@@ -1185,7 +1233,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			h.cfg.Session.Bind(sessionKey, a.UID)
 		}
 		if req.Stream {
-			h.serveStream(w, r, stream, clientModel, model, lease, latency, tr, tinyBudget)
+			h.serveStream(w, r, stream, clientModel, model, lease, latency, tr, tinyBudget, estTokens)
 			return
 		}
 		// 非流式：在循环内聚合，让「空流 / 流内错误」也能换号重试——
@@ -1269,12 +1317,21 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 // 上游必回 1000007，除了本次失败，还会把本来还能接小额请求的残值号逐个
 // 冷却掉；换号预算耗尽后客户端拿到的仍是 429，白白多制造几次冷却与失败。
 //
+// v2=true 时额外按单账号 v2 token 预算过滤（见 pool/budget.go）：本分钟已
+// 打满的号退出候选，流量溢出到还有预算的号；全池都打满时按配置拒绝或软回退。
+//
 // 全部账号在途满时会最多等 QueueWait（默认 2s）——上游单号并发超过 10-12
 // 就回 429，等一个正在返回的请求比撞限流划算。
-func (h *Handler) pickForRequest(ctx context.Context, sessionKey string, excluded map[string]bool, minCredits int64) (*pool.Lease, error) {
+func (h *Handler) pickForRequest(ctx context.Context, sessionKey string, excluded map[string]bool, minCredits int64, v2 bool) (*pool.Lease, error) {
 	if h.cfg.Session != nil && sessionKey != "" {
 		if uid, ok := h.cfg.Session.Lookup(sessionKey); ok && !excluded[uid] {
-			lease, err := h.cfg.Pool.PickUID(uid, minCredits)
+			var lease *pool.Lease
+			var err error
+			if v2 {
+				lease, err = h.cfg.Pool.PickUIDV2(uid, minCredits)
+			} else {
+				lease, err = h.cfg.Pool.PickUID(uid, minCredits)
+			}
 			if err == nil {
 				return lease, nil
 			}
@@ -1283,7 +1340,11 @@ func (h *Handler) pickForRequest(ctx context.Context, sessionKey string, exclude
 			}
 			// ErrInsufficientCredits：号还在，只是本次付不起；保留粘性映射
 			// （下次小额请求仍可回到它），本次交给普通选号。
+			// ErrV2Budget 同理：号没坏，只是这一分钟不该再往 v2 打流量。
 		}
+	}
+	if v2 {
+		return h.cfg.Pool.PickWaitV2(ctx, excluded, minCredits, h.cfg.QueueWait)
 	}
 	return h.cfg.Pool.PickWait(ctx, excluded, minCredits, h.cfg.QueueWait)
 }
@@ -1293,8 +1354,11 @@ func (h *Handler) pickForRequest(ctx context.Context, sessionKey string, exclude
 // 一旦写出第一个字节就不能换号了：HTTP 状态码已经发给客户端，重试只会让
 // 客户端收到两段错乱的内容。所以流内错误统一在流里注入 error 帧 + [DONE] 收尾。
 // 首帧错误（HTTP 200 + {"error":…}）已经在 ChatStream 里被 peek 拦下，不会走到这里。
+//
+// estTokens 是发请求时预扣的 v2 预算估算值（0 = 本次不涉及 v2 预算，如 task
+// 兜底）：拿到上游 usage 后按「实际 - 估算」回补，预算才跟真实消耗对齐。
 func (h *Handler) serveStream(w http.ResponseWriter, r *http.Request, stream io.ReadCloser,
-	clientModel, upstreamModel string, lease *pool.Lease, upstreamLatency time.Duration, tr *requestTrace, tinyBudget bool) {
+	clientModel, upstreamModel string, lease *pool.Lease, upstreamLatency time.Duration, tr *requestTrace, tinyBudget bool, estTokens int64) {
 	started := time.Now()
 	defer stream.Close()
 	if tr != nil {
@@ -1337,6 +1401,11 @@ func (h *Handler) serveStream(w http.ResponseWriter, r *http.Request, stream io.
 	}
 	promptTokens, completionTokens, total := tokenCounts(usageMap)
 	cacheHit, cacheMiss := usageCacheCounts(usageMap, true)
+	// 预算按真实用量对齐：预扣的是估算值，这里回补差额（total 可能为 0 =
+	// 上游没给 usage，那就保留预扣值，宁可高估）。
+	if estTokens > 0 && total > 0 {
+		lease.ChargeV2(total - estTokens)
+	}
 	lease.ReleaseSuccess(time.Since(started))
 	if tr != nil {
 		tr.prompt, tr.completion, tr.total = promptTokens, completionTokens, total
@@ -1455,6 +1524,10 @@ func classifyErr(err error, status int, body string) pool.ErrKind {
 		// 池里没有余额够付的可用号：与上游 ErrPlanLimit 同类（对外 429
 		// insufficient_quota），只是这次在网关侧就判出来了，没打上游。
 		return "plan_limit"
+	case errors.Is(err, pool.ErrV2Budget):
+		// 全池 v2 token 预算用尽：不是账号故障，也不是上游限流，是网关自己
+		// 的流量整形。对外按 429 限流表达，客户端才会退避而不是换 key。
+		return "v2_budget"
 	case errors.Is(err, pool.ErrNoAccount):
 		return "none"
 	case errors.Is(err, context.Canceled):
@@ -1518,6 +1591,11 @@ func errorResponse(err error, kind pool.ErrKind, counts pool.Counts) (int, strin
 		// 选号阶段就判出「所有可用账号余额都不够付本次请求」：与上游
 		// ErrPlanLimit 同一对外口径（429 / rate_limit_error / insufficient_quota）。
 		return http.StatusTooManyRequests, "insufficient_quota", "上游账号额度不足，请稍后重试"
+	}
+	if errors.Is(err, pool.ErrV2Budget) {
+		// 单账号 v2 token 预算全池用尽（配置为拒绝时）：按限流对外表达，
+		// 客户端会退避重试；固定文案，不回显预算细节。
+		return http.StatusTooManyRequests, "rate_limit_exceeded", "网关流式通道本分钟额度已用尽，请稍后重试或改用非流式请求"
 	}
 	if errors.Is(err, pool.ErrNoAccount) {
 		if counts.Total == 0 {
@@ -1593,6 +1671,8 @@ func errorResponse(err error, kind pool.ErrKind, counts pool.Counts) (int, strin
 		return http.StatusTooManyRequests, "rate_limit_exceeded", "请求过于频繁，请稍后重试"
 	case "risk_lock":
 		return http.StatusTooManyRequests, "rate_limit_exceeded", "上游账号触发风控临时限制，请稍后重试"
+	case "v2_budget":
+		return http.StatusTooManyRequests, "rate_limit_exceeded", "网关流式通道本分钟额度已用尽，请稍后重试或改用非流式请求"
 	case "session_dead":
 		return http.StatusServiceUnavailable, "account_session_expired", "上游账号登录态已失效，请重新登录"
 	case "gateway":

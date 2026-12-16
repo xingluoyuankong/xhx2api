@@ -292,6 +292,8 @@ wire_api = "responses"
 | `pool.strategy` | `round_robin` | `round_robin` / `priority` / `weighted_random` / `least_inflight` |
 | `pool.max_in_flight` | `5` | 单号在途软上限。上游硬上限就是 5（2026-11-01 实测：第 6 个起 0.1s 内 429，按账号算且跨模型共享）；超发不会多挤一个，只会把号打进上游的频率惩罚 |
 | `pool.queue_wait` | `2s` | 全部账号在途满时的最长等待；超时软回退（多排一个）。`0` = 不等待 |
+| `pool.v2_tokens_per_min` | `40000` | 单号 v2（流式）token 预算（每分钟，令牌桶）。**防 200109 账号级风控锁**：2026-12-16 实测被锁号 v2 吞吐 96k~134k token/分钟、只跑 v1 非流式的号 0 锁定。流式请求选号时跳过预算用尽的号、溢出换号（并发射出时先按请求体估算预扣、收到 usage 后按真实用量回补）；v1 非流式与生图不扣。**只影响选号，不罚号、不冷却**。`0` = 关闭，热改生效 |
+| `pool.v2_budget_reject` | `false` | 全池 v2 预算都耗尽时：`false` 软回退继续放行（选剩余预算最多的号并记透支次数）；`true` 直接 429 `rate_limit_exceeded`「网关流式通道本分钟额度已用尽，请稍后重试或改用非流式请求」 |
 | `pool.breaker_*` / `degrade_*` | `3 次 / 10m` | 熔断与降权阈值 |
 | `schedule.checkin_hours` | `[9]` | 每日签到时点（东八区） |
 | `schedule.keepalive_hours` | `0-23`（每小时） | token 保活检查的小时。续期窗口 6h，**检查间隔必须 ≤ 窗口**——收窄成每天一次会漏掉大部分临期号（2026-11-26 线上实证：两个带 refresh_token 的号在 03:00 检查时剩 6.8h / 9.4h 被判「还早」，下一次检查已过期） |

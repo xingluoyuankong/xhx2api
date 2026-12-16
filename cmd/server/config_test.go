@@ -716,3 +716,35 @@ func TestParseConfigEgress(t *testing.T) {
 		t.Fatal("IPv6 不应被当作公网 IPv4 出口")
 	}
 }
+
+// TestV2BudgetConfigDefaultsAndZero 守 v2 token 预算的三态语义：
+// 未配置 = 默认 40000；显式 0（或负数笔误）= 关闭；热更新路径能拿到同一个值。
+func TestV2BudgetConfigDefaultsAndZero(t *testing.T) {
+	c, err := ParseConfig([]byte(`{"listen":"127.0.0.1:1"}`))
+	if err != nil {
+		t.Fatalf("解析失败: %v", err)
+	}
+	if got := v2TokensPerMinOf(c); got != defaultV2TokensPerMin {
+		t.Fatalf("未配置时默认预算 = %d，期望 %d", got, defaultV2TokensPerMin)
+	}
+	if c.Pool.V2TokensPerMin == nil || *c.Pool.V2TokensPerMin != defaultV2TokensPerMin {
+		t.Fatalf("applyDefaults 应把 nil 补成默认值，得到 %v", c.Pool.V2TokensPerMin)
+	}
+
+	c, err = ParseConfig([]byte(`{"listen":"127.0.0.1:1","pool":{"v2_tokens_per_min":0}}`))
+	if err != nil {
+		t.Fatalf("解析失败: %v", err)
+	}
+	if got := v2TokensPerMinOf(c); got != 0 {
+		t.Fatalf("显式 0 应表示关闭，得到 %d", got)
+	}
+
+	c, err = ParseConfig([]byte(`{"listen":"127.0.0.1:1","pool":{"v2_tokens_per_min":-5}}`))
+	if err != nil {
+		t.Fatalf("解析失败: %v", err)
+	}
+	if got := v2TokensPerMinOf(c); got != 0 {
+		t.Fatalf("负数应按关闭处理，得到 %d", got)
+	}
+}
+

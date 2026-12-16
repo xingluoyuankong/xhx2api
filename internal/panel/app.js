@@ -1828,6 +1828,8 @@ const CONFIG_SCHEMA = [
     ] },
     { path: 'pool.max_in_flight', label: '单号在途上限', type: 'number', hint: '上游单号硬上限 5（第 6 个起立即 429，跨模型共享）；别调高' },
     { path: 'pool.queue_wait', label: '名额等待', hint: '全部号都满时最多等多久，如 2s；0 = 不等' },
+    { path: 'pool.v2_tokens_per_min', label: 'v2 单号 token 预算', type: 'number', hint: '每分钟单账号流式(v2)token 上限；超预算换号，防 200109 风控锁；0 = 关闭（默认 40000）' },
+    { path: 'pool.v2_budget_reject', label: '预算耗尽直接拒绝', type: 'bool', hint: '关：全池预算打满仍放行（软回退，只记透支次数）；开：对外 429 让调用方退避' },
     { path: 'pool.breaker_threshold', label: '熔断阈值', type: 'number', hint: '连续失败几次触发熔断' },
     { path: 'pool.breaker_cooldown', label: '熔断冷却', hint: '如 10m' },
     { path: 'pool.degrade_threshold', label: '降权阈值', type: 'number' },
