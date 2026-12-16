@@ -1194,6 +1194,35 @@ func TestRestoreExtendsShortLegacyRiskLock(t *testing.T) {
 	if st.CooldownUntil != longUntil {
 		t.Fatalf("剩余 ≥6h 的风控冷却不应被改: got %d want %d", st.CooldownUntil, longUntil)
 	}
+	// 幂等：剩余 4h（新基数写入后过了 2h）不应再被推回 now+6h——否则每次重启
+	// 都把到期时间往后推 6h（2026-12-16 线上连续重启时漂移过）。
+	midUntil := now.Add(4 * time.Hour).Unix()
+	raw3 := `{"saved_at":"2026-01-01T00:00:00Z","pool":[{"uid":"a","cooldown_until":` +
+		itoa64(midUntil) + `,"cooldown_kind":"risk_lock","risk_lock_level":1}]}`
+	if err := os.WriteFile(path, []byte(raw3), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.Restore(path); err != nil {
+		t.Fatal(err)
+	}
+	st, _ = p.Get("a")
+	if st.CooldownUntil != midUntil {
+		t.Fatalf("剩余 4h 的冷却不应被重启再次延长: got %d want %d", st.CooldownUntil, midUntil)
+	}
+	// 高等级旧尾巴（30m 基数下 lvl3 也只剩 20 分钟）应补到封顶 12h，而不是 6h。
+	shortLvl3 := now.Add(20 * time.Minute).Unix()
+	raw4 := `{"saved_at":"2026-01-01T00:00:00Z","pool":[{"uid":"a","cooldown_until":` +
+		itoa64(shortLvl3) + `,"cooldown_kind":"risk_lock","risk_lock_level":3}]}`
+	if err := os.WriteFile(path, []byte(raw4), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.Restore(path); err != nil {
+		t.Fatal(err)
+	}
+	st, _ = p.Get("a")
+	if left := time.Until(time.Unix(st.CooldownUntil, 0)); left < riskLockMax-5*time.Second || left > riskLockMax+5*time.Second {
+		t.Fatalf("lvl3 旧尾巴应补到封顶 %s，实际 %s", riskLockMax, left)
+	}
 }
 
 func itoa64(n int64) string { return strconv.FormatInt(n, 10) }

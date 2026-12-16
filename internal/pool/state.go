@@ -8,6 +8,7 @@ package pool
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
@@ -148,11 +149,23 @@ func (p *Pool) Restore(path string) (int, error) {
 			st.RiskLockAll = false
 		}
 		// 旧版本按 30m 基数算的 risk_lock 冷却（2026-12-16 之前）剩余时长往往
-		// 远短于实测约 7h 的锁期：启动时把仍生效的风控冷却补足到至少 6h，
-		// 否则重启后十几分钟又把仍在上游锁期的号放回 v2 重撞、等级再升。
-		if st.CooldownKind == "risk_lock" && st.CooldownUntil > now && st.CooldownUntil-now < int64(riskLockBase/time.Second) {
-			st.CooldownUntil = now + int64(riskLockBase/time.Second)
-			st.CooldownNote = "风控锁定（200109），重启时按 6h 基数补足冷却"
+		// 远短于实测约 7h 的锁期：启动时把这类「只剩半个基数以内」的尾巴补足
+		// 到该等级应有的冷却是必须的，否则重启后十几分钟又把仍在上游锁期的号
+		// 放回 v2 重撞、等级再升。
+		//
+		// 判断必须用「剩余 < riskLockBase/2」而不是「剩余 < riskLockBase」：
+		// 新基数刚写入的冷却剩余≈6h 或 12h，后者会让每次重启都把到期时间
+		// 再往后推 6h（2026-12-16 线上确实这样漂移过），而真正的旧尾巴最长
+		// 也只有 30m×2^(级-1)，落在半个基数之内。
+		if st.CooldownKind == "risk_lock" && st.CooldownUntil > now && st.CooldownUntil-now < int64(riskLockBase/2/time.Second) {
+			want := riskLockBase
+			if st.RiskLockLevel > 1 {
+				want = riskLockMax
+			}
+			if target := now + int64(want/time.Second); target > st.CooldownUntil {
+				st.CooldownUntil = target
+				st.CooldownNote = fmt.Sprintf("风控锁定（200109），重启时按 %s 冷却补足", shortDur(want))
+			}
 		}
 		if st.BreakerUntil <= now {
 			st.BreakerUntil = 0
