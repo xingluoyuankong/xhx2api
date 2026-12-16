@@ -4288,6 +4288,71 @@ func TestChatRepairsToolCallIDsAndRetries(t *testing.T) {
 	}
 }
 
+// TestChatNormalizesMissingToolParameters 守「无参工具省略 parameters / null /
+// 空串时补标准空 schema」。
+//
+// 2026-12-16 线上 sn-minimax-m4：Go 客户端按 OpenAI 契约省略无参工具的
+// parameters，上游回 400 invalid params, function parameters is empty (2013)。
+// 出站前补 {"type":"object","properties":{}}，语义等价、不消耗重试。
+func TestChatNormalizesMissingToolParameters(t *testing.T) {
+	var mu sync.Mutex
+	var captured map[string]any
+	env := setupEnv(t, func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var obj map[string]any
+		_ = json.Unmarshal(raw, &obj)
+		mu.Lock()
+		captured = obj
+		mu.Unlock()
+		sseChat("raccoon-8c4485", "ok")(w, r)
+	}, "1001")
+
+	resp := env.post(t, "/v1/chat/completions", map[string]any{
+		"model": "raccoon-8c4485", "stream": true,
+		"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+		"tools": []any{
+			map[string]any{"type": "function", "function": map[string]any{"name": "now", "description": "get time"}},
+			map[string]any{"type": "function", "function": map[string]any{"name": "noop", "parameters": nil}},
+			map[string]any{"type": "function", "function": map[string]any{"name": "blank", "parameters": ""}},
+			map[string]any{"type": "function", "function": map[string]any{"name": "keep", "parameters": map[string]any{
+				"type": "object", "properties": map[string]any{"city": map[string]any{"type": "string"}},
+			}}},
+		},
+	})
+	if resp.StatusCode != 200 {
+		raw, _ := io.ReadAll(resp.Body)
+		t.Fatalf("规整工具定义后应当成功，HTTP %d: %s", resp.StatusCode, raw)
+	}
+	_ = readSSE(t, resp)
+	if n := env.chatHits.Load(); n != 1 {
+		t.Fatalf("出站前规整不应多打上游（命中 1 次），实际 %d", n)
+	}
+	mu.Lock()
+	tools, _ := captured["tools"].([]any)
+	mu.Unlock()
+	if len(tools) != 4 {
+		t.Fatalf("tools 数量 = %d, want 4", len(tools))
+	}
+	for i := 0; i < 3; i++ {
+		tool, _ := tools[i].(map[string]any)
+		fn, _ := tool["function"].(map[string]any)
+		params, _ := fn["parameters"].(map[string]any)
+		if params["type"] != "object" {
+			t.Fatalf("tools[%d].function.parameters 未补成空对象 schema: %v", i, fn["parameters"])
+		}
+		if props, ok := params["properties"].(map[string]any); !ok || len(props) != 0 {
+			t.Fatalf("tools[%d].function.parameters.properties 应为空对象: %v", i, fn["parameters"])
+		}
+	}
+	tool, _ := tools[3].(map[string]any)
+	fn, _ := tool["function"].(map[string]any)
+	params, _ := fn["parameters"].(map[string]any)
+	props, _ := params["properties"].(map[string]any)
+	if _, ok := props["city"]; !ok {
+		t.Fatalf("已有工具 schema 被改坏: %v", fn["parameters"])
+	}
+}
+
 // TestChatNormalizesToolCallHistoryAndRetries 守「tool 结果被别的消息隔开时
 // 拉回 assistant 正后方再重试」。
 //

@@ -690,6 +690,71 @@ func smallOutputBudget(payload map[string]json.RawMessage) bool {
 	return mt > 0 && mt < smallBudgetThreshold
 }
 
+// emptyToolParametersSchema 是「无参工具」的标准 JSON Schema。
+const emptyToolParametersSchema = `{"type":"object","properties":{}}`
+
+// normalizeToolParameters 给缺省/null/空串的 tools[].function.parameters 补上
+// 空对象 schema，返回是否改动。
+//
+// 为什么（2026-12-16 线上 sn-minimax-m4）：OpenAI 契约允许无参工具省略
+// parameters（等价于空参数表），真实 Go 客户端就这么发；MiniMax 却回 400
+// 「invalid params, function parameters is empty (2013)」（parameters=null
+// 在流式通道还回更含糊的「invalid params, 400 (2013)」）。补成标准空 schema
+// 与「无参数」语义等价，不改变工具定义；已带 parameters（含 {}）的不动。
+func normalizeToolParameters(payload map[string]json.RawMessage) bool {
+	rawTools, ok := payload["tools"]
+	if !ok || len(rawTools) == 0 || rawTools[0] != '[' {
+		return false
+	}
+	var tools []json.RawMessage
+	if json.Unmarshal(rawTools, &tools) != nil {
+		return false
+	}
+	changed := false
+	for i, rt := range tools {
+		var tool map[string]json.RawMessage
+		if json.Unmarshal(rt, &tool) != nil || tool == nil {
+			continue
+		}
+		var fn map[string]json.RawMessage
+		if json.Unmarshal(tool["function"], &fn) != nil || fn == nil {
+			continue
+		}
+		raw, present := fn["parameters"]
+		needs := !present || strings.TrimSpace(string(raw)) == "null"
+		if !needs {
+			var s string
+			if json.Unmarshal(raw, &s) == nil && strings.TrimSpace(s) == "" {
+				needs = true
+			}
+		}
+		if !needs {
+			continue
+		}
+		fn["parameters"] = json.RawMessage(emptyToolParametersSchema)
+		fnRaw, err := json.Marshal(fn)
+		if err != nil {
+			continue
+		}
+		tool["function"] = fnRaw
+		toolRaw, err := json.Marshal(tool)
+		if err != nil {
+			continue
+		}
+		tools[i] = toolRaw
+		changed = true
+	}
+	if !changed {
+		return false
+	}
+	encoded, err := json.Marshal(tools)
+	if err != nil {
+		return false
+	}
+	payload["tools"] = encoded
+	return true
+}
+
 // prepareChatBody 在同一份 RawMessage 映射上完成出站修正，保留大型字段的原始字节。
 func prepareChatBody(body []byte, payload map[string]json.RawMessage, changed bool, model string, opts prompt.Options) ([]byte, error) {
 	var originalModel string
@@ -703,6 +768,9 @@ func prepareChatBody(body []byte, payload map[string]json.RawMessage, changed bo
 	}
 	if _, ok := payload["temperature"]; ok {
 		delete(payload, "temperature")
+		changed = true
+	}
+	if normalizeToolParameters(payload) {
 		changed = true
 	}
 	if prompt.Normalize(opts.Mode) == prompt.ModeCustom {

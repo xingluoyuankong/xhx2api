@@ -274,6 +274,54 @@ func jsonEqual(a, b []byte) bool {
 	return reflect.DeepEqual(x, y)
 }
 
+// TestNormalizeToolParameters 守「无参工具缺省/null/空串 parameters 补标准空 schema，
+// 已带 schema 的不动」。
+func TestNormalizeToolParameters(t *testing.T) {
+	body := `{"tools":[{"type":"function","function":{"name":"now","description":"get time"}},` +
+		`{"type":"function","function":{"name":"nullp","parameters":null}},` +
+		`{"type":"function","function":{"name":"blank","parameters":"  "}},` +
+		`{"type":"function","function":{"name":"emptyobj","parameters":{}}},` +
+		`{"type":"function","function":{"name":"keep","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}},` +
+		`{"type":"function","function":{"name":"noop"}}]}`
+	var payload map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(body), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if !normalizeToolParameters(payload) {
+		t.Fatal("应发生规整")
+	}
+	var tools []struct {
+		Function struct {
+			Name       string         `json:"name"`
+			Parameters map[string]any `json:"parameters"`
+		} `json:"function"`
+	}
+	if err := json.Unmarshal(payload["tools"], &tools); err != nil {
+		t.Fatalf("规整后的 tools 不是合法 JSON: %s", payload["tools"])
+	}
+	for _, i := range []int{0, 1, 2, 5} {
+		if got := tools[i].Function.Parameters; !reflect.DeepEqual(got, map[string]any{"type": "object", "properties": map[string]any{}}) {
+			t.Fatalf("%s 的 parameters = %v，want 空对象 schema", tools[i].Function.Name, got)
+		}
+	}
+	if len(tools[3].Function.Parameters) != 0 {
+		t.Fatalf("parameters:{} 已被上游接受，不该被改：%v", tools[3].Function.Parameters)
+	}
+	props, _ := tools[4].Function.Parameters["properties"].(map[string]any)
+	if _, ok := props["city"]; !ok {
+		t.Fatalf("已有 schema 被改坏: %s", payload["tools"])
+	}
+	// 幂等：二次规整不再改动。
+	before, _ := json.Marshal(payload["tools"])
+	if normalizeToolParameters(payload) {
+		t.Fatal("二次规整不应再改动")
+	}
+	after, _ := json.Marshal(payload["tools"])
+	if string(before) != string(after) {
+		t.Fatal("规整结果不稳定")
+	}
+}
+
 // TestFixToolCallHistory 覆盖 2026-12-16 线上 sn-minimax-m4（MiniMax 2013）
 // 工具调用历史校验的各类报错：id 对不上 / 为空 / 重复 / 顺序不对 / 夹层 /
 // 漏结果 / 多结果 / 孤立 tool 消息。
