@@ -17,6 +17,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -77,6 +78,59 @@ type ModelMetric struct {
 	Complete int64 `json:"completion_tokens"`
 	Total    int64 `json:"total_tokens"`
 	SumMS    int64 `json:"sum_ms"`
+	// 前缀缓存命中 / 未命中 token 与命中率（口径同 Metrics）。
+	CacheHitTokens  int64   `json:"cache_hit_tokens"`
+	CacheMissTokens int64   `json:"cache_miss_tokens"`
+	CacheHitRate    float64 `json:"cache_hit_rate"`
+}
+
+// ErrorModelCount 是某条错误模板涉及的模型分布。
+type ErrorModelCount struct {
+	Model string `json:"model"`
+	Count int64  `json:"count"`
+}
+
+// ErrorBucket 是按「错误类型 + 归一化错误模板」聚合的高频错误。
+//
+// Template 把 request id / uuid / 长随机串替换成占位符，便于同一类报错合并；
+// Sample 保留最近一条原始错误文案（面板可复制原文），LastRequestID 指向
+// 请求记录，方便从聚合直接跳回具体请求定位。
+type ErrorBucket struct {
+	Kind          string            `json:"kind"`
+	Template      string            `json:"template"`
+	Count         int64             `json:"count"`
+	FirstSeen     time.Time         `json:"first_seen"`
+	LastSeen      time.Time         `json:"last_seen"`
+	Models        []ErrorModelCount `json:"models,omitempty"`
+	Sample        string            `json:"sample,omitempty"`
+	LastRequestID string            `json:"last_request_id,omitempty"`
+}
+
+// ErrorSnapshot 是错误分布看板的完整快照。
+type ErrorSnapshot struct {
+	TotalFailures int64            `json:"total_failures"`
+	Distinct      int              `json:"distinct"`
+	ByKind        map[string]int64 `json:"by_kind"`
+	ByStatus      map[int]int64    `json:"by_status"`
+	Top           []ErrorBucket    `json:"top"`
+}
+
+// 错误聚合上限：模板来自上游原文，异常情况下可能每条都不同；限制分组数与
+// 模板长度，保证面板 payload 与内存都可控。超出上限的新模板归入一个汇总桶。
+const (
+	maxErrorGroups        = 200
+	maxErrorTemplateRunes = 300
+	errorOverflowTemplate = "（其他错误模板未细分）"
+)
+
+type errorBucket struct {
+	kind          string
+	template      string
+	count         int64
+	first, last   time.Time
+	models        map[string]int64
+	sample        string
+	lastRequestID string
 }
 
 // Metrics 是聚合指标。
@@ -121,6 +175,9 @@ type Recorder struct {
 	next                      int
 	filled                    bool
 	metrics                   Metrics
+	errorKinds                map[string]int64
+	errorStatus               map[int]int64
+	errorGroups               map[string]*errorBucket
 	latency                   [512]int64
 	latencyNext, latencyCount int
 	inFlight                  int64
@@ -142,9 +199,12 @@ func New(cfg Config) *Recorder {
 		cfg.MaxMB = 100
 	}
 	return &Recorder{
-		cfg:     cfg,
-		ring:    make([]Event, cfg.RingSize),
-		metrics: Metrics{Since: time.Now(), ByStatus: map[int]int64{}, ByProtocol: map[string]int64{}, ByModel: map[string]*ModelMetric{}},
+		cfg:         cfg,
+		ring:        make([]Event, cfg.RingSize),
+		metrics:     Metrics{Since: time.Now(), ByStatus: map[int]int64{}, ByProtocol: map[string]int64{}, ByModel: map[string]*ModelMetric{}},
+		errorKinds:  map[string]int64{},
+		errorStatus: map[int]int64{},
+		errorGroups: map[string]*errorBucket{},
 	}
 }
 
@@ -198,12 +258,17 @@ func (r *Recorder) Record(ev Event) {
 		mm.Complete += ev.Completion
 		mm.Total += ev.Total
 		mm.SumMS += ev.DurationMS
+		mm.CacheHitTokens += ev.CacheHitTokens
+		mm.CacheMissTokens += ev.CacheMissTokens
 	}
 	r.metrics.TokensTotal += ev.Total
 	r.metrics.CacheHitTokens += ev.CacheHitTokens
 	r.metrics.CacheMissTokens += ev.CacheMissTokens
 	if ev.UsageMissing {
 		r.metrics.Unmetered++
+	}
+	if ev.Status >= 400 || ev.ErrorKind != "" {
+		r.recordErrorLocked(ev)
 	}
 	if ev.DurationMS > 0 {
 		r.latency[r.latencyNext] = ev.DurationMS
@@ -262,6 +327,7 @@ func (r *Recorder) Metrics() Metrics {
 	out.ByModel = make(map[string]*ModelMetric, len(r.metrics.ByModel))
 	for k, v := range r.metrics.ByModel {
 		cp := *v
+		cp.CacheHitRate = cacheRate(cp.CacheHitTokens, cp.CacheMissTokens)
 		out.ByModel[k] = &cp
 	}
 	r.mu.Unlock()
@@ -292,10 +358,167 @@ func (r *Recorder) Reset() {
 	}
 	r.mu.Lock()
 	r.metrics = Metrics{Since: time.Now(), ByStatus: map[int]int64{}, ByProtocol: map[string]int64{}, ByModel: map[string]*ModelMetric{}}
+	r.errorKinds = map[string]int64{}
+	r.errorStatus = map[int]int64{}
+	r.errorGroups = map[string]*errorBucket{}
 	r.latencyNext, r.latencyCount = 0, 0
 	r.ring = make([]Event, r.cfg.RingSize)
 	r.next, r.filled = 0, false
 	r.mu.Unlock()
+}
+
+// ErrorStats 返回错误分布快照（按失败次数降序取前 top 条，top<=0 = 全部）。
+//
+// 与 Metrics 同口径：进程启动或上次 Reset 以来的累计，不清归档。
+func (r *Recorder) ErrorStats(top int) ErrorSnapshot {
+	out := ErrorSnapshot{
+		ByKind:   map[string]int64{},
+		ByStatus: map[int]int64{},
+		Top:      []ErrorBucket{},
+	}
+	if r == nil {
+		return out
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out.TotalFailures = r.metrics.Failure
+	out.Distinct = len(r.errorGroups)
+	out.ByKind = copyMapStr(r.errorKinds)
+	out.ByStatus = copyMapInt(r.errorStatus)
+	out.Top = make([]ErrorBucket, 0, len(r.errorGroups))
+	for _, b := range r.errorGroups {
+		models := make([]ErrorModelCount, 0, len(b.models))
+		for name, n := range b.models {
+			models = append(models, ErrorModelCount{Model: name, Count: n})
+		}
+		sort.Slice(models, func(i, j int) bool {
+			if models[i].Count != models[j].Count {
+				return models[i].Count > models[j].Count
+			}
+			return models[i].Model < models[j].Model
+		})
+		out.Top = append(out.Top, ErrorBucket{
+			Kind: b.kind, Template: b.template, Count: b.count,
+			FirstSeen: b.first, LastSeen: b.last, Models: models,
+			Sample: b.sample, LastRequestID: b.lastRequestID,
+		})
+	}
+	sort.Slice(out.Top, func(i, j int) bool {
+		if out.Top[i].Count != out.Top[j].Count {
+			return out.Top[i].Count > out.Top[j].Count
+		}
+		if !out.Top[i].LastSeen.Equal(out.Top[j].LastSeen) {
+			return out.Top[i].LastSeen.After(out.Top[j].LastSeen)
+		}
+		if out.Top[i].Kind != out.Top[j].Kind {
+			return out.Top[i].Kind < out.Top[j].Kind
+		}
+		return out.Top[i].Template < out.Top[j].Template
+	})
+	if top > 0 && len(out.Top) > top {
+		out.Top = out.Top[:top]
+	}
+	return out
+}
+
+// recordErrorLocked 把一次失败请求计进错误分布（调用方已持 r.mu）。
+func (r *Recorder) recordErrorLocked(ev Event) {
+	kind := strings.TrimSpace(ev.ErrorKind)
+	if kind == "" {
+		if ev.Status > 0 {
+			kind = fmt.Sprintf("http_%d", ev.Status)
+		} else {
+			kind = "error"
+		}
+	}
+	tmpl := normalizeErrorText(ev.Error)
+	if tmpl == "" {
+		if ev.Status > 0 {
+			tmpl = fmt.Sprintf("HTTP %d（无错误文案）", ev.Status)
+		} else {
+			tmpl = "（无错误文案）"
+		}
+	}
+	if r.errorKinds == nil {
+		r.errorKinds = map[string]int64{}
+	}
+	if r.errorStatus == nil {
+		r.errorStatus = map[int]int64{}
+	}
+	if r.errorGroups == nil {
+		r.errorGroups = map[string]*errorBucket{}
+	}
+	r.errorKinds[kind]++
+	if ev.Status > 0 {
+		r.errorStatus[ev.Status]++
+	}
+	key := kind + "\x00" + tmpl
+	b := r.errorGroups[key]
+	if b == nil {
+		if len(r.errorGroups) >= maxErrorGroups {
+			key = kind + "\x00" + errorOverflowTemplate
+			tmpl = errorOverflowTemplate
+			b = r.errorGroups[key]
+		}
+		if b == nil {
+			b = &errorBucket{kind: kind, template: tmpl, first: ev.Time, models: map[string]int64{}}
+			r.errorGroups[key] = b
+		}
+	}
+	b.count++
+	if b.first.IsZero() || ev.Time.Before(b.first) {
+		b.first = ev.Time
+	}
+	if b.last.IsZero() || ev.Time.After(b.last) {
+		b.last = ev.Time
+	}
+	if ev.Model != "" {
+		b.models[ev.Model]++
+	}
+	// Sample 保留完整原文：面板可复制去检索/提 issue；请求明细里也还能查到。
+	b.sample = ev.Error
+	if ev.ID != "" {
+		b.lastRequestID = ev.ID
+	}
+}
+
+var (
+	reErrorUUID = regexp.MustCompile(`(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b`)
+	// 只抹掉明确的随机 ID 前缀；raccoon-* 是模型名，绝不能当 ID 抹掉。
+	reErrorPrefixedID = regexp.MustCompile(`(?i)\b(chatcmpl|resp|msg)-[0-9a-z]{4,}\b`)
+	reErrorLongDigits = regexp.MustCompile(`\b\d{8,}\b`)
+	reErrorLongToken  = regexp.MustCompile(`\b[0-9A-Za-z]{16,}\b`)
+)
+
+// normalizeErrorText 把错误原文归一成聚合模板。
+//
+// 只抹掉随机标识（uuid、request id、长数字时间戳、长随机串），保留模型名、
+// 错误码、参数区间、中文文案等定位信息；连续空白压成单空格，按 rune 截断，
+// 避免上游原文过长把面板 payload 撑爆。
+func normalizeErrorText(text string) string {
+	s := strings.TrimSpace(text)
+	if s == "" {
+		return ""
+	}
+	s = reErrorUUID.ReplaceAllString(s, "<id>")
+	s = reErrorPrefixedID.ReplaceAllString(s, "$1-<id>")
+	s = reErrorLongDigits.ReplaceAllString(s, "<id>")
+	s = reErrorLongToken.ReplaceAllString(s, "<id>")
+	s = strings.Join(strings.Fields(s), " ")
+	runes := []rune(s)
+	if len(runes) > maxErrorTemplateRunes {
+		s = string(runes[:maxErrorTemplateRunes]) + "…"
+	}
+	return s
+}
+
+// cacheRate 返回缓存命中率（百分比保留 1 位）；没有观测数据时为 0。
+func cacheRate(hit, miss int64) float64 {
+	den := hit + miss
+	if den <= 0 {
+		return 0
+	}
+	return math.Round(float64(hit)/float64(den)*1000) / 10
 }
 
 // ---------------------------------------------------------------------------

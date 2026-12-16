@@ -67,6 +67,24 @@ type AccountStat struct {
 	CacheHitRate    float64 `json:"cache_hit_rate"`
 }
 
+// ModelStat 是按模型（上游 id，别名已解析）聚合的用量。
+//
+// 与 AccountStat 同口径：只统计成功请求的 token 与缓存命中，失败归 reqlog
+// 的错误分布看，不要把两套来源混在一起。
+type ModelStat struct {
+	Model      string `json:"model"`
+	Requests   int64  `json:"requests"`
+	Failures   int64  `json:"failures"`
+	Prompt     int64  `json:"prompt_tokens"`
+	Completion int64  `json:"completion_tokens"`
+	Total      int64  `json:"total_tokens"`
+	LastUsed   string `json:"last_used,omitempty"`
+	// 缓存命中 / 未命中 token 与命中率（口径同 DayBucket）。
+	CacheHitTokens  int64   `json:"cache_hit_tokens"`
+	CacheMissTokens int64   `json:"cache_miss_tokens"`
+	CacheHitRate    float64 `json:"cache_hit_rate"`
+}
+
 // Recorder 是并发安全的用量记录器。
 type Recorder struct {
 	mu   sync.RWMutex
@@ -75,6 +93,8 @@ type Recorder struct {
 	lifetime AccountStat
 	// accounts 按 uid 聚合。
 	accounts map[string]*AccountStat
+	// models 按上游模型 id 聚合。
+	models map[string]*ModelStat
 	// days 按日期聚合（保留 62 天，够看两个月趋势）。
 	days map[string]*DayBucket
 	// recent 是最近 200 条明细（面板「用量明细」）。
@@ -89,7 +109,7 @@ const (
 
 // New 建记录器；path 为空 = 不落盘（测试/裸用）。
 func New(path string) *Recorder {
-	r := &Recorder{path: path, accounts: map[string]*AccountStat{}, days: map[string]*DayBucket{}}
+	r := &Recorder{path: path, accounts: map[string]*AccountStat{}, models: map[string]*ModelStat{}, days: map[string]*DayBucket{}}
 	if path != "" {
 		_ = r.load()
 	}
@@ -130,6 +150,23 @@ func (r *Recorder) Record(ev Event) {
 		stat.LastUsed = ev.Time.Format(time.RFC3339)
 		if ev.Status >= 400 || ev.ErrorKind != "" {
 			stat.Failures++
+		}
+	}
+	if ev.Model != "" {
+		ms := r.models[ev.Model]
+		if ms == nil {
+			ms = &ModelStat{Model: ev.Model}
+			r.models[ev.Model] = ms
+		}
+		ms.Requests++
+		ms.Prompt += ev.Prompt
+		ms.Completion += ev.Completion
+		ms.Total += ev.Total
+		ms.CacheHitTokens += ev.CacheHitTokens
+		ms.CacheMissTokens += ev.CacheMissTokens
+		ms.LastUsed = ev.Time.Format(time.RFC3339)
+		if ev.Status >= 400 || ev.ErrorKind != "" {
+			ms.Failures++
 		}
 	}
 	day := ev.Time.Format("2006-01-02")
@@ -174,6 +211,7 @@ func (r *Recorder) pruneDaysLocked() {
 type Snapshot struct {
 	Lifetime AccountStat   `json:"lifetime"`
 	Accounts []AccountStat `json:"accounts"`
+	Models   []ModelStat   `json:"models"`
 	Days     []DayBucket   `json:"days"`
 	Recent   []Event       `json:"recent"`
 }
@@ -193,6 +231,21 @@ func (r *Recorder) Snapshot() Snapshot {
 		out.Accounts = append(out.Accounts, cp)
 	}
 	sort.Slice(out.Accounts, func(i, j int) bool { return out.Accounts[i].Requests > out.Accounts[j].Requests })
+	out.Models = make([]ModelStat, 0, len(r.models))
+	for _, stat := range r.models {
+		cp := *stat
+		cp.CacheHitRate = cacheHitRate(cp.CacheHitTokens, cp.CacheMissTokens)
+		out.Models = append(out.Models, cp)
+	}
+	sort.Slice(out.Models, func(i, j int) bool {
+		if out.Models[i].Requests != out.Models[j].Requests {
+			return out.Models[i].Requests > out.Models[j].Requests
+		}
+		if out.Models[i].Total != out.Models[j].Total {
+			return out.Models[i].Total > out.Models[j].Total
+		}
+		return out.Models[i].Model < out.Models[j].Model
+	})
 	for _, d := range r.days {
 		cp := *d
 		cp.CacheHitRate = cacheHitRate(cp.CacheHitTokens, cp.CacheMissTokens)
@@ -224,6 +277,7 @@ func (r *Recorder) Reset() {
 	r.mu.Lock()
 	r.lifetime = AccountStat{}
 	r.accounts = map[string]*AccountStat{}
+	r.models = map[string]*ModelStat{}
 	r.days = map[string]*DayBucket{}
 	r.recent = nil
 	r.dirty = true
@@ -236,6 +290,7 @@ type flushFile struct {
 	SavedAt  time.Time               `json:"saved_at"`
 	Lifetime AccountStat             `json:"lifetime"`
 	Accounts map[string]*AccountStat `json:"accounts"`
+	Models   map[string]*ModelStat   `json:"models,omitempty"`
 	Days     map[string]*DayBucket   `json:"days"`
 }
 
@@ -254,7 +309,7 @@ func (r *Recorder) Flush() error {
 		r.mu.Unlock()
 		return nil
 	}
-	payload := flushFile{SavedAt: time.Now(), Lifetime: r.lifetime, Accounts: r.accounts, Days: r.days}
+	payload := flushFile{SavedAt: time.Now(), Lifetime: r.lifetime, Accounts: r.accounts, Models: r.models, Days: r.days}
 	r.dirty = false
 	r.mu.Unlock()
 	raw, err := json.MarshalIndent(payload, "", "  ")
@@ -284,6 +339,9 @@ func (r *Recorder) load() error {
 	r.lifetime = payload.Lifetime
 	if payload.Accounts != nil {
 		r.accounts = payload.Accounts
+	}
+	if payload.Models != nil {
+		r.models = payload.Models
 	}
 	if payload.Days != nil {
 		r.days = payload.Days

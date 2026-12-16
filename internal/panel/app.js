@@ -36,7 +36,7 @@ let mdAll = [], mdOrphans = [], mdImage = [], mdDefault = '', mdRefreshedAt = ''
 let mdRedirects = {};
 let mdFilter = { q: '', promo: '', cap: '', sort: 'default' };
 let reqEntries = [], reqMetrics = null, reqFilter = { q: '', outcome: '' };
-let usageData = null, usDim = 'account', usSort = 'total';
+let usageData = null, errData = null, usDim = 'account', usSort = 'total', errKind = '';
 let pointsData = null;
 let lastPointsLoad = 0;
 let configView = 'form';
@@ -833,7 +833,17 @@ async function loadOverview(quiet, metricsOnly) {
     }
     markZeroStats();
     if ($('navSub')) $('navSub').textContent = 'xiaohuanxiong.com';
-    if ($('navVer')) $('navVer').textContent = 'v' + (d.version || 'dev');
+    if ($('navVer')) {
+      // version.String() 从 v0.1.x 起已带 v 前缀；前端别再拼一个，否则面板显示 vv0.1.74。
+      const ver = String(d.version || '').trim();
+      const label = !ver ? 'dev' : ((/^v\d/i.test(ver) || /^dev/i.test(ver)) ? ver : 'v' + ver);
+      $('navVer').textContent = label;
+      $('navVer').title = '网关 / 面板版本 ' + label;
+      if ($('topVer')) {
+        $('topVer').textContent = label;
+        $('topVer').title = '网关 / 面板版本 ' + label;
+      }
+    }
     if ($('navState')) {
       $('navState').textContent = byStatus.ok > 0 ? '服务正常' : (accounts.length ? '无可用账号' : '待添加账号');
     }
@@ -1245,7 +1255,7 @@ function reqMatch(e) {
   if (reqFilter.outcome === 'ok' && !reqIsOK(e)) return false;
   if (reqFilter.outcome === 'err' && reqIsOK(e)) return false;
   if (reqFilter.q) {
-    const text = [e.time, e.model, e.account, e.uid, e.protocol, protoLabel(e.protocol), e.error_kind, e.error, e.c2pa_signer, e.client_ip, e.egress_ip]
+    const text = [e.id, e.time, e.model, e.account, e.uid, e.protocol, protoLabel(e.protocol), e.error_kind, e.error, e.c2pa_signer, e.client_ip, e.egress_ip]
       .filter(Boolean).join(' ').toLowerCase();
     for (const kw of reqFilter.q.toLowerCase().split(/\s+/).filter(Boolean)) if (!text.includes(kw)) return false;
   }
@@ -1410,6 +1420,7 @@ function usCachePct(hit, miss) {
 function renderUsage() {
   const d = usageData || {};
   const life = d.lifetime || {};
+  const models = d.models || [];
   const totalReq = Number(life.requests) || 0;
   const fail = Number(life.failures) || 0;
   const okReq = Math.max(0, totalReq - fail);
@@ -1431,7 +1442,7 @@ function renderUsage() {
       usKpi(fmtNum((d.accounts || []).length), '活跃账号', 'c-mute', (d.days || []).length + ' 天有记录'),
     ].join('');
   }
-  if ($('usNote')) $('usNote').textContent = '账号 ' + (d.accounts || []).length + ' 个 · 天数 ' + (d.days || []).length;
+  if ($('usNote')) $('usNote').textContent = '账号 ' + (d.accounts || []).length + ' 个 · 模型 ' + models.length + ' 个 · 天数 ' + (d.days || []).length;
   renderUsageDim();
 }
 function usageSortRows(rows) {
@@ -1440,9 +1451,13 @@ function usageSortRows(rows) {
 }
 function renderUsageDim() {
   const d = usageData || {};
+  const isDay = usDim === 'day';
+  const isModel = usDim === 'model';
   let rows;
-  if (usDim === 'day') {
+  if (isDay) {
     rows = (d.days || []).map(x => Object.assign({}, x, { name: x.date || '—', sub: '' }));
+  } else if (isModel) {
+    rows = (d.models || []).map(x => Object.assign({}, x, { name: x.model || '—', sub: '' }));
   } else {
     rows = (d.accounts || []).map(x => Object.assign({}, x, {
       name: x.account || x.uid || '—',
@@ -1452,13 +1467,13 @@ function renderUsageDim() {
   rows = usageSortRows(rows);
   const head = $('usDimHead'), body = $('usDimBody');
   if (!head || !body) return;
-  const isDay = usDim === 'day';
+  const dimLabel = isDay ? '日期' : (isModel ? '模型' : '账号');
   head.innerHTML = '<tr>' +
     '<th scope="col" class="mark" aria-hidden="true"></th>' +
-    '<th scope="col">' + (isDay ? '日期' : '账号') + '</th>' +
+    '<th scope="col">' + dimLabel + '</th>' +
     '<th scope="col" class="num">请求</th><th scope="col" class="num">失败</th><th scope="col" class="num">成功率</th>' +
     '<th scope="col" class="num">输入 tokens</th>' +
-    '<th scope="col" class="num">缓存命中率</th>' +
+    '<th scope="col" class="num" title="前缀缓存命中率 = 命中 ÷（命中 + 未命中）；上游未回报缓存维度时显示 —">缓存命中率</th>' +
     '<th scope="col" class="num">输出 tokens</th>' +
     '<th scope="col" class="num">合计 Token</th>' +
     (isDay ? '' : '<th scope="col">最近使用</th>') +
@@ -1472,12 +1487,16 @@ function renderUsageDim() {
     const cHit = Number(a.cache_hit_tokens) || 0;
     const cMiss = Number(a.cache_miss_tokens) || 0;
     const cacheCell = cHit + cMiss > 0
-      ? '<span title="命中 ' + fmtNum(cHit) + ' · 未命中 ' + fmtNum(cMiss) + '">' + usCachePct(cHit, cMiss) + '</span>'
+      ? '<span title="命中 ' + fmtNum(cHit) + ' · 未命中 ' + fmtNum(cMiss) + '">' + usCachePct(cHit, cMiss) + '</span>' +
+        '<div class="note">' + fmtTok(cHit) + ' / ' + fmtTok(cHit + cMiss) + '</div>'
       : '—';
     const rate = reqs ? (((reqs - fails) / reqs) * 100).toFixed(1) + '%' : '—';
+    const nameHTML = isModel
+      ? '<span class="mono">' + esc(a.name) + '</span>'
+      : esc(a.name) + (a.sub ? '<div class="note">' + esc(a.sub) + '</div>' : '');
     return '<tr>' +
       '<td class="mark" aria-hidden="true"></td>' +
-      '<td>' + esc(a.name) + (a.sub ? '<div class="note">' + esc(a.sub) + '</div>' : '') + '</td>' +
+      '<td>' + nameHTML + '</td>' +
       '<td class="num">' + fmtNum(reqs) + '</td>' +
       '<td class="num">' + (fails ? '<span style="color:var(--warn)">' + fmtNum(fails) + '</span>' : '—') + '</td>' +
       '<td class="num">' + rate + '</td>' +
@@ -1488,7 +1507,7 @@ function renderUsageDim() {
       (isDay ? '' : '<td class="nowrap" style="color:var(--ink-3)">' + esc(fmtTime(a.last_used)) + '</td>') +
       '</tr>';
   }).join('') : '<tr><td colspan="' + (isDay ? 9 : 10) + '"><div class="empty">暂无数据——发起一次对话后再刷新</div></td></tr>';
-  if ($('usDimNote')) $('usDimNote').textContent = rows.length + ' 条 · 按' + (isDay ? '日期' : '账号');
+  if ($('usDimNote')) $('usDimNote').textContent = rows.length + ' 条 · 按' + dimLabel;
 }
 if ($('usDimTabs')) $('usDimTabs').addEventListener('click', ev => {
   const b = ev.target.closest('button[data-dim]');
@@ -1510,10 +1529,129 @@ if ($('btnUsageReset')) $('btnUsageReset').onclick = async () => {
     if (!/密钥无效/.test(e.message || '')) toast(e.message, 'err');
   }
 };
+/* ── 错误分布 / 高频错误 ─────────────────────────────────────────── */
+// 错误聚合来自 reqlog 的进程内累计（与请求指标同口径，Reset 清空），
+// 模板已把 request id / uuid / 长随机串替换成 <id>；这里只做展示与筛选。
+function errKindClass(kind) {
+  kind = String(kind || '');
+  if (/^(server|gateway|internal|timeout|error)$/i.test(kind) || /^(server|gateway)/i.test(kind)) return 'bad';
+  if (/rate|limit|session|dead|not_found|client|auth|model|risk/i.test(kind)) return 'warn';
+  return 'mute';
+}
+function errKindLabel(kind) {
+  return {
+    client: 'client（客户端/参数）', server: 'server（上游故障）', gateway: 'gateway（网关/超时）',
+    session_dead: 'session_dead（登录态）', soft_rate: 'soft_rate（限流）', rate_limit: 'rate_limit（限流）',
+    not_found: 'not_found（404）', model_missing: 'model_missing（模型下线）',
+    plan_limit: 'plan_limit（额度不足）', reasoning_exhausted: 'reasoning_exhausted（预算不足）',
+    risk_lock: 'risk_lock（风控锁）', busy: 'busy（排队）', network: 'network（网络）',
+  }[kind] || kind;
+}
+function renderErrors() {
+  const d = errData || {};
+  const total = Number(d.total_failures) || 0;
+  const byKind = d.by_kind || {};
+  const kinds = Object.keys(byKind).map(k => ({ kind: k, count: Number(byKind[k]) || 0 }))
+    .sort((a, b) => (b.count - a.count) || a.kind.localeCompare(b.kind));
+  const chipsEl = $('usErrKinds'), body = $('usErrBody');
+  if (chipsEl) {
+    if (total && kinds.length) {
+      chipsEl.innerHTML = '<div class="err-kinds"><span class="hint">错误类型分布</span><span class="chips">' +
+        '<button type="button" class="chip' + (errKind === '' ? ' on' : '') + '" data-err-kind="">全部 <span class="n">' + fmtNum(total) + '</span></button>' +
+        kinds.map(k => {
+          const pct = total ? (k.count / total * 100).toFixed(1) + '%' : '—';
+          const cls = errKind === k.kind ? 'on' : errKindClass(k.kind);
+          return '<button type="button" class="chip ' + cls + '" data-err-kind="' + esc(k.kind) +
+            '" title="' + esc(errKindLabel(k.kind)) + ' · ' + pct + ' 的失败">' +
+            esc(k.kind) + ' <span class="n">' + fmtNum(k.count) + '</span></button>';
+        }).join('') + '</span></div>';
+    } else {
+      chipsEl.innerHTML = '';
+    }
+  }
+  const list = (d.top || []).filter(b => !errKind || b.kind === errKind);
+  if (body) {
+    body.innerHTML = list.length ? list.map(b => {
+      const cnt = Number(b.count) || 0;
+      const pct = total ? (cnt / total * 100).toFixed(1) + '%' : '—';
+      const allModels = b.models || [];
+      const modelsHTML = allModels.slice(0, 4).map(m =>
+        '<span class="tag mute" title="' + esc(m.model) + ' × ' + fmtNum(m.count) + '">' +
+        esc(m.model) + (Number(m.count) > 1 ? ' ×' + fmtNum(m.count) : '') + '</span>').join(' ');
+      const moreModels = allModels.length > 4 ? ' <span class="note">+' + (allModels.length - 4) + '</span>' : '';
+      const sample = String(b.sample || b.template || '');
+      const sampleShort = sample.length > 400 ? sample.slice(0, 400) + '…' : sample;
+      const reqID = b.last_request_id || '';
+      const reqCell = reqID
+        ? '<button type="button" class="xs ghost err-req" data-err-req="' + esc(reqID) +
+          '" title="在请求记录中查看 ' + esc(reqID) + '">' + esc(reqID) + '</button>'
+        : '<span class="muted">—</span>';
+      return '<tr>' +
+        '<td class="mark" aria-hidden="true"></td>' +
+        '<td class="num">' + fmtNum(cnt) + '</td>' +
+        '<td class="num">' + pct + '</td>' +
+        '<td><span class="tag ' + errKindClass(b.kind) + '" title="' + esc(errKindLabel(b.kind)) + '">' + esc(b.kind || '-') + '</span></td>' +
+        '<td class="err-cell"><div class="err-tpl mono" title="' + esc(sampleShort) + '">' + esc(b.template || '（无错误文案）') + '</div>' +
+          '<button type="button" class="xs ghost" data-copy="' + esc(sample) + '">复制原文</button></td>' +
+        '<td class="err-models">' + (modelsHTML || '<span class="muted">—</span>') + moreModels + '</td>' +
+        '<td class="nowrap" style="color:var(--ink-3)">' + esc(fmtTime(b.last_seen)) + '</td>' +
+        '<td class="nowrap">' + reqCell + '</td>' +
+        '</tr>';
+    }).join('') : '<tr><td colspan="8"><div class="empty">' +
+      (total ? '当前筛选下没有错误模板' : '还没有失败请求——错误会按类型与归一化文案自动聚合在这里') +
+      '</div></td></tr>';
+  }
+  if ($('usErrNote')) {
+    $('usErrNote').textContent = total
+      ? '失败 ' + fmtNum(total) + ' 次 · ' + fmtNum(d.distinct || 0) + ' 种错误模板' + (errKind ? ' · 筛选 ' + errKind : '')
+      : '暂无失败';
+  }
+}
+async function loadErrors(quiet) {
+  try {
+    errData = (await api('errors?top=50')) || {};
+    renderErrors();
+  } catch (e) {
+    if (!quiet && !/密钥无效/.test(e.message || '')) toast(e.message, 'err');
+  }
+}
+if ($('usErrKinds')) $('usErrKinds').addEventListener('click', ev => {
+  const b = ev.target.closest('[data-err-kind]');
+  if (!b) return;
+  const k = b.getAttribute('data-err-kind') || '';
+  errKind = (k && errKind === k) ? '' : k;
+  renderErrors();
+});
+if ($('usErrBody')) $('usErrBody').addEventListener('click', async ev => {
+  const cp = ev.target.closest('[data-copy]');
+  if (cp) {
+    const text = cp.getAttribute('data-copy') || '';
+    try {
+      await navigator.clipboard.writeText(text);
+      toast('已复制错误原文', 'ok');
+    } catch (e) {
+      prompt('复制错误原文：', text);
+    }
+    return;
+  }
+  const jump = ev.target.closest('[data-err-req]');
+  if (!jump) return;
+  const id = jump.getAttribute('data-err-req') || '';
+  if (!id) return;
+  reqFilter.q = id;
+  reqFilter.outcome = '';
+  if ($('reqQ')) $('reqQ').value = id;
+  if ($('reqOutcome')) $('reqOutcome').value = '';
+  if ($('reqLimit')) $('reqLimit').value = '500';
+  go('logs');
+  history.replaceState(null, '', '#logs');
+});
+if ($('btnErrReload')) $('btnErrReload').onclick = () => loadErrors();
+
 async function loadUsage(quiet) {
   try {
-    const d = await api('usage');
-    usageData = d || {};
+    const d = await Promise.all([api('usage'), loadErrors(quiet)]);
+    usageData = d[0] || {};
     renderUsage();
   } catch (e) {
     if (!quiet && !/密钥无效/.test(e.message || '')) toast(e.message, 'err');

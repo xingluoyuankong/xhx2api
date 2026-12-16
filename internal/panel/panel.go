@@ -129,6 +129,7 @@ func (p *Panel) routes() {
 	p.mux.HandleFunc("GET /panel/api/requests", p.withAuth(p.requests))
 	p.mux.HandleFunc("GET /panel/api/usage", p.withAuth(p.usageHandler))
 	p.mux.HandleFunc("POST /panel/api/usage/reset", p.withAuth(p.usageReset))
+	p.mux.HandleFunc("GET /panel/api/errors", p.withAuth(p.errorsHandler))
 	p.mux.HandleFunc("GET /panel/api/config", p.withAuth(p.getConfig))
 	p.mux.HandleFunc("POST /panel/api/config", p.withAuth(p.saveConfig))
 
@@ -561,6 +562,21 @@ func (p *Panel) usageHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, p.cfg.Usage.Snapshot())
+}
+
+// errorsHandler 返回错误分布 / 高频错误（按错误类型与归一化模板聚合）。
+func (p *Panel) errorsHandler(w http.ResponseWriter, r *http.Request) {
+	top := queryInt(r, "top", 50)
+	if top > 200 {
+		top = 200
+	}
+	if p.cfg.RequestLog == nil {
+		writeJSON(w, http.StatusOK, reqlog.ErrorSnapshot{
+			ByKind: map[string]int64{}, ByStatus: map[int]int64{}, Top: []reqlog.ErrorBucket{},
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, p.cfg.RequestLog.ErrorStats(top))
 }
 
 func (p *Panel) usageReset(w http.ResponseWriter, r *http.Request) {

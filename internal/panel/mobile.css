@@ -198,3 +198,17 @@
   .tag { max-width: 100%; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .usage-cell { min-width: 0; }
 }
+
+@media (max-width: 760px) {
+  .err-kinds { gap: 6px; }
+  .acc.err-tbl { display: block; width: 100%; min-width: 0; }
+  #usErrBody tr > td.mark + td,
+  #usErrBody tr > td:nth-child(2),
+  #usErrBody tr > td:nth-child(3),
+  #usErrBody tr > td:nth-child(4) { grid-column: span 4; }
+  #usErrBody tr > td.err-cell { grid-column: 1 / -1; display: block; min-width: 0; max-width: none; }
+  #usErrBody tr > td.err-cell::before { display: block; margin-bottom: 3px; }
+  #usErrBody tr > td.err-models { grid-column: 1 / -1; }
+  #usErrBody tr > td:nth-child(7),
+  #usErrBody tr > td:nth-child(8) { grid-column: span 6; }
+}

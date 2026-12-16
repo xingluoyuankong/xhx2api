@@ -46,7 +46,7 @@
     </ul>
     <div class="sig">
       <div class="row"><span class="pulse" id="navPulse"></span><span id="navState">连接中</span></div>
-      <div class="row" style="margin-top:5px"><span id="navVer">v-</span></div>
+      <div class="row" style="margin-top:5px"><span id="navVer" title="网关版本">v-</span></div>
     </div>
   </nav>
 
@@ -59,6 +59,7 @@
       <span class="sep">/</span>
       <span class="meta" id="subMeta">-</span>
       <div class="grow"></div>
+      <span class="meta" id="topVer" title="网关 / 面板版本">-</span>
       <button class="icon ghost" id="btnTheme" title="切换明暗（跟随系统 → 浅色 → 深色）" aria-label="切换主题">
         <svg id="icoTheme" viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"><path d="M13.2 9.6A5.6 5.6 0 0 1 6.4 2.8a5.6 5.6 0 1 0 6.8 6.8z"/></svg>
       </button>
@@ -172,7 +173,7 @@
     <section class="view" id="view-usage" hidden>
       <div class="box">
         <header>
-          <h3>用量总览 <span class="hint">按账号 / 按日累计 · 自进程启动或上次重置</span></h3>
+          <h3>用量总览 <span class="hint">按账号 / 按模型 / 按日累计 · 自进程启动或上次重置</span></h3>
           <span class="grow"></span>
           <span class="note" id="usNote">—</span>
           <button class="xs" id="btnUsage">刷新</button>
@@ -186,6 +187,7 @@
           <h3>用量明细</h3>
           <span class="vtabs" id="usDimTabs">
             <button data-dim="account" class="on">按账号</button>
+            <button data-dim="model">按模型</button>
             <button data-dim="day">按日</button>
           </span>
           <span class="grow"></span>
@@ -204,6 +206,32 @@
             <tbody id="usDimBody"></tbody>
           </table>
         </div>
+      </div>
+
+      <div class="box" id="usErrBox">
+        <header>
+          <h3>错误分布 <span class="hint">按错误类型与归一化错误模板聚合 · 自进程启动或上次重置</span></h3>
+          <span class="grow"></span>
+          <span class="note" id="usErrNote">—</span>
+          <button class="xs" id="btnErrReload">刷新</button>
+        </header>
+        <div class="pad" id="usErrKinds"></div>
+        <div class="tbl-wrap">
+          <table class="acc zebra err-tbl">
+            <thead><tr>
+              <th scope="col" class="mark" aria-hidden="true"></th>
+              <th scope="col" class="num">次数</th>
+              <th scope="col" class="num">占比</th>
+              <th scope="col">类型</th>
+              <th scope="col">错误模板</th>
+              <th scope="col">涉及模型</th>
+              <th scope="col">最近出现</th>
+              <th scope="col">最近请求</th>
+            </tr></thead>
+            <tbody id="usErrBody"></tbody>
+          </table>
+        </div>
+        <div class="pad hint">错误模板只抹掉 request id / uuid / 长随机串等动态值，保留模型名、错误码与参数区间；点类型标签可筛选，点「复制原文」拿到最近一条完整错误文案，点请求 ID 跳到请求记录定位具体请求。</div>
       </div>
     </section>
 

@@ -15,6 +15,7 @@ import (
 	"github.com/rsfree/xhx2api/internal/pool"
 	"github.com/rsfree/xhx2api/internal/reqlog"
 	"github.com/rsfree/xhx2api/internal/upstream"
+	"github.com/rsfree/xhx2api/internal/usage"
 )
 
 // TestMergeExistingKeepsRefresh 守卫「覆盖导入不降级」。
@@ -385,5 +386,69 @@ func TestModelsRefreshReportsDiff(t *testing.T) {
 	}
 	if len(removed) != 1 || removed[0] != "model-a" {
 		t.Fatalf("removed = %v", removed)
+	}
+}
+
+// TestErrorsEndpointReturnsTopErrors 守面板「错误分布」接口：按归一化模板合并、
+// 返回 by_kind/by_status 与高频 top，前端据此渲染错误看板。
+func TestErrorsEndpointReturnsTopErrors(t *testing.T) {
+	rl := reqlog.New(reqlog.Config{RingSize: 8})
+	for i := range []int{0, 1} {
+		rl.Begin()
+		rl.Record(reqlog.Event{
+			ID: "req_" + string(rune('1'+i)), Model: "sn-kimi-k3-1-pro", Status: 400, ErrorKind: "client",
+			Error: `upstream client (http 400): {"error":{"message":"Parameter 'top_p' is immutable for kimi_k3 and must be 0.95 (thinking mode). Got 1.0. (request id: 2026121607422693235084926248298tHk5fkI` +
+				string(rune('A'+i)) + `) (request_id: chatcmpl-e461d887d2b8414cafb0874e47b81d4` + string(rune('0'+i)) + `)"}}`,
+		})
+	}
+	p := New(Config{RequestLog: rl})
+	rec := httptest.NewRecorder()
+	p.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/panel/api/errors?top=10", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("HTTP %d: %s", rec.Code, rec.Body.String())
+	}
+	var got reqlog.ErrorSnapshot
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.TotalFailures != 2 || got.Distinct != 1 || len(got.Top) != 1 {
+		t.Fatalf("错误分布 = %+v", got)
+	}
+	top := got.Top[0]
+	if top.Count != 2 || top.Kind != "client" || top.LastRequestID != "req_2" {
+		t.Fatalf("top = %+v", top)
+	}
+	if len(top.Models) != 1 || top.Models[0].Model != "sn-kimi-k3-1-pro" || top.Models[0].Count != 2 {
+		t.Fatalf("top.models = %+v", top.Models)
+	}
+	if got.ByKind["client"] != 2 || got.ByStatus[400] != 2 {
+		t.Fatalf("by_kind/by_status = %+v / %+v", got.ByKind, got.ByStatus)
+	}
+
+	// 无 RequestLog 时也要返回可渲染的空结构，不能是 null。
+	empty := New(Config{})
+	rec = httptest.NewRecorder()
+	empty.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/panel/api/errors", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"top":[]`) {
+		t.Fatalf("空错误看板响应异常: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+// TestUsageEndpointIncludesModels 守面板用量接口带按模型聚合与缓存命中。
+func TestUsageEndpointIncludesModels(t *testing.T) {
+	u := usage.New("")
+	u.Record(usage.Event{Model: "m-a", Prompt: 100, Completion: 10, Total: 110, CacheHitTokens: 80, CacheMissTokens: 20})
+	p := New(Config{Usage: u})
+	rec := httptest.NewRecorder()
+	p.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/panel/api/usage", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("HTTP %d: %s", rec.Code, rec.Body.String())
+	}
+	var got usage.Snapshot
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Models) != 1 || got.Models[0].Model != "m-a" || got.Models[0].CacheHitRate != 80 || got.Models[0].Total != 110 {
+		t.Fatalf("models = %+v", got.Models)
 	}
 }

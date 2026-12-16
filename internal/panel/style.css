@@ -552,3 +552,14 @@ input:focus, select:focus, textarea:focus { box-shadow: 0 0 0 3px var(--accent-s
   .topbar { -webkit-backdrop-filter: none; backdrop-filter: none; background: var(--surface); }
   .veil { -webkit-backdrop-filter: none; backdrop-filter: none; }
 }
+
+/* ══ 错误分布：用量页高频错误看板 ═══════════════════════════════════ */
+.err-kinds { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.err-kinds .chips .chip { padding: 3px 10px; font-size: 12px; }
+.err-kinds .chips .chip .n { font-family: var(--mono); font-weight: 600; margin-left: 4px; }
+.acc.err-tbl { min-width: 1020px; }
+.acc.err-tbl .err-cell { min-width: 300px; max-width: 640px; }
+.err-tpl { font-size: 12px; line-height: 1.5; white-space: normal; word-break: break-word; overflow-wrap: anywhere; color: var(--ink-2); }
+.err-cell button { margin-top: 5px; }
+.err-models .tag { margin: 2px 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+.err-req { font-family: var(--mono); font-size: 11px; max-width: 190px; overflow: hidden; text-overflow: ellipsis; }
