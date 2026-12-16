@@ -748,3 +748,31 @@ func TestV2BudgetConfigDefaultsAndZero(t *testing.T) {
 	}
 }
 
+// TestDailyClaimMinIntervalDefaults 守验证码铸造最小间隔：缺省/0 回落默认 20 秒，
+// 显式值原样保留，超过上限（600 秒）被校验拒绝。
+func TestDailyClaimMinIntervalDefaults(t *testing.T) {
+	c, err := ParseConfig([]byte(`{"listen":"127.0.0.1:1"}`))
+	if err != nil {
+		t.Fatalf("解析失败: %v", err)
+	}
+	if c.Schedule.DailyClaimMinInterval != 20 {
+		t.Fatalf("默认最小间隔应为 20 秒，得到 %d", c.Schedule.DailyClaimMinInterval)
+	}
+	c, err = ParseConfig([]byte(`{"listen":"127.0.0.1:1","schedule":{"daily_claim_min_interval":0}}`))
+	if err != nil {
+		t.Fatalf("解析失败: %v", err)
+	}
+	if c.Schedule.DailyClaimMinInterval != 20 {
+		t.Fatalf("显式 0 应回落默认 20，得到 %d", c.Schedule.DailyClaimMinInterval)
+	}
+	c, err = ParseConfig([]byte(`{"listen":"127.0.0.1:1","schedule":{"daily_claim_min_interval":35}}`))
+	if err != nil {
+		t.Fatalf("解析失败: %v", err)
+	}
+	if c.Schedule.DailyClaimMinInterval != 35 {
+		t.Fatalf("显式 35 应保留，得到 %d", c.Schedule.DailyClaimMinInterval)
+	}
+	if _, err := ParseConfig([]byte(`{"listen":"127.0.0.1:1","schedule":{"daily_claim_min_interval":601}}`)); err == nil {
+		t.Fatal("超过 600 秒应被校验拒绝")
+	}
+}

@@ -754,7 +754,10 @@ func (p *Panel) claimWelcome(account *auth.Auth) {
 	}
 	if p.cfg.Scheduler != nil {
 		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+			// 验证码铸造全局串行且有最小间隔（mintCaptchaPaced）：批量导入时这里
+			// 可能排在其他账号后面，2 分钟只够浏览器本身，给足排队时间。超时也
+			// 只是这一轮不领，调度器每小时会补。
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 			defer cancel()
 			out := p.cfg.Scheduler.ClaimDailyFor(ctx, account)
 			switch out.Status {

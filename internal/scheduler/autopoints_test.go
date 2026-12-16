@@ -202,7 +202,9 @@ func TestPointsAutoDailyRetriesAfterFailure(t *testing.T) {
 	if second.OK != 1 || second.Failed != 0 {
 		t.Fatalf("次轮应自动重试成功: %+v", second)
 	}
-	if mintCalls.Load() != 2 || prepareCalls.Load() != 2 {
+	// 首轮在铸造验证码阶段就失败了（先取票、后 prepare），所以 prepare 只会在
+	// 次轮成功铸票后调用一次；验证码铸造则共两次。
+	if mintCalls.Load() != 2 || prepareCalls.Load() != 1 {
 		t.Fatalf("应重试一轮: mint=%d prepare=%d", mintCalls.Load(), prepareCalls.Load())
 	}
 }

@@ -123,6 +123,26 @@ func IsCaptchaInvalid(err error) bool {
 		strings.Contains(s, "captcha_verify_error")
 }
 
+// IsClaimTokenInvalid 判断错误是否为「领取令牌失效」。
+//
+// claim_token 是 prepare 发的、有时效的一次性令牌；如果拿着它去排队等浏览器
+// 铸造验证码，轮到提交时可能已过期（2026-12-16 线上实测 claim_token_invalid）。
+// 这类错误重新 prepare 换新 token 再提交即可，不是账号或上游故障。
+func IsClaimTokenInvalid(err error) bool {
+	if err == nil {
+		return false
+	}
+	s := err.Error()
+	return strings.Contains(s, "claim_token_invalid") || strings.Contains(s, "领取凭证无效") ||
+		strings.Contains(s, "领取凭证已过期")
+}
+
+// IsRetryableDailyClaimError 判断每日领取失败是否值得换一套票据/令牌重试：
+// 验证码票据被拒，或 claim_token 在等待期间过期。
+func IsRetryableDailyClaimError(err error) bool {
+	return IsCaptchaInvalid(err) || IsClaimTokenInvalid(err)
+}
+
 // webCall 发一个 Web JSON 请求并解信封（code / biz_code / data）。
 //
 // 与 payloadOf 的区别：错误文案里带上 details。上游把真正的原因写在 details

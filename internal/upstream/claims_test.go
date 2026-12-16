@@ -3,6 +3,7 @@ package upstream
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -81,6 +82,33 @@ func TestDailyClaimEndpoints(t *testing.T) {
 	// 无效票据必须原样报错，方便调度器识别并重试。
 	if _, err := c.DailyClaimSubmit(ctx, a, token, "bad-ticket"); err == nil || !IsCaptchaInvalid(err) {
 		t.Fatalf("坏票据应命中 IsCaptchaInvalid，实得 err=%v", err)
+	}
+}
+
+// 领取令牌过期（claim_token_invalid）必须能被识别为可重试，否则调度器会把它
+// 当成当天最终失败、白白浪费一次重试额度。
+func TestDailyClaimRetryableErrors(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"captcha_invalid", errors.New(`upstream client (http 400): 小浣熊 领取每日积分失败（HTTP 400）: captcha_invalid：验证失败，请重新验证`), true},
+		{"claim_token_invalid", errors.New(`upstream client (http 400): 小浣熊 领取每日积分失败（HTTP 400）: claim_token_invalid：领取凭证无效或已过期，请重新领取`), true},
+		{"plain_text", errors.New("领取凭证已过期"), true},
+		{"other", errors.New("upstream server (http 502)"), false},
+		{"nil", nil, false},
+	}
+	for _, tc := range cases {
+		if got := IsRetryableDailyClaimError(tc.err); got != tc.want {
+			t.Errorf("%s: IsRetryableDailyClaimError=%v want %v", tc.name, got, tc.want)
+		}
+	}
+	if IsClaimTokenInvalid(cases[0].err) {
+		t.Error("captcha_invalid 不应被认成 claim_token_invalid")
+	}
+	if !IsClaimTokenInvalid(cases[1].err) {
+		t.Error("claim_token_invalid 应命中 IsClaimTokenInvalid")
 	}
 }
 

@@ -159,6 +159,10 @@ type Config struct {
 		DailyClaimEnabled bool `json:"daily_claim_enabled"`
 		// BrowserPath 无头浏览器可执行文件路径（空 = 自动查找 chromium / chrome）。
 		BrowserPath string `json:"browser_path"`
+		// DailyClaimMinInterval 两次浏览器铸造验证码之间的最小间隔（秒，默认 20）。
+		// 同一出口短时间连续铸造会触发阿里云验证码风控（滑块不弹 / 票据判无效），
+		// 全局串行且留间隔；<=0 视为未配置回落默认。
+		DailyClaimMinInterval int `json:"daily_claim_min_interval"`
 		// WinterCheckinEnabled 开启冬季打卡挑战自动跑（每日案例）。
 		WinterCheckinEnabled bool `json:"winter_checkin_enabled"`
 		// WinterCheckinHours 冬季打卡检查小时（逗号分隔；默认 9,15）。
@@ -441,6 +445,7 @@ func defaults() *Config {
 	c.Schedule.NewAccountGraceDays = 3
 	c.Schedule.Concurrency = 2
 	c.Schedule.DailyClaimEnabled = true
+	c.Schedule.DailyClaimMinInterval = 20
 	c.Schedule.WinterCheckinEnabled = true
 	c.Schedule.WinterCheckinHours = []int{9, 15}
 	c.Schedule.TokenRenewEnabled = true
@@ -780,6 +785,9 @@ func applyDefaults(c *Config) {
 	if len(c.Schedule.WinterCheckinHours) == 0 {
 		c.Schedule.WinterCheckinHours = d.Schedule.WinterCheckinHours
 	}
+	if c.Schedule.DailyClaimMinInterval <= 0 {
+		c.Schedule.DailyClaimMinInterval = d.Schedule.DailyClaimMinInterval
+	}
 	if c.Schedule.TokenRenewDays <= 0 {
 		c.Schedule.TokenRenewDays = d.Schedule.TokenRenewDays
 	}
@@ -871,6 +879,9 @@ func (c *Config) validate() error {
 	}
 	if c.Schedule.TokenRenewDays < 1 || c.Schedule.TokenRenewDays > 29 {
 		return fmt.Errorf("schedule.token_renew_days 必须在 1-29 之间（当前 %d）", c.Schedule.TokenRenewDays)
+	}
+	if c.Schedule.DailyClaimMinInterval > 600 {
+		return fmt.Errorf("schedule.daily_claim_min_interval 不能超过 600 秒（当前 %d）", c.Schedule.DailyClaimMinInterval)
 	}
 	if c.Prompt.Mode != "" && c.Prompt.Mode != "passthrough" && c.Prompt.Mode != "custom" {
 		return fmt.Errorf("prompt.mode 只能是 passthrough 或 custom（当前 %q）", c.Prompt.Mode)

@@ -1852,6 +1852,7 @@ const CONFIG_SCHEMA = [
     { path: 'schedule.checkin_hours', label: '签到小时', type: 'list', hint: '逗号分隔，如 9' },
     { path: 'schedule.winter_checkin_hours', label: '冬季打卡小时', type: 'list', hint: '逗号分隔，默认 9,15（失败了下午还能补一次）' },
     { path: 'schedule.browser_path', label: '无头浏览器路径', hint: '每日领积分过验证码用；留空自动查找 chromium / Chrome' },
+    { path: 'schedule.daily_claim_min_interval', label: '验证码铸造最小间隔（秒）', type: 'number', hint: '两次浏览器过滑块之间至少间隔多久（默认 20）；同一出口连续铸造会被阿里云验证码风控（滑块不弹 / 票据无效）' },
     { path: 'schedule.keepalive_hours', label: '保活小时', type: 'list', hint: '默认 0-23 每小时检查一次；间隔必须小于 6h 续期窗口，收窄会漏号' },
     { path: 'schedule.concurrency', label: '任务并发', type: 'number' },
     { path: 'schedule.balance_refresh_minutes', label: '刷余额间隔（分钟）', type: 'number' },

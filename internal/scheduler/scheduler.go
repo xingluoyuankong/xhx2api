@@ -44,6 +44,38 @@ var mintCaptchaParam = func(ctx context.Context, browserPath string) (string, er
 	})
 }
 
+// mintCaptchaPaced 在全局节流闸门下铸造验证码：同一时刻只有一个浏览器实例，
+// 且两次铸造之间至少间隔 DailyClaimMinInterval 秒。
+//
+// 为什么要节流：同一出口 IP 短时间连续向阿里云验证码 2.0 要票（批量导入 /
+// 批量补领会一窝蜂开浏览器），风控会让 SDK 不再弹滑块或判票据无效；全局串行
+// + 间隔把整轮领取摊平到后台，也不让多个 Chrome 同时抢网关的 CPU / 内存。
+//
+// 失败也推进 lastMint：验证码侧异常时靠间隔自然退避，而不是空转重试打得更密。
+func (s *Scheduler) mintCaptchaPaced(ctx context.Context) (string, error) {
+	select {
+	case s.mintSlot <- struct{}{}:
+		defer func() { <-s.mintSlot }()
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+	cfg := s.Config()
+	if interval := time.Duration(cfg.DailyClaimMinInterval) * time.Second; interval > 0 && !s.lastMint.IsZero() {
+		if wait := interval - time.Since(s.lastMint); wait > 0 {
+			timer := time.NewTimer(wait)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return "", ctx.Err()
+			case <-timer.C:
+			}
+		}
+	}
+	param, err := mintCaptchaParam(ctx, cfg.BrowserPath)
+	s.lastMint = time.Now()
+	return param, err
+}
+
 // Config 是调度参数（面板可热改）。
 type Config struct {
 	CheckinHours     []int
@@ -71,6 +103,10 @@ type Config struct {
 	DailyClaimEnabled bool
 	// BrowserPath 无头浏览器路径（空 = 自动查找 chromium / chrome）。
 	BrowserPath string
+	// DailyClaimMinInterval 两次浏览器铸造验证码之间的最小间隔（秒）。
+	// 同一出口 IP 短时间连续铸造会触发阿里云验证码风控（滑块不弹 / 票据判无效），
+	// 所以全局串行且留间隔；0 = 不等待（测试 / 关闭节流）。
+	DailyClaimMinInterval int
 	// WinterCheckinEnabled 开启「冬季打卡挑战自动跑」（当天案例 + 登记 turn + 结算）。
 	WinterCheckinEnabled bool
 	// WinterCheckinHours 打卡检查小时（默认 9 / 15 两档，失败了下午还能补一次）。
@@ -101,6 +137,12 @@ type Scheduler struct {
 	welcomeSettled map[string]bool
 	dailyProgress  map[string]*dailyClaimProgress
 	claimBusy      map[string]bool
+
+	// mintSlot 是验证码铸造的全局单飞 + 节流闸门（容量 1）。用 channel 而不是
+	// mutex：排队等待时能响应 ctx 取消，关停/超时不会卡死在 Lock 上。
+	// lastMint 只由持有 mintSlot 的一方读写。
+	mintSlot chan struct{}
+	lastMint time.Time
 
 	// 最近一次执行结果（面板展示）。
 	resultMu sync.RWMutex
@@ -133,6 +175,7 @@ func New(p *pool.Pool, up *upstream.Client, cfg Config) *Scheduler {
 		welcomeSettled: map[string]bool{},
 		dailyProgress:  map[string]*dailyClaimProgress{},
 		claimBusy:      map[string]bool{},
+		mintSlot:       make(chan struct{}, 1),
 		results:        map[string]JobResult{},
 		renewBusy:      map[string]bool{},
 		renewNext:      map[string]time.Time{},
@@ -160,6 +203,9 @@ func normalize(cfg Config) Config {
 	}
 	if cfg.TokenRenewDays > maxTokenRenewDays {
 		cfg.TokenRenewDays = maxTokenRenewDays
+	}
+	if cfg.DailyClaimMinInterval < 0 {
+		cfg.DailyClaimMinInterval = 0
 	}
 	return cfg
 }
@@ -409,8 +455,12 @@ func (s *Scheduler) CheckinAccount(ctx context.Context, a *auth.Auth) CheckinOut
 	return out
 }
 
-// tryDailyClaim 走新版「每日 300 手动领取」的网关自动代领：setting_info → prepare → 无头浏览器
-// 过阿里云滑块验证码 → daily-claim。
+// tryDailyClaim 走新版「每日 300 手动领取」的网关自动代领：setting_info → 无头浏览器
+// 过阿里云滑块验证码 → prepare → daily-claim（立即提交）。
+//
+// 顺序必须是「先取票、再申请 claim_token、马上提交」：claim_token 有时效，而
+// 浏览器铸造验证码要排队（全局串行 + 间隔），先 prepare 再等浏览器会让 token
+// 在排队期间过期（2026-12-16 线上实测 claim_token_invalid）。
 //
 // 返回 done=true 表示已经得出结论（成功或失败），调用方直接采用；
 // done=false 表示上游没有这套接口 / 没开启，调用方退回旧的流水+设备判定口径。
@@ -446,22 +496,22 @@ func (s *Scheduler) tryDailyClaim(ctx context.Context, a *auth.Auth) (CheckinOut
 		return out, false
 	}
 
-	// claimable：prepare → 过验证码 → 提交。验证码票据被拒时换一张重试一次。
+	// claimable：过验证码 → prepare → 立刻提交。票据被拒或 token 过期时换一套重试一次。
 	const maxAttempts = 2
 	var lastErr error
 	var lastPoints int64
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		param, cerr := s.mintCaptchaPaced(ctx)
+		if cerr != nil {
+			lastErr = fmt.Errorf("验证码失败：%w", cerr)
+			break
+		}
 		token, points, perr := s.up.DailyClaimPrepare(ctx, a)
 		if perr != nil {
 			lastErr = fmt.Errorf("申请领取失败：%w", perr)
 			break
 		}
 		lastPoints = points
-		param, cerr := mintCaptchaParam(ctx, s.Config().BrowserPath)
-		if cerr != nil {
-			lastErr = fmt.Errorf("验证码失败：%w", cerr)
-			break
-		}
 		status, serr := s.up.DailyClaimSubmit(ctx, a, token, param)
 		if serr == nil && (status == "claimed" || status == "success" || status == "ok") {
 			a.MarkCheckedIn()
@@ -476,7 +526,7 @@ func (s *Scheduler) tryDailyClaim(ctx context.Context, a *auth.Auth) (CheckinOut
 		}
 		if serr != nil {
 			lastErr = serr
-			if upstream.IsCaptchaInvalid(serr) && attempt < maxAttempts {
+			if upstream.IsRetryableDailyClaimError(serr) && attempt < maxAttempts {
 				continue
 			}
 			break
@@ -681,6 +731,13 @@ func (s *Scheduler) pointsAutoAll(ctx context.Context) JobResult {
 	if workers <= 0 {
 		workers = 1
 	}
+	// 每日领取的验证码铸造是全局串行 + 带最小间隔的（mintCaptchaPaced），排在
+	// 队列后面的账号要把整轮排队时间算进单号预算，否则会被固定的 4 分钟超时误杀，
+	// 还平白消耗当天的失败次数。预算只是上限，每个具体步骤各自还有超时。
+	itemBudget := 4 * time.Minute
+	if cfg.DailyClaimEnabled {
+		itemBudget += time.Duration(len(uids)) * (time.Duration(cfg.DailyClaimMinInterval)*time.Second + 2*time.Minute)
+	}
 	run := make(chan string, len(uids))
 	for _, uid := range uids {
 		run <- uid
@@ -710,8 +767,7 @@ func (s *Scheduler) pointsAutoAll(ctx context.Context) JobResult {
 				if a == nil {
 					continue
 				}
-				// 单号设上限：浏览器铸造验证码 90s × 最多 2 次，别让异常号卡住整轮。
-				itemCtx, cancel := context.WithTimeout(ctx, 4*time.Minute)
+				itemCtx, cancel := context.WithTimeout(ctx, itemBudget)
 				desktop, mobile, werr := s.ensureWelcomeGrants(itemCtx, a)
 				out, dailyDone := s.ensureDailyClaimToday(itemCtx, a)
 				cancel()

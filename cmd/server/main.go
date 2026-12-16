@@ -190,12 +190,13 @@ func main() {
 		BalanceRefreshMinutes: cfg.Schedule.BalanceRefreshMinutes,
 		IncludeDisabled:       cfg.Schedule.IncludeDisabledInTasks,
 		NewAccountGraceDays:   cfg.Schedule.NewAccountGraceDays, Concurrency: cfg.Schedule.Concurrency,
-		DailyClaimEnabled:    cfg.Schedule.DailyClaimEnabled,
-		BrowserPath:          cfg.Schedule.BrowserPath,
-		WinterCheckinEnabled: cfg.Schedule.WinterCheckinEnabled,
-		WinterCheckinHours:   cfg.Schedule.WinterCheckinHours,
-		TokenRenewEnabled:    cfg.Schedule.TokenRenewEnabled,
-		TokenRenewDays:       cfg.Schedule.TokenRenewDays,
+		DailyClaimEnabled:     cfg.Schedule.DailyClaimEnabled,
+		BrowserPath:           cfg.Schedule.BrowserPath,
+		DailyClaimMinInterval: cfg.Schedule.DailyClaimMinInterval,
+		WinterCheckinEnabled:  cfg.Schedule.WinterCheckinEnabled,
+		WinterCheckinHours:    cfg.Schedule.WinterCheckinHours,
+		TokenRenewEnabled:     cfg.Schedule.TokenRenewEnabled,
+		TokenRenewDays:        cfg.Schedule.TokenRenewDays,
 	})
 
 	// 面板。
@@ -449,6 +450,7 @@ func applyHotConfig(c *Config, live *livecfg.Holder, p *pool.Pool, up *upstream.
 			}
 			sc.DailyClaimEnabled = c.Schedule.DailyClaimEnabled
 			sc.BrowserPath = c.Schedule.BrowserPath
+			sc.DailyClaimMinInterval = c.Schedule.DailyClaimMinInterval
 			sc.WinterCheckinEnabled = c.Schedule.WinterCheckinEnabled
 			if len(c.Schedule.WinterCheckinHours) > 0 {
 				sc.WinterCheckinHours = c.Schedule.WinterCheckinHours
