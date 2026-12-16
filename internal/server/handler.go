@@ -131,8 +131,9 @@ type Config struct {
 	//
 	// 未导出 = 配置与外部包都触达不到；生产永远 nil，走 images_fetch.go 的守卫。
 	imageFetchTransport http.RoundTripper
-	// MinOutputTokens 出站 max_tokens 下限（0 = 不抬升；默认 1024）。
+	// MinOutputTokens 是启动时的出站 max_tokens 下限（0 = 不抬升；默认 2048）。
 	// 思考 token 算在 max_tokens 里，客户端给 16/512 会被思考吃光、正文回空。
+	// 运行期以 livecfg.Snapshot.MinOutputTokens 为准（面板保存即热生效）。
 	MinOutputTokens int
 }
 
@@ -958,7 +959,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	if mi, ok := h.cfg.Upstream.ResolveModel(model); ok && mi.ThinkingSupported {
 		thinkingMax = mi.ThinkingMaxLevel
 	}
-	body, err = prepareChatBody(body, payload, repeated, model, h.cfg.MinOutputTokens, thinkingMax,
+	body, err = prepareChatBody(body, payload, repeated, model, h.minOutputTokens(), thinkingMax,
 		prompt.Options{Mode: h.promptMode(), Text: h.promptText()})
 	if err != nil {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", "rewrite model: "+err.Error())
@@ -1573,6 +1574,24 @@ func (h *Handler) promptText() string {
 		}
 	}
 	return h.cfg.PromptText
+}
+
+// minOutputTokens 取出站 max_tokens 下限（0 = 不抬升）。
+//
+// 热配置里的原始值：正数直接当限，负数 = 不抬升，0 = 未设置回落静态配置
+// （NewHandler 已把静态值规整成 0 或正数）。以前只有静态配置一条路，面板改
+// server.min_output_tokens 保存后不生效也不提示重启，线上被当成「max_tokens
+// 坏了」（2026-12-16）。
+func (h *Handler) minOutputTokens() int {
+	if h.cfg.Live != nil {
+		if v := h.cfg.Live.Load().MinOutputTokens; v != 0 {
+			if v < 0 {
+				return 0
+			}
+			return v
+		}
+	}
+	return h.cfg.MinOutputTokens
 }
 
 // egressIPOf 返回账号当前的出口 IP（只读、不探测）。

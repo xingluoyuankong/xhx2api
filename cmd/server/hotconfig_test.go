@@ -67,6 +67,24 @@ func TestApplyHotConfigPushesSchedule(t *testing.T) {
 	}
 }
 
+// 保存配置后必须把 server.min_output_tokens 推进 live 快照。
+//
+// 2026-12-16 线上「max_tokens 不生效」：applyHotConfig 没同步这项，面板把下限
+// 改成 -1 保存成功，运行中的 handler 仍按启动时的 2048 抬升。
+func TestApplyHotConfigPushesMinOutputTokens(t *testing.T) {
+	live := livecfg.New(livecfg.Snapshot{})
+	p := pool.New(pool.Config{})
+	up := upstream.New()
+
+	c := &Config{}
+	c.Server.MinOutputTokens = -1
+	applyHotConfig(c, live, p, up, usage.New(""), reqlog.New(reqlog.Config{}), nil)
+
+	if got := live.Load().MinOutputTokens; got != -1 {
+		t.Fatalf("live.MinOutputTokens = %d, want -1", got)
+	}
+}
+
 // 清空小时列表不能把用户刚删的设置又补回默认值。
 func TestApplyHotConfigKeepsHoursWhenCleared(t *testing.T) {
 	live := livecfg.New(livecfg.Snapshot{})

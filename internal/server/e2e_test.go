@@ -3929,6 +3929,66 @@ func TestChatLiftsNonPositiveMaxTokens(t *testing.T) {
 	}
 }
 
+// TestMinOutputTokensHotReload 守「面板改 server.min_output_tokens 保存即生效」。
+//
+// 2026-12-16 排查「max_tokens 不生效」：线上把下限设成 -1 后请求仍被抬到 2048——
+// 这项只在装配期注入 handler，applyHotConfig 从未同步，也不在 restart_required
+// 清单里，面板提示保存成功却什么都不变。改成读 livecfg 快照后，保存后下一个请求
+// 就用新值；负数 = 不抬升，正数 = 新下限。
+func TestMinOutputTokensHotReload(t *testing.T) {
+	var mu sync.Mutex
+	var got []float64
+	env := setupEnv(t, func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var obj map[string]any
+		_ = json.Unmarshal(raw, &obj)
+		if v, ok := obj["max_tokens"].(float64); ok {
+			mu.Lock()
+			got = append(got, v)
+			mu.Unlock()
+		}
+		sseChat("raccoon-8c4485", "ok")(w, r)
+	}, "1001")
+
+	send := func() float64 {
+		mu.Lock()
+		n := len(got)
+		mu.Unlock()
+		resp := env.post(t, "/v1/chat/completions", map[string]any{
+			"model": "raccoon-8c4485", "max_tokens": 16, "stream": true,
+			"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+		})
+		if resp.StatusCode != 200 {
+			t.Fatalf("HTTP %d", resp.StatusCode)
+		}
+		_ = readSSE(t, resp)
+		mu.Lock()
+		defer mu.Unlock()
+		if len(got) != n+1 {
+			t.Fatalf("上游应再收到 1 次请求，实际 %d -> %d", n, len(got))
+		}
+		return got[len(got)-1]
+	}
+
+	if v := send(); v != 2048 {
+		t.Fatalf("默认下限应把 16 抬到 2048，实得 %v", v)
+	}
+	// 模拟面板保存 min_output_tokens=-1（不抬升）：不重建 handler、不重启。
+	snap := env.handler.cfg.Live.Load()
+	snap.MinOutputTokens = -1
+	env.handler.cfg.Live.Store(snap)
+	if v := send(); v != 16 {
+		t.Fatalf("下限设为 -1 后应原样发 16，实得 %v", v)
+	}
+	// 改成 512：抬到 512。
+	snap = env.handler.cfg.Live.Load()
+	snap.MinOutputTokens = 512
+	env.handler.cfg.Live.Store(snap)
+	if v := send(); v != 512 {
+		t.Fatalf("下限 512 时应抬到 512，实得 %v", v)
+	}
+}
+
 // TestClientErrorNotCountedAgainstAccount 守账号口径：client/none 不进账号统计。
 //
 // 否则下游传错一次参数，账号页成功率就掉一截，连着几次还会触发降权

@@ -178,6 +178,7 @@ func main() {
 		Aliases:          livecfg.MergeAliases(cfg.Aliases, cfg.Models.Redirect),
 		DefaultModel:     cfg.DefaultModel,
 		ImageAliases:     cfg.Images.Aliases,
+		MinOutputTokens:  cfg.Server.MinOutputTokens,
 	})
 
 	// 调度器（只依赖池与上游，先建好再交给面板）。
@@ -396,7 +397,8 @@ func applyHotConfig(c *Config, live *livecfg.Holder, p *pool.Pool, up *upstream.
 		RecordClientInfo: c.Logging.RequestClientInfo,
 		PromptMode:       prompt.Normalize(c.Prompt.Mode), PromptText: text,
 		Aliases: livecfg.MergeAliases(c.Aliases, c.Models.Redirect), DefaultModel: c.DefaultModel,
-		ImageAliases: c.Images.Aliases,
+		ImageAliases:    c.Images.Aliases,
+		MinOutputTokens: c.Server.MinOutputTokens,
 	})
 	strategy, err := pool.ParseStrategy(c.Pool.Strategy)
 	if err != nil {

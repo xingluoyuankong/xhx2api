@@ -37,6 +37,13 @@ type Snapshot struct {
 	// 放进快照的理由同上：面板改 images.aliases 后应该立刻反映在 /v1/models
 	// 与对话接口的指路文案里，不该逼用户重启。
 	ImageAliases []string
+	// MinOutputTokens 是出站 max_tokens 下限（server.min_output_tokens 的原始值）：
+	// 正数 = 抬到该值；负数 = 不抬升；0 = 未设置，回落 Handler 启动时的静态配置。
+	//
+	// 这项原本只在装配期注入 Handler，面板改完保存成功却不生效（也不在
+	// restart_required 里，连「要重启」都不提示）——用户以为 max_tokens
+	// 不生效（2026-12-16 线上排查踩到）。放进快照后下一个请求就用新值。
+	MinOutputTokens int
 }
 
 // Holder 是原子快照容器。
