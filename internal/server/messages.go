@@ -126,7 +126,12 @@ func messagesToChat(src []byte) ([]byte, error) {
 		messages = append([]any{map[string]any{"role": "system", "content": system}}, messages...)
 	}
 	out["messages"] = messages
-	if v, ok := in["max_tokens"]; ok {
+	// max_tokens 是 Anthropic 的标准字段；max_completion_tokens 是 OpenAI 新
+	// 客户端的写法（上游同样认，实测两者等价、mct 优先）。标准字段缺席时
+	// 也兼容它，统一折成出站 max_tokens，三入口一致。
+	if v, ok := in["max_tokens"]; ok && v != nil {
+		out["max_tokens"] = v
+	} else if v, ok := in["max_completion_tokens"]; ok && v != nil {
 		out["max_tokens"] = v
 	}
 	if v, ok := in["temperature"]; ok {

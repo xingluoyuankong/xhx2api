@@ -63,7 +63,12 @@ func responsesToChat(src []byte) ([]byte, error) {
 	}
 	messages = append(messages, responsesInput(in["input"])...)
 	out["messages"] = messages
-	if v, ok := in["max_output_tokens"]; ok {
+	// Responses 的标准字段是 max_output_tokens；有些 OpenAI 新客户端沿用
+	// chat 的 max_completion_tokens（上游同样认）。标准字段缺席时兼容它，
+	// 统一折成出站 max_tokens，三入口一致。
+	if v, ok := in["max_output_tokens"]; ok && v != nil {
+		out["max_tokens"] = v
+	} else if v, ok := in["max_completion_tokens"]; ok && v != nil {
 		out["max_tokens"] = v
 	}
 	if v, ok := in["temperature"]; ok {

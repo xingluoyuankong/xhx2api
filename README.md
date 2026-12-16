@@ -795,6 +795,11 @@ go run ./cmd/livecheck -base ... -key ... -all-models
   `default_level` 决定）。只有上游一帧都不吐（连 `finish_reason` 都没有）且
   额度 < 2048 时，才按 `reasoning_exhausted` 回 400——不罚号、不换号。
   旧配置 `server.min_output_tokens` 已废弃（启动忽略、保存抹掉）。
+- **`max_completion_tokens` 同样生效**（OpenAI 新客户端字段）：实测上游 chat
+  接口认 `max_tokens` 与 `max_completion_tokens` 且两者等价（同时出现时
+  `max_completion_tokens` 优先）。chat 入口原样透传；`/v1/messages`、
+  `/v1/responses` 的标准字段缺席时把 `max_completion_tokens` 折成出站
+  `max_tokens`，标准字段存在时仍以标准字段为准。
 - **错误体不带上游原文**：上游 4xx/5xx 的 message 可能含账号、内部域名、请求 ID，
   公开响应只给固定文案 + 标准 `code`；原文写进网关日志与面板「请求」明细的
   error 字段，排障照旧。上游账号登录态失效对外是 **503**（`account_session_expired`），

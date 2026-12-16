@@ -4706,6 +4706,95 @@ func TestSmallMaxTokensResponseMatchesRequest(t *testing.T) {
 	}
 }
 
+// TestMaxCompletionTokensTakesEffectAcrossEntrypoints 守「max_completion_tokens
+// 也生效」：OpenAI 新客户端用 max_completion_tokens 而不是 max_tokens。
+//   - chat 入口：原样透传（上游实测两种字段等价、同时出现时 mct 优先）；
+//   - messages / responses 入口：标准字段缺席时把 max_completion_tokens 折成
+//     出站的 max_tokens，标准字段存在时仍以标准字段为准。
+func TestMaxCompletionTokensTakesEffectAcrossEntrypoints(t *testing.T) {
+	cases := []struct {
+		name    string
+		path    string
+		body    map[string]any
+		want    float64 // 上游收到的 max_tokens 值；0 = 不该出现
+		wantMCT float64 // 上游收到的 max_completion_tokens 值；0 = 不该出现
+	}{
+		{
+			name: "chat 透传 mct",
+			path: "/v1/chat/completions",
+			body: map[string]any{"model": "raccoon-8c4485", "max_completion_tokens": 1,
+				"messages": []any{map[string]any{"role": "user", "content": "hi"}}},
+			wantMCT: 1,
+		},
+		{
+			name: "chat 两种都给时原样透传",
+			path: "/v1/chat/completions",
+			body: map[string]any{"model": "raccoon-8c4485", "max_tokens": 100, "max_completion_tokens": 1,
+				"messages": []any{map[string]any{"role": "user", "content": "hi"}}},
+			want: 100, wantMCT: 1,
+		},
+		{
+			name: "messages 兼容 mct",
+			path: "/v1/messages",
+			body: map[string]any{"model": "raccoon-8c4485", "max_completion_tokens": 1,
+				"messages": []any{map[string]any{"role": "user", "content": "hi"}}},
+			want: 1,
+		},
+		{
+			name: "messages 标准字段优先",
+			path: "/v1/messages",
+			body: map[string]any{"model": "raccoon-8c4485", "max_tokens": 64, "max_completion_tokens": 1,
+				"messages": []any{map[string]any{"role": "user", "content": "hi"}}},
+			want: 64,
+		},
+		{
+			name: "responses 兼容 mct",
+			path: "/v1/responses",
+			body: map[string]any{"model": "raccoon-8c4485", "max_completion_tokens": 1, "input": "hi"},
+			want: 1,
+		},
+		{
+			name: "responses 标准字段优先",
+			path: "/v1/responses",
+			body: map[string]any{"model": "raccoon-8c4485", "max_output_tokens": 32, "max_completion_tokens": 1, "input": "hi"},
+			want: 32,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var mu sync.Mutex
+			var got map[string]any
+			env := setupEnv(t, func(w http.ResponseWriter, r *http.Request) {
+				raw, _ := io.ReadAll(r.Body)
+				r.Body = io.NopCloser(bytes.NewReader(raw))
+				var obj map[string]any
+				_ = json.Unmarshal(raw, &obj)
+				mu.Lock()
+				got = obj
+				mu.Unlock()
+				sseChat("raccoon-8c4485", "ok")(w, r)
+			}, "1001")
+
+			resp := env.post(t, tc.path, tc.body)
+			if resp.StatusCode != 200 {
+				raw, _ := io.ReadAll(resp.Body)
+				t.Fatalf("HTTP %d: %s", resp.StatusCode, raw)
+			}
+			_, _ = io.Copy(io.Discard, resp.Body)
+			mu.Lock()
+			defer mu.Unlock()
+			v, _ := got["max_tokens"].(float64)
+			if v != tc.want {
+				t.Fatalf("出站 max_tokens = %v, want %v（body=%v）", got["max_tokens"], tc.want, got)
+			}
+			mv, _ := got["max_completion_tokens"].(float64)
+			if mv != tc.wantMCT {
+				t.Fatalf("出站 max_completion_tokens = %v, want %v（body=%v）", got["max_completion_tokens"], tc.wantMCT, got)
+			}
+		})
+	}
+}
+
 // TestReasoningOnlyStreamFinishesNormally 守「思考吃光额度不伪造错误」：
 // 上游思考帧之后给 finish_reason=length，网关原样收尾，不能补 error 帧。
 func TestReasoningOnlyStreamFinishesNormally(t *testing.T) {
