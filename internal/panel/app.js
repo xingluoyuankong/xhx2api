@@ -296,7 +296,7 @@ if ($('btn-login')) $('btn-login').onclick = async () => {
 };
 
 /* ── 路由 ─────────────────────────────────────────────────────────── */
-const TITLES = { accounts: '账号池', usage: '用量', points: '积分', models: '模型', config: '配置', logs: '运行日志' };
+const TITLES = { accounts: '账号池', usage: '用量', errors: '错误分布', points: '积分', models: '模型', config: '配置', logs: '运行日志' };
 function go(v) {
   if (!(v in TITLES)) v = 'accounts';
   view = v;
@@ -305,6 +305,7 @@ function go(v) {
   $('ttl').textContent = TITLES[v];
   if (v === 'models') { loadModels(); loadModelRedirects(); }
   if (v === 'usage') loadUsage();
+  if (v === 'errors') loadErrors();
   if (v === 'points') loadPoints();
   if (v === 'config') loadConfig();
   if (v === 'logs') { loadOverview(true, true); loadLogs(); loadRequests(); }
@@ -1474,8 +1475,8 @@ if ($('btnLogPin')) $('btnLogPin').onclick = () => {
 };
 
 /* ── 用量 ─────────────────────────────────────────────────────────── */
-function usKpi(v, k, cls, sub, bar) {
-  return '<div class="kpi ' + (cls || '') + '">' +
+function usKpi(v, k, cls, sub, bar, title) {
+  return '<div class="kpi ' + (cls || '') + '"' + (title ? ' title="' + esc(title) + '"' : '') + '>' +
     '<div class="k">' + esc(k) + '</div>' +
     '<div class="v">' + esc(v) + '</div>' +
     (bar || '') +
@@ -1605,20 +1606,24 @@ if ($('usDimTabs')) $('usDimTabs').addEventListener('click', ev => {
 });
 if ($('usSort')) $('usSort').onchange = () => { usSort = $('usSort').value; renderUsageDim(); };
 if ($('btnUsage')) $('btnUsage').onclick = () => loadUsage();
-if ($('btnUsageReset')) $('btnUsageReset').onclick = async () => {
-  if (!confirm('重置用量统计？历史归档不受影响。')) return;
+async function resetStats() {
+  if (!confirm('重置用量与错误统计？历史归档不受影响。')) return;
   try {
     await api('usage/reset', { method: 'POST' });
-    await loadUsage();
+    if (view === 'usage') await loadUsage();
+    if (view === 'errors') await loadErrors();
     loadOverview(true);
     toast('已重置', 'ok');
   } catch (e) {
     if (!/密钥无效/.test(e.message || '')) toast(e.message, 'err');
   }
-};
-/* ── 错误分布 / 高频错误 ─────────────────────────────────────────── */
+}
+if ($('btnUsageReset')) $('btnUsageReset').onclick = resetStats;
+/* ── 错误分布 / 高频错误（独立「错误分布」页）────────────────────── */
 // 错误聚合来自 reqlog 的进程内累计（与请求指标同口径，Reset 清空），
 // 模板已把 request id / uuid / 长随机串替换成 <id>；这里只做展示与筛选。
+// 页面层级自上而下：概览 KPI → 类型占比条 / 类型筛选 → 高频模板表，
+// 先回答「失败了多少、主要集中在哪类」，再下钻到具体模板与请求。
 function errKindClass(kind) {
   kind = String(kind || '');
   if (/^(server|gateway|internal|timeout|error)$/i.test(kind) || /^(server|gateway)/i.test(kind)) return 'bad';
@@ -1635,29 +1640,94 @@ function errKindLabel(kind) {
     risk_lock: 'risk_lock（风控锁）', busy: 'busy（排队）', network: 'network（网络）',
   }[kind] || kind;
 }
+// KPI 卡的值用中文短名，避免 context_length_exceeded 这类长 kind 撑爆数字字号；
+// 原始 kind 仍保留在副标题与 title 里，方便对照日志。
+function errKindShort(kind) {
+  return {
+    client: '参数/客户端', server: '上游故障', gateway: '网关/超时',
+    session_dead: '登录态', soft_rate: '限流', rate_limit: '限流', not_found: '404',
+    model_missing: '模型下线', content_filter: '内容审核', context_length_exceeded: '超上下文上限',
+    plan_limit: '额度不足', reasoning_exhausted: '预算不足', risk_lock: '风控锁',
+    busy: '排队', network: '网络',
+  }[kind] || kind;
+}
 function renderErrors() {
   const d = errData || {};
   const total = Number(d.total_failures) || 0;
+  const distinct = Number(d.distinct) || 0;
   const byKind = d.by_kind || {};
   const kinds = Object.keys(byKind).map(k => ({ kind: k, count: Number(byKind[k]) || 0 }))
+    .filter(k => k.count > 0)
     .sort((a, b) => (b.count - a.count) || a.kind.localeCompare(b.kind));
-  const chipsEl = $('usErrKinds'), body = $('usErrBody');
+  const byStatus = d.by_status || {};
+  const statusList = Object.keys(byStatus).map(code => ({ code: code, count: Number(byStatus[code]) || 0 }))
+    .filter(s => s.count > 0)
+    .sort((a, b) => (b.count - a.count) || (Number(a.code) - Number(b.code)));
+  const count4 = statusList.filter(s => Number(s.code) < 500).reduce((n, s) => n + s.count, 0);
+  const count5 = statusList.filter(s => Number(s.code) >= 500).reduce((n, s) => n + s.count, 0);
+  const top = d.top || [];
+
+  const statsEl = $('usErrStats');
+  if (statsEl) {
+    const models = new Set();
+    top.forEach(b => (b.models || []).forEach(m => models.add(m.model)));
+    const lead = kinds[0] || null;
+    const leadPct = lead && total ? (lead.count / total * 100).toFixed(1) + '%' : '—';
+    const topShare = top.length && total ? (Number(top[0].count) / total * 100).toFixed(1) + '%' : '—';
+    const leadCls = !lead ? 'c-mute'
+      : errKindClass(lead.kind) === 'bad' ? 'c-bad'
+      : errKindClass(lead.kind) === 'warn' ? 'c-warn' : 'c-mute';
+    statsEl.innerHTML = [
+      usKpi(fmtNum(total), '失败总数', total ? 'c-bad' : 'c-mute',
+        total ? '涉及 ' + models.size + ' 个模型' : '暂无失败请求', '',
+        '自进程启动或上次重置以来的失败请求数'),
+      usKpi(fmtNum(distinct), '错误模板', 'c-mute',
+        distinct ? '最频模板占 ' + topShare : '暂无错误模板', '',
+        '归一化 request id / uuid / 长随机串后合并的模板数'),
+      usKpi(lead ? errKindShort(lead.kind) : '—', '主要错误类型', leadCls,
+        lead ? lead.kind + ' · ' + fmtNum(lead.count) + ' 次 · 占 ' + leadPct : '—', '',
+        lead ? errKindLabel(lead.kind) : ''),
+      usKpi(total ? (count5 / total * 100).toFixed(1) + '%' : '—', '5xx 占比', count5 ? 'c-bad' : 'c-mute',
+        total ? '4xx ' + fmtNum(count4) + ' · 5xx ' + fmtNum(count5) : '—', '',
+        '按对外 HTTP 状态码划分：5xx 为网关或上游故障，4xx 为请求参数 / 账号额度问题'),
+    ].join('');
+  }
+
+  const segEl = $('usErrSeg');
+  if (segEl) {
+    segEl.classList.toggle('has-on', !!errKind);
+    segEl.innerHTML = total && kinds.length ? kinds.map(k => {
+      const pct = (k.count / total * 100).toFixed(1) + '%';
+      const on = errKind === k.kind ? ' on' : '';
+      return '<i class="' + errKindClass(k.kind) + on + '" style="flex:' + k.count + ' 1 0" title="' +
+        esc(errKindLabel(k.kind) + ' · ' + fmtNum(k.count) + ' 次 · ' + pct) + '"></i>';
+    }).join('') : '';
+  }
+
+  const chipsEl = $('usErrKinds');
   if (chipsEl) {
-    if (total && kinds.length) {
-      chipsEl.innerHTML = '<div class="err-kinds"><span class="hint">错误类型分布</span><span class="chips">' +
-        '<button type="button" class="chip' + (errKind === '' ? ' on' : '') + '" data-err-kind="">全部 <span class="n">' + fmtNum(total) + '</span></button>' +
+    chipsEl.innerHTML = total && kinds.length
+      ? '<button type="button" class="chip' + (errKind === '' ? ' on' : '') + '" data-err-kind="">全部 <span class="n">' + fmtNum(total) + '</span></button>' +
         kinds.map(k => {
-          const pct = total ? (k.count / total * 100).toFixed(1) + '%' : '—';
+          const pct = (k.count / total * 100).toFixed(1) + '%';
           const cls = errKind === k.kind ? 'on' : errKindClass(k.kind);
           return '<button type="button" class="chip ' + cls + '" data-err-kind="' + esc(k.kind) +
-            '" title="' + esc(errKindLabel(k.kind)) + ' · ' + pct + ' 的失败">' +
+            '" title="' + esc(errKindLabel(k.kind) + ' · ' + pct + ' 的失败') + '">' +
             esc(k.kind) + ' <span class="n">' + fmtNum(k.count) + '</span></button>';
-        }).join('') + '</span></div>';
-    } else {
-      chipsEl.innerHTML = '';
-    }
+        }).join('')
+      : '';
   }
-  const list = (d.top || []).filter(b => !errKind || b.kind === errKind);
+
+  const stNote = $('usErrStatusNote');
+  if (stNote) {
+    const shown = statusList.slice(0, 4).map(s => 'HTTP ' + s.code + ' ×' + fmtNum(s.count));
+    stNote.textContent = shown.length
+      ? shown.join(' · ') + (statusList.length > 4 ? ' · +' + (statusList.length - 4) : '')
+      : '';
+  }
+
+  const list = top.filter(b => !errKind || b.kind === errKind);
+  const body = $('usErrBody');
   if (body) {
     body.innerHTML = list.length ? list.map(b => {
       const cnt = Number(b.count) || 0;
@@ -1676,7 +1746,7 @@ function renderErrors() {
         : '<span class="muted">—</span>';
       return '<tr>' +
         '<td class="mark" aria-hidden="true"></td>' +
-        '<td class="num">' + fmtNum(cnt) + '</td>' +
+        '<td class="num err-count">' + fmtNum(cnt) + '</td>' +
         '<td class="num">' + pct + '</td>' +
         '<td><span class="tag ' + errKindClass(b.kind) + '" title="' + esc(errKindLabel(b.kind)) + '">' + esc(b.kind || '-') + '</span></td>' +
         '<td class="err-cell"><div class="err-tpl mono" title="' + esc(sampleShort) + '">' + esc(b.template || '（无错误文案）') + '</div>' +
@@ -1691,8 +1761,13 @@ function renderErrors() {
   }
   if ($('usErrNote')) {
     $('usErrNote').textContent = total
-      ? '失败 ' + fmtNum(total) + ' 次 · ' + fmtNum(d.distinct || 0) + ' 种错误模板' + (errKind ? ' · 筛选 ' + errKind : '')
+      ? '失败 ' + fmtNum(total) + ' 次 · ' + fmtNum(distinct) + ' 种错误模板' + (errKind ? ' · 筛选 ' + errKind : '')
       : '暂无失败';
+  }
+  if ($('usErrListNote')) {
+    $('usErrListNote').textContent = total
+      ? '显示 ' + list.length + ' / ' + top.length + ' 条' + (errKind ? ' · 筛选 ' + errKind : '')
+      : '—';
   }
 }
 async function loadErrors(quiet) {
@@ -1703,7 +1778,7 @@ async function loadErrors(quiet) {
     if (!quiet && !/密钥无效/.test(e.message || '')) toast(e.message, 'err');
   }
 }
-if ($('usErrKinds')) $('usErrKinds').addEventListener('click', ev => {
+if ($('usErrDist')) $('usErrDist').addEventListener('click', ev => {
   const b = ev.target.closest('[data-err-kind]');
   if (!b) return;
   const k = b.getAttribute('data-err-kind') || '';
@@ -1735,11 +1810,11 @@ if ($('usErrBody')) $('usErrBody').addEventListener('click', async ev => {
   history.replaceState(null, '', '#logs');
 });
 if ($('btnErrReload')) $('btnErrReload').onclick = () => loadErrors();
+if ($('btnErrReset')) $('btnErrReset').onclick = resetStats;
 
 async function loadUsage(quiet) {
   try {
-    const d = await Promise.all([api('usage'), loadErrors(quiet)]);
-    usageData = d[0] || {};
+    usageData = (await api('usage')) || {};
     renderUsage();
   } catch (e) {
     if (!quiet && !/密钥无效/.test(e.message || '')) toast(e.message, 'err');
@@ -2680,6 +2755,7 @@ if ($('btnRefresh')) $('btnRefresh').onclick = async () => {
     await loadOverview(true);
     if (view === 'models') await loadModels(true);
     if (view === 'usage') await loadUsage(true);
+    if (view === 'errors') await loadErrors(true);
     if (view === 'points') await loadPoints(true);
     if (view === 'config') await loadConfig();
     if (view === 'logs') { await Promise.all([loadLogs(true), loadRequests(true)]); }

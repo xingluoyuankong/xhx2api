@@ -101,12 +101,12 @@ tag 与 `latest`（默认分支）。
   内核直接 `EBUSY`，面板「配置」页永远存不进去（2026-10-29 ai-prod 实测）。改挂载
   或 `-config` 路径时三处 compose 一起改：根、`deploy/`、`deploy/ai-prod/`；
 - 面板改动后跑一次 `node --check internal/panel/app.js` 与 `node --check internal/panel/mobile.js`，
-  并至少用无头 Chrome 验证「账号池 / 用量 / 积分 / 模型 / 配置 / 运行日志」六页能渲染、明暗两套各看一遍。
+  并至少用无头 Chrome 验证「账号池 / 用量 / 错误分布 / 积分 / 模型 / 配置 / 运行日志」七页能渲染、明暗两套各看一遍。
   壳层/令牌/组件与 workbuddy2api 面板严格对齐：`.shell/.nav/.topbar/.view/.box/.stats/.kpis/.acc/.acc-tools/.fbar/.vtabs/.veil/.dlg/.tst`，
-  左侧 208px 分组导航（运营：账号池；观测：用量、积分；配置：模型、配置、运行日志），`#view-*` + hash 路由；
+  左侧 208px 分组导航（运营：账号池；观测：用量、错误分布、积分；配置：模型、配置、运行日志），`#view-*` + hash 路由；
   移动端在 `mobile.css`（≤760px 抽屉 + 表格卡片化）与 `mobile.js`（表头文本 → `td[data-l]`）；
   `favicon.svg` / `mobile.css` / `mobile.js` 已 embed，新增静态资源要同步 `index.go` 的 go:embed 与 `panel.go` 路由。
-  **六页「结构在」不等于样式生效**：CSS 解析错误会让整块规则被静默丢弃。
+  **页面「结构在」不等于样式生效**：CSS 解析错误会让整块规则被静默丢弃。
   2026-11-02 实测踩过——注释里出现「星号紧跟斜杠」的字符组合，提前闭合注释，
   `:root { … }` 整块令牌被浏览器丢掉；表现是浅色下所有卡片背景透明，
   而深色一切正常（`[data-theme="dark"]` 排在后面侥幸活下来），极易误判成

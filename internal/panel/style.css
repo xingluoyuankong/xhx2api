@@ -557,12 +557,26 @@ input:focus, select:focus, textarea:focus { box-shadow: 0 0 0 3px var(--accent-s
   .veil { -webkit-backdrop-filter: none; backdrop-filter: none; }
 }
 
-/* ══ 错误分布：用量页高频错误看板 ═══════════════════════════════════ */
+/* ══ 错误分布：独立观测页（概览 KPI → 类型占比 → 高频模板）═══════════ */
+.err-kpis { padding-bottom: 12px; }
+.err-dist { border-top: 1px solid var(--line-soft); padding-top: 12px; }
+.err-dist-h { display: flex; align-items: baseline; flex-wrap: wrap; gap: 2px 10px; margin-bottom: 8px; }
+.err-dist-h .grow { flex: 1; }
+.err-sec-t { font-size: 12px; font-weight: 600; color: var(--ink-2); }
+/* 类型占比条：纯视觉摘要（可访问名称由下方 chips 承担），点击筛选仍走按钮 */
+.err-seg { display: flex; gap: 2px; height: 8px; border-radius: 999px; overflow: hidden; background: var(--line); margin-bottom: 10px; }
+.err-seg:empty { display: none; }
+.err-seg i { display: block; height: 100%; min-width: 2px; transition: opacity var(--dur-1) ease; }
+.err-seg i.bad { background: var(--bad); }
+.err-seg i.warn { background: var(--warn); }
+.err-seg i.mute { background: var(--ink-3); }
+.err-seg.has-on i:not(.on) { opacity: .28; }
 .err-kinds { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-.err-kinds .chips .chip { padding: 3px 10px; font-size: 12px; }
-.err-kinds .chips .chip .n { font-family: var(--mono); font-weight: 600; margin-left: 4px; }
+.err-kinds .chip { padding: 3px 10px; font-size: 12px; }
+.err-kinds .chip .n { font-family: var(--mono); font-weight: 600; margin-left: 4px; }
 .acc.err-tbl { min-width: 1020px; }
 .acc.err-tbl .err-cell { min-width: 300px; max-width: 640px; }
+.acc.err-tbl .err-count { font-weight: 650; color: var(--ink); }
 .err-tpl { font-size: 12px; line-height: 1.5; white-space: normal; word-break: break-word; overflow-wrap: anywhere; color: var(--ink-2); }
 .err-cell button { margin-top: 5px; }
 .err-models .tag { margin: 2px 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }

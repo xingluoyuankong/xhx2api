@@ -201,6 +201,8 @@
 
 @media (max-width: 760px) {
   .err-kinds { gap: 6px; }
+  .err-dist { padding-top: 10px; }
+  .err-seg { height: 6px; margin-bottom: 8px; }
   .acc.err-tbl { display: block; width: 100%; min-width: 0; }
   #usErrBody tr > td.mark + td,
   #usErrBody tr > td:nth-child(2),
