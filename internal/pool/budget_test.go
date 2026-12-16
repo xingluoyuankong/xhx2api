@@ -102,6 +102,35 @@ func TestV2BudgetSoftFallbackWhenAllExhausted(t *testing.T) {
 	}
 }
 
+func TestV2BudgetSoftFallbackSpreadsAcrossAccounts(t *testing.T) {
+	p := newBudgetPool(t, 1000, false)
+	// 两个号都打满。
+	for i := 0; i < 2; i++ {
+		l, err := p.PickV2(nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		l.ChargeV2(5000)
+		l.ReleaseSuccess(0)
+	}
+	// 软回退不能把溢出流量全砸在同一个号上：轮转策略下应两个号都被选到。
+	seen := map[string]int{}
+	for i := 0; i < 4; i++ {
+		l, err := p.PickV2(nil, 0)
+		if err != nil {
+			t.Fatalf("第 %d 次软回退: %v", i+1, err)
+		}
+		if !l.OverBudget() {
+			t.Fatal("软回退应标记 OverBudget")
+		}
+		seen[l.UID]++
+		l.ReleaseSuccess(0)
+	}
+	if seen["a"] == 0 || seen["b"] == 0 {
+		t.Fatalf("软回退溢出流量应摊到多个号上，实际分布 %v", seen)
+	}
+}
+
 func TestV2BudgetDisabledByZero(t *testing.T) {
 	p := newTestPool(t, "a")
 	l, err := p.PickV2(nil, 0)

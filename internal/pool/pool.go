@@ -574,15 +574,9 @@ func (p *Pool) pickLocked(exclude map[string]bool, minCredits int64, requireUnde
 	overBudget := false
 	if v2 && p.v2EnabledLocked() {
 		eligible := candidates[:0]
-		// 透支的号 avail 是负数，所以初值取一个足够小的数而不是 0/-1。
-		best, bestAvail := candidates[0], -1e18
 		for _, uid := range candidates {
-			avail := p.v2AvailLocked(uid, now)
-			if avail > 0 {
+			if p.v2AvailLocked(uid, now) > 0 {
 				eligible = append(eligible, uid)
-			}
-			if avail > bestAvail {
-				best, bestAvail = uid, avail
 			}
 		}
 		switch {
@@ -592,11 +586,12 @@ func (p *Pool) pickLocked(exclude map[string]bool, minCredits int64, requireUnde
 			p.v2Rejections++
 			return nil, ErrV2Budget
 		default:
-			// 软回退：全池预算都打满了仍然放行，选剩余预算最多的号（通常也是
-			// 最闲的）。宁可慢别拒，但预算就压不住了——记账让面板能看见超了多少。
+			// 软回退：全池预算都打满了仍然放行，候选保持**全部账号**，由正常
+			// 策略在多号间摊开。不能把候选砍成「剩余预算最多的那一个」——
+			// 预算打满时溢出流量是持续的，全砸到同一个号上等于自己造出一个
+			// 高吞吐靶子，比不设预算还危险（部署后第一版踩过）。
 			p.v2Overdrafts++
 			overBudget = true
-			candidates = []string{best}
 		}
 	}
 	// 在途上限：先按上限过滤。
