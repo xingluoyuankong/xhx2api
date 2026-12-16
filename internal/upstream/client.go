@@ -118,6 +118,7 @@ const (
 	ErrReasoningLoop                // 思考链复读 → 中断且不罚号
 	ErrGateway                      // 502/504 → 不罚号不换号
 	ErrModelMissing                 // 请求的模型不存在/已下线 → 不罚号不换号，4xx
+	ErrContentFilter                // 请求内容命中上游敏感词审核 → 不罚号不换号，4xx content_filter
 )
 
 // String 供日志与面板展示。
@@ -145,6 +146,8 @@ func (k ErrKind) String() string {
 		return "gateway"
 	case ErrModelMissing:
 		return "model_missing"
+	case ErrContentFilter:
+		return "content_filter"
 	default:
 		return "none"
 	}
@@ -153,7 +156,7 @@ func (k ErrKind) String() string {
 // Minor 报告这类错误是否「轻」：换号重试有意义，但不该惩罚账号。
 func (k ErrKind) Minor() bool {
 	switch k {
-	case ErrBusy, ErrReasoningLoop, ErrGateway, ErrClient, ErrNone, ErrModelMissing:
+	case ErrBusy, ErrReasoningLoop, ErrGateway, ErrClient, ErrNone, ErrModelMissing, ErrContentFilter:
 		return true
 	}
 	return false
@@ -303,6 +306,31 @@ func modelMissingSignal(lower string) bool {
 	return false
 }
 
+// sensitiveWordsCodeRE 匹配敏感词审核的业务码（实测 code=100041）。
+// 不裸匹配 "100041"：错误体里可能带请求 ID/时间戳，子串撞上会把参数错说成
+// 内容审核；只认 code 字段本身。
+var sensitiveWordsCodeRE = regexp.MustCompile(`"code"\s*:\s*"?100041\b`)
+
+// sensitiveWordsSignal 文案里是否在说「请求内容命中上游敏感词 / 内容审核」。
+//
+// 2026-12-16 线上实测：sn-deepseek-v4-1-flash-1214 返回 HTTP 400
+// {"biz_code":"COMMON_SENSITIVE_WORDS","code":100041,"message":"sensitive_words_error",
+// "details":"content has sensitive words"}。这是请求内容的问题，不是参数错也不是
+// 账号故障：不罚号不换号，但要和通用 client 分开，才能告诉调用方「改内容」。
+func sensitiveWordsSignal(lower string) bool {
+	if sensitiveWordsCodeRE.MatchString(lower) {
+		return true
+	}
+	for _, s := range []string{
+		"sensitive_word", "sensitive words", "敏感词", "内容审核",
+	} {
+		if strings.Contains(lower, s) {
+			return true
+		}
+	}
+	return false
+}
+
 // Classify 按 HTTP 状态与正文判定错误类别。
 func Classify(status int, body string) ErrKind {
 	lower := strings.ToLower(body)
@@ -310,6 +338,11 @@ func Classify(status int, body string) ErrKind {
 	// 但等几秒/换模型都不会恢复，必须先于 soft_rate 判出来。
 	if riskLockSignal(lower) {
 		return ErrRiskLock
+	}
+	// 敏感词审核同样是请求侧拒绝：判成通用 client 会对外说「参数不合法」，
+	// 调用方去改参数而真正该改的是消息内容。
+	if status >= 400 && sensitiveWordsSignal(lower) {
+		return ErrContentFilter
 	}
 	// 参数类错误必须先判：上游对未知字段严格校验，常常用 5xx 返回
 	// （实测 "Unexpected keyword argument 'title'" → HTTP 500）。先判 5xx

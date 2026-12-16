@@ -49,6 +49,14 @@ func TestClassify(t *testing.T) {
 		// 只凭业务码就要判欠费，message 被转译/省略时也不能漏成 client。
 		{400, `{"error":{"code":1000007,"message":"积分余额不足，请充值后重试","param":null,"type":"invalid_request_error"}}`, ErrPlanLimit},
 		{400, `{"error":{"code":1000007}}`, ErrPlanLimit},
+		// 敏感词审核（2026-12-16 线上实测 sn-deepseek-v4-1-flash-1214）：
+		// 请求内容问题，单列 content_filter，不能落进通用 client 被说成「参数不合法」。
+		{400, `{"biz_code":"COMMON_SENSITIVE_WORDS","code":100041,"message":"sensitive_words_error","details":"content has sensitive words"}`, ErrContentFilter},
+		{400, `{"code": 100041}`, ErrContentFilter},
+		{400, `{"message":"sensitive_words_error"}`, ErrContentFilter},
+		// 反例：其它业务码/普通参数错不能被当成敏感词审核。
+		{400, `{"code":1000410,"message":"invalid parameter: temperature"}`, ErrClient},
+		{400, `{"message":"invalid request body"}`, ErrClient},
 		// 关键反例：上下文超限不该判欠费。
 		{400, `{"message":"context window is insufficient for this model"}`, ErrClient},
 		// 关键反例：max_tokens 不该判登录态失效。
@@ -110,6 +118,23 @@ func TestParseSSELine(t *testing.T) {
 	ev = parseSSELine(`{"error":{"code":1000007,"message":"积分余额不足，请充值后重试","type":"invalid_request_error"}}`)
 	if ev.Kind != sseError || ev.Class != ErrPlanLimit {
 		t.Fatalf("1000007 错误帧 = %+v", ev)
+	}
+	// 流内敏感词审核（biz_code=COMMON_SENSITIVE_WORDS / code=100041）：归 content_filter + 400。
+	ev = parseSSELine(`{"error":{"biz_code":"COMMON_SENSITIVE_WORDS","code":100041,"message":"sensitive_words_error","details":"content has sensitive words"}}`)
+	if ev.Kind != sseError || ev.Class != ErrContentFilter || ev.Status != 400 {
+		t.Fatalf("100041 错误帧 = %+v", ev)
+	}
+}
+
+// TestPublicStreamErrorContentFilter 守流已开始后的敏感词错误帧：
+// 对外四键是 content_filter / invalid_request_error，文案点明改内容且不回显上游原文。
+func TestPublicStreamErrorContentFilter(t *testing.T) {
+	code, typ, msg := publicStreamError(ErrContentFilter)
+	if code != "content_filter" || typ != "invalid_request_error" {
+		t.Fatalf("publicStreamError(ErrContentFilter) = %q/%q/%q", code, typ, msg)
+	}
+	if !strings.Contains(msg, "敏感词") || strings.Contains(msg, "sensitive_words") {
+		t.Fatalf("公开文案应是固定中文提示: %q", msg)
 	}
 }
 

@@ -1535,14 +1535,14 @@ if ($('btnUsageReset')) $('btnUsageReset').onclick = async () => {
 function errKindClass(kind) {
   kind = String(kind || '');
   if (/^(server|gateway|internal|timeout|error)$/i.test(kind) || /^(server|gateway)/i.test(kind)) return 'bad';
-  if (/rate|limit|session|dead|not_found|client|auth|model|risk/i.test(kind)) return 'warn';
+  if (/rate|limit|session|dead|not_found|client|auth|model|risk|content_filter/i.test(kind)) return 'warn';
   return 'mute';
 }
 function errKindLabel(kind) {
   return {
     client: 'client（客户端/参数）', server: 'server（上游故障）', gateway: 'gateway（网关/超时）',
     session_dead: 'session_dead（登录态）', soft_rate: 'soft_rate（限流）', rate_limit: 'rate_limit（限流）',
-    not_found: 'not_found（404）', model_missing: 'model_missing（模型下线）',
+    not_found: 'not_found（404）', model_missing: 'model_missing（模型下线）', content_filter: 'content_filter（内容审核）',
     plan_limit: 'plan_limit（额度不足）', reasoning_exhausted: 'reasoning_exhausted（预算不足）',
     risk_lock: 'risk_lock（风控锁）', busy: 'busy（排队）', network: 'network（网络）',
   }[kind] || kind;

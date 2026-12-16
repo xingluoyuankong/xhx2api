@@ -43,6 +43,16 @@ tag 与 `latest`（默认分支）。
   同样是 `insufficient_quota` / `rate_limit_error`。测试
   `TestPlanLimitPublicErrorIs429`、`TestPlanLimitStreamErrorFrameIsRateLimit`；
   `quotaSignal` 认业务码 `1000007` 而不只认中文文案；
+- **上游敏感词审核单列 `upstream.ErrContentFilter`（`content_filter`，2026-12-16 线上实测）**：
+  上游回 HTTP 400 + `{"biz_code":"COMMON_SENSITIVE_WORDS","code":100041,"message":"sensitive_words_error","details":"content has sensitive words"}`。
+  判据 `sensitiveWordsSignal` 认业务码 `"code":100041`（带引号字段，不裸匹配子串）与
+  `sensitive_word`/`sensitive words`/`敏感词`/`内容审核`；在 `Classify` 与 `classifyErrorText`
+  里都排在通用 `ErrClient` 之前。对外（`errorResponse`、`publicStreamError`）统一
+  400 + `code=content_filter` + `type=invalid_request_error` + 固定文案「请求内容包含敏感词，
+  被上游内容审核拒绝，请修改内容后重试」，**不落进通用 client 的「参数不合法」**（调用方会去改参数）。
+  不换号、不罚号，`pool.release` 对 `content_filter` 与 `client` 一样只留 `last_error`、
+  不计入账号 Total/Fail（否则一次用户发敏感词就把好号降权）。测试
+  `TestClassify`、`TestPublicStreamErrorContentFilter`、`TestSensitiveWordsPublicErrorIsContentFilter`；
 - **额度冷却自动解冻只认「余额比冷却基线高」（`pool.State.PlanBaseline`）**：
   `plan_limit` 是「本次请求预估消耗 > 余额」，被冷却号余额往往仍为正数（几十分残值），
   按「余额 > 0」解冻会让它在每次重启/余额刷新被放出来再撞 1000007、重算 12h 冷却

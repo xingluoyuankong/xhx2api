@@ -146,6 +146,9 @@ func parseSSELine(data string) sseEvent {
 		if class == ErrSoftRate || class == ErrRiskLock {
 			status = http.StatusTooManyRequests
 		}
+		if class == ErrContentFilter {
+			status = http.StatusBadRequest
+		}
 		msg := text(chunk, "message", "msg")
 		if msg == "" {
 			msg = messageOf(class)
@@ -165,8 +168,12 @@ func statusOfError(chunk, errObj map[string]any) int {
 			}
 		}
 	}
-	if c := classifyErrorText(text(errObj, "message", "type")); c == ErrSoftRate || c == ErrRiskLock {
+	c := classifyErrorText(text(errObj, "message", "type"))
+	if c == ErrSoftRate || c == ErrRiskLock {
 		return http.StatusTooManyRequests
+	}
+	if c == ErrContentFilter {
+		return http.StatusBadRequest
 	}
 	return 502
 }
@@ -181,6 +188,9 @@ func classifyErrorText(raw string) ErrKind {
 	lower := strings.ToLower(raw)
 	if riskLockSignal(lower) {
 		return ErrRiskLock
+	}
+	if sensitiveWordsSignal(lower) {
+		return ErrContentFilter
 	}
 	if modelMissingSignal(lower) {
 		return ErrModelMissing
@@ -221,6 +231,8 @@ func messageOf(kind ErrKind) string {
 		return "上游服务异常"
 	case ErrModelMissing:
 		return "请求的模型不存在或已下线"
+	case ErrContentFilter:
+		return "请求内容包含敏感词，被上游内容审核拒绝"
 	}
 	return "上游拒绝了本次请求"
 }
@@ -685,6 +697,8 @@ func publicStreamError(k ErrKind) (code, typ, msg string) {
 		return "rate_limit_exceeded", "rate_limit_error", "上游限流，请稍后重试"
 	case ErrClient:
 		return "invalid_request", "invalid_request_error", "上游拒绝了本次请求（参数不合法）"
+	case ErrContentFilter:
+		return "content_filter", "invalid_request_error", "请求内容包含敏感词，被上游内容审核拒绝，请修改内容后重试"
 	case ErrSessionDead:
 		return "account_session_expired", "server_error", "上游账号登录态已失效，请重新登录"
 	}

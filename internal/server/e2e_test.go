@@ -956,6 +956,158 @@ func TestPlanLimitStreamErrorFrameIsRateLimit(t *testing.T) {
 	}
 }
 
+// TestSensitiveWordsPublicErrorIsContentFilter 守「上游敏感词拦截对外明确归类」。
+//
+// 2026-12-16 实际日志：
+//
+//	WARN: [chat] uid=8512981 model=sn-deepseek-v4-1-flash-1214 attempt=1 kind=client:
+//	upstream client (http 400): {"biz_code":"COMMON_SENSITIVE_WORDS","code":100041,
+//	"message":"sensitive_words_error","details":"content has sensitive words"}
+//
+// 以前落进兜底 ErrClient，对外文案是「参数不合法」，调用方会去改参数；现在单列
+// content_filter：400 + code=content_filter，文案点明改内容；仍不换号、不罚号、
+// 不回显上游原文，也不计入账号失败统计。
+func TestSensitiveWordsPublicErrorIsContentFilter(t *testing.T) {
+	const upstreamBody = `{"biz_code":"COMMON_SENSITIVE_WORDS","code":100041,"message":"sensitive_words_error","details":"content has sensitive words","raccoon_request_id":"18f-LEAK"}`
+	sensitiveUpstream := func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(upstreamBody))
+	}
+	const wantMsg = "请求内容包含敏感词，被上游内容审核拒绝，请修改内容后重试"
+	banned := []string{"COMMON_SENSITIVE_WORDS", "100041", "sensitive_words_error", "content has sensitive words", "raccoon_request_id", "LEAK"}
+
+	t.Run("chat", func(t *testing.T) {
+		env := setupEnv(t, sensitiveUpstream, "1001", "1002", "1003")
+		resp := env.post(t, "/v1/chat/completions", map[string]any{
+			"model": "raccoon-8c4485", "messages": []any{map[string]any{"role": "user", "content": "hi"}},
+		})
+		raw, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("HTTP = %d，期望 400：%s", resp.StatusCode, raw)
+		}
+		for _, b := range banned {
+			if strings.Contains(string(raw), b) {
+				t.Fatalf("公开错误回显了上游内容 %q：%s", b, raw)
+			}
+		}
+		var obj map[string]any
+		if err := json.Unmarshal(raw, &obj); err != nil {
+			t.Fatalf("错误体不是 JSON: %s", raw)
+		}
+		e, _ := obj["error"].(map[string]any)
+		assertPublicErrorKeys(t, e)
+		if e["code"] != "content_filter" || e["type"] != "invalid_request_error" || e["message"] != wantMsg {
+			t.Fatalf("公开错误体不对: %v", e)
+		}
+		if env.chatHits.Load() != 1 {
+			t.Fatalf("敏感词拦截不该换号重试（chatHits=%d）", env.chatHits.Load())
+		}
+		if c := env.pool.Counts(); c.Cooling != 0 || c.Disabled != 0 {
+			t.Fatalf("不该冷却/禁用账号: %+v", c)
+		}
+		for _, it := range env.pool.List() {
+			if it.CooldownUntil != 0 || it.Fail != 0 || it.Total != 0 {
+				t.Fatalf("敏感词拦截不该记进账号统计: %+v", it)
+			}
+		}
+	})
+
+	t.Run("messages", func(t *testing.T) {
+		env := setupEnv(t, sensitiveUpstream, "1001", "1002")
+		resp := env.post(t, "/v1/messages", map[string]any{
+			"model": "raccoon-8c4485", "max_tokens": 1024,
+			"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+		})
+		raw, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("HTTP = %d，期望 400：%s", resp.StatusCode, raw)
+		}
+		for _, b := range banned {
+			if strings.Contains(string(raw), b) {
+				t.Fatalf("公开错误回显了上游内容 %q：%s", b, raw)
+			}
+		}
+		var obj map[string]any
+		if err := json.Unmarshal(raw, &obj); err != nil {
+			t.Fatalf("错误体不是 JSON: %s", raw)
+		}
+		e, _ := obj["error"].(map[string]any)
+		if obj["type"] != "error" || e["type"] != "invalid_request_error" || e["message"] != wantMsg {
+			t.Fatalf("Anthropic 错误体不对: %v", obj)
+		}
+	})
+
+	t.Run("responses", func(t *testing.T) {
+		env := setupEnv(t, sensitiveUpstream, "1001", "1002")
+		resp := env.post(t, "/v1/responses", map[string]any{
+			"model": "raccoon-8c4485", "input": "hi",
+		})
+		raw, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("HTTP = %d，期望 400：%s", resp.StatusCode, raw)
+		}
+		for _, b := range banned {
+			if strings.Contains(string(raw), b) {
+				t.Fatalf("公开错误回显了上游内容 %q：%s", b, raw)
+			}
+		}
+		var obj map[string]any
+		if err := json.Unmarshal(raw, &obj); err != nil {
+			t.Fatalf("错误体不是 JSON: %s", raw)
+		}
+		e, _ := obj["error"].(map[string]any)
+		if e["code"] != "content_filter" || e["type"] != "invalid_request_error" || e["message"] != wantMsg {
+			t.Fatalf("Responses 错误体不对: %v", e)
+		}
+	})
+
+	t.Run("stream_error_frame", func(t *testing.T) {
+		env := setupEnv(t, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(200)
+			fmt.Fprint(w, `data: {"id":"c1","object":"chat.completion.chunk","created":1,"model":"raccoon-8c4485","choices":[{"index":0,"delta":{"content":"开头"},"finish_reason":null}]}`+"\n\n")
+			fmt.Fprint(w, `data: {"error":{"biz_code":"COMMON_SENSITIVE_WORDS","code":100041,"message":"sensitive_words_error","details":"content has sensitive words"},"raccoon_request_id":"18f-LEAK"}`+"\n\n")
+		}, "1001", "1002")
+		resp := env.post(t, "/v1/chat/completions", map[string]any{
+			"model": "raccoon-8c4485", "stream": true,
+			"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+		})
+		if resp.StatusCode != 200 {
+			raw, _ := io.ReadAll(resp.Body)
+			t.Fatalf("HTTP = %d: %s", resp.StatusCode, raw)
+		}
+		sawErr := false
+		for _, f := range readSSE(t, resp) {
+			if f[1] == "[DONE]" {
+				continue
+			}
+			var chunk map[string]any
+			if err := json.Unmarshal([]byte(f[1]), &chunk); err != nil {
+				t.Fatalf("坏帧: %s", f[1])
+			}
+			e, ok := chunk["error"].(map[string]any)
+			if !ok {
+				continue
+			}
+			sawErr = true
+			assertPublicErrorKeys(t, e)
+			if e["code"] != "content_filter" || e["type"] != "invalid_request_error" || e["message"] != wantMsg {
+				t.Fatalf("error frame = %v", e)
+			}
+			msg, _ := e["message"].(string)
+			for _, b := range banned {
+				if strings.Contains(msg, b) {
+					t.Fatalf("错误帧回显上游原文 %q: %q", b, msg)
+				}
+			}
+		}
+		if !sawErr {
+			t.Fatal("流内敏感词拦截应当发一帧 error")
+		}
+	})
+}
+
 // TestParseChatRequestHasTools 守卫 tools/functions 的探测口径：
 // 空数组/null/非法类型都不算带工具（不然会误伤普通流式请求的兜底）。
 func TestParseChatRequestHasTools(t *testing.T) {

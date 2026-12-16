@@ -1572,6 +1572,11 @@ func errorResponse(err error, kind pool.ErrKind, counts pool.Counts) (int, strin
 			return status, "upstream_rejected", "上游拒绝了本次请求（参数不合法）"
 		case upstream.ErrModelMissing:
 			return http.StatusBadRequest, "model_not_found", "请求的模型不存在或已下线；可用模型见 GET /v1/models"
+		case upstream.ErrContentFilter:
+			// 上游敏感词审核（实测 400 + code=100041 / biz_code=COMMON_SENSITIVE_WORDS）：
+			// 请求内容的问题，硬回 400 + content_filter，别让调用方按「参数不合法」
+			// 去改 temperature/model。原文（含 biz_code、请求 ID）只进日志与面板明细。
+			return http.StatusBadRequest, "content_filter", "请求内容包含敏感词，被上游内容审核拒绝，请修改内容后重试"
 		default:
 			return http.StatusBadGateway, "upstream_error", "上游返回错误，请稍后重试"
 		}
