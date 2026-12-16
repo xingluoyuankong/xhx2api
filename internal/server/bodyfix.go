@@ -164,7 +164,7 @@ func clampMaxTokens(body []byte, lo, hi int) (out []byte, changed bool) {
 //
 // 参数名与约束词之间不含数字的惰性匹配跨过引号/冒号/等号/句子前缀；
 // 约束词后紧跟的才是值（0.95 / 0），不会被 `got 0.3` 之类的尾注干扰。
-var samplingParamValueRe = regexp.MustCompile(`\b(top_p|presence_penalty|frequency_penalty)\b[^0-9]{0,32}?(?:must be|is fixed to|only)\s+(-?[0-9]+(?:\.[0-9]+)?)`)
+var samplingParamValueRe = regexp.MustCompile(`\b(top_p|presence_penalty|frequency_penalty)\b[^0-9]{0,32}?(?:must be|must equal|is fixed to|only)\s+(-?[0-9]+(?:\.[0-9]+)?)`)
 
 // samplingParamUnsupportedRe 认「该字段不被支持」→ 删掉字段、用上游默认。
 //
@@ -523,6 +523,75 @@ func fixToolCallHistory(body []byte, msg string) ([]byte, bool) {
 		return body, false
 	}
 	payload["messages"] = encodedMsgs
+	out, err := json.Marshal(payload)
+	if err != nil {
+		return body, false
+	}
+	return out, true
+}
+
+// reasoningErrorSignals 是上游拒绝「关闭思考」的固定短语。
+//
+// 2026-12-16 线上 sn-minimax-m4（MiniMax 2013，经 LiteLLM 包装）：
+//
+//	model "MiniMax-M4" requires adaptive thinking; reasoning effort none is not allowed (2013)
+//	model "MiniMax-M4" requires adaptive thinking; thinking.type="disabled" (including reasoning.effort=none) is not allowed (2013)
+//
+// MiniMax-M4 强制思考（文档：thinking 不支持 disabled、effort 不支持 none），
+// 省略这些字段时上游按 adaptive / default effort 处理。
+var reasoningErrorSignals = []string{
+	"requires adaptive thinking",
+	"reasoning effort none is not allowed",
+	"reasoning.effort=none",
+	`thinking.type="disabled"`,
+	"thinking.type='disabled'",
+}
+
+func reasoningRepairSignal(lower string) bool {
+	for _, s := range reasoningErrorSignals {
+		if strings.Contains(lower, s) {
+			return true
+		}
+	}
+	return false
+}
+
+// fixReasoningParamFromError 按上游 2013 文案去掉「关闭思考」的字段，返回是否改动。
+//
+// 与采样参数约束同策：只在 kind=client 的拒绝路径上按报错修 body 并重试，
+// 不换号不罚号。只修触及报错的两种写法——reasoning_effort=none 时删掉
+// reasoning_effort，thinking.type=disabled 时删掉 thinking——让上游用自己的
+// 默认（adaptive / 默认 effort）；其它档位（low/max…）与 adaptive/enabled 原样
+// 保留，免得误伤支持关闭思考的模型（DeepSeek-Flash 等）。
+func fixReasoningParamFromError(body []byte, msg string) ([]byte, bool) {
+	if !reasoningRepairSignal(strings.ToLower(msg)) {
+		return body, false
+	}
+	var payload map[string]json.RawMessage
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return body, false
+	}
+	changed := false
+	if raw, ok := payload["reasoning_effort"]; ok {
+		var effort string
+		if json.Unmarshal(raw, &effort) == nil && strings.EqualFold(strings.TrimSpace(effort), "none") {
+			delete(payload, "reasoning_effort")
+			changed = true
+		}
+	}
+	if raw, ok := payload["thinking"]; ok {
+		var thinking map[string]json.RawMessage
+		if json.Unmarshal(raw, &thinking) == nil && thinking != nil {
+			var typ string
+			if json.Unmarshal(thinking["type"], &typ) == nil && strings.EqualFold(strings.TrimSpace(typ), "disabled") {
+				delete(payload, "thinking")
+				changed = true
+			}
+		}
+	}
+	if !changed {
+		return body, false
+	}
 	out, err := json.Marshal(payload)
 	if err != nil {
 		return body, false

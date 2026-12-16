@@ -3963,6 +3963,72 @@ func TestChatFixesSamplingParamsSequentially(t *testing.T) {
 	}
 }
 
+// TestChatFixesReasoningEffortNoneAndRetries 守「强制思考模型拒绝关闭思考时
+// 删字段同号重试」。
+//
+// 2026-12-16 线上 sn-minimax-m4：客户端带 reasoning_effort=none（或 thinking
+// type=disabled）直接吃 400「requires adaptive thinking (2013)」。与采样参数
+// 同策：模型侧约束、与账号无关，不罚号；删掉该字段用上游默认 adaptive 重试。
+func TestChatFixesReasoningEffortNoneAndRetries(t *testing.T) {
+	cases := []struct {
+		name string
+		body map[string]any
+		gone string
+	}{
+		{"reasoning_effort=none", map[string]any{"reasoning_effort": "none"}, "reasoning_effort"},
+		{"thinking.type=disabled", map[string]any{"thinking": map[string]any{"type": "disabled"}}, "thinking"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var mu sync.Mutex
+			var bodies []map[string]any
+			env := setupEnv(t, func(w http.ResponseWriter, r *http.Request) {
+				raw, _ := io.ReadAll(r.Body)
+				var obj map[string]any
+				_ = json.Unmarshal(raw, &obj)
+				mu.Lock()
+				bodies = append(bodies, obj)
+				first := len(bodies) == 1
+				mu.Unlock()
+				if first {
+					w.WriteHeader(http.StatusBadRequest)
+					_, _ = w.Write([]byte(`{"error":{"message":"litellm.BadRequestError: OpenAIException - invalid params, model "MiniMax-M4" requires adaptive thinking; reasoning effort none is not allowed (2013)","type":"bad_request_error"}}`))
+					return
+				}
+				sseChat("raccoon-8c4485", "ok")(w, r)
+			}, "1001")
+			req := map[string]any{"model": "raccoon-8c4485", "stream": true,
+				"messages": []any{map[string]any{"role": "user", "content": "hi"}}}
+			for k, v := range tc.body {
+				req[k] = v
+			}
+			resp := env.post(t, "/v1/chat/completions", req)
+			if resp.StatusCode != 200 {
+				raw, _ := io.ReadAll(resp.Body)
+				t.Fatalf("删掉关闭思考字段后应当成功，HTTP %d: %s", resp.StatusCode, raw)
+			}
+			_ = readSSE(t, resp)
+			if n := env.chatHits.Load(); n != 2 {
+				t.Fatalf("应重试一次（上游命中 2 次），实际 %d", n)
+			}
+			mu.Lock()
+			second := bodies[1]
+			mu.Unlock()
+			if _, ok := second[tc.gone]; ok {
+				t.Fatalf("重试 body 仍带 %s: %v", tc.gone, second)
+			}
+			if _, ok := second["messages"]; !ok {
+				t.Fatalf("重试 body 丢了 messages: %v", second)
+			}
+			for _, e := range env.pool.List() {
+				if e.Fail != 0 || e.FailCount != 0 || e.CooldownUntil != 0 {
+					t.Fatalf("模型侧参数约束不该记到账号头上: %+v", e)
+				}
+			}
+		})
+	}
+}
+
 // TestChatRepairsToolCallIDsAndRetries 守「工具调用历史 id 不一致时对齐后重试」。
 //
 // 2026-12-16 线上（sn-minimax-m4 / MiniMax 2013）：assistant.tool_calls[].id 与

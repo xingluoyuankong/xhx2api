@@ -225,6 +225,7 @@ func TestFixSamplingParamFromError(t *testing.T) {
 		{"top_p 只允许 0.95 则改成 0.95", `{"model":"m","top_p":0.8,"messages":[]}`, onlyAllowed, `{"messages":[],"model":"m","top_p":0.95}`, true},
 		{"top_p must be 0.95", `{"model":"m","top_p":0.8,"messages":[]}`, topPMustBe, `{"messages":[],"model":"m","top_p":0.95}`, true},
 		{"top_p must be 0.95（trace_id 前缀）", `{"model":"m","top_p":0.8}`, topPMustBeTrace, `{"model":"m","top_p":0.95}`, true},
+		{"top_p must equal 0.95", `{"model":"m","top_p":0.8}`, `upstream client (http 400): {"error":{"message":"top_p must equal 0.95 for the selected model (type: invalid_request_error)"}}`, `{"model":"m","top_p":0.95}`, true},
 		{"presence_penalty fixed to 0", `{"model":"m","presence_penalty":0.3,"messages":[]}`, presenceFixed, `{"messages":[],"model":"m","presence_penalty":0}`, true},
 		{"presence_penalty must be 0", `{"model":"m","presence_penalty":0.3}`, presenceMustBe, `{"model":"m","presence_penalty":0}`, true},
 		{"presence_penalty only 0 is allowed", `{"model":"m","presence_penalty":0.3}`, presenceOnly, `{"model":"m","presence_penalty":0}`, true},
@@ -386,6 +387,55 @@ func TestFixToolCallHistory(t *testing.T) {
 			}
 			// 幂等：修过的 body 再进一次应当不再改动，避免修不干净反复重试。
 			if again, changed2 := fixToolCallHistory(out, tc.msg); changed2 {
+				t.Fatalf("修复结果应当幂等，二次输入仍改动：%s", again)
+			}
+		})
+	}
+}
+
+// TestFixReasoningParamFromError 覆盖 2026-12-16 线上 sn-minimax-m4 强制思考：
+// reasoning_effort=none / thinking.type=disabled 被上游 2013 拒绝。
+func TestFixReasoningParamFromError(t *testing.T) {
+	const (
+		msgNone     = `upstream client (http 400): {"error":{"message":"litellm.BadRequestError: OpenAIException - invalid params, model \"MiniMax-M4\" requires adaptive thinking; reasoning effort none is not allowed (2013)"}}`
+		msgDisabled = `upstream client (http 400): {"error":{"message":"litellm.BadRequestError: OpenAIException - invalid params, model \"MiniMax-M4\" requires adaptive thinking; thinking.type=\"disabled\" (including reasoning.effort=none) is not allowed (2013)"}}`
+		msgOther    = `upstream client (http 400): {"error":{"message":"litellm.BadRequestError: OpenAIException - invalid params, tool call id is invalid (2013)"}}`
+	)
+	cases := []struct {
+		name, body, msg, want string
+		changed               bool
+	}{
+		{"reasoning_effort=none 删掉", `{"model":"m","reasoning_effort":"none","messages":[{"role":"user","content":"hi"}]}`, msgNone,
+			`{"model":"m","messages":[{"role":"user","content":"hi"}]}`, true},
+		{"reasoning_effort 大小写不敏感", `{"reasoning_effort":" NONE "}`, msgNone, `{}`, true},
+		{"thinking.type=disabled 删掉", `{"model":"m","thinking":{"type":"disabled"},"messages":[]}`, msgDisabled,
+			`{"model":"m","messages":[]}`, true},
+		{"thinking.type=Disabled 大小写不敏感", `{"thinking":{"type":"Disabled"}}`, msgDisabled, `{}`, true},
+		{"两个都带一起修", `{"reasoning_effort":"none","thinking":{"type":"disabled"}}`, msgNone, `{}`, true},
+		{"low 是合法档位不动", `{"reasoning_effort":"low"}`, msgNone, ``, false},
+		{"max 是合法档位不动", `{"reasoning_effort":"max"}`, msgNone, ``, false},
+		{"thinking adaptive 不动", `{"thinking":{"type":"adaptive"}}`, msgDisabled, ``, false},
+		{"thinking enabled 不动", `{"thinking":{"type":"enabled"}}`, msgDisabled, ``, false},
+		{"没有该字段不重试", `{"model":"m","messages":[]}`, msgNone, ``, false},
+		{"无关报错不动", `{"reasoning_effort":"none"}`, msgOther, ``, false},
+		{"非法 body 不动", `not json`, msgNone, ``, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out, changed := fixReasoningParamFromError([]byte(tc.body), tc.msg)
+			if changed != tc.changed {
+				t.Fatalf("changed = %v, want %v（输出 %s）", changed, tc.changed, out)
+			}
+			if !changed {
+				if string(out) != tc.body {
+					t.Fatalf("未改动时应原样返回，got %s", out)
+				}
+				return
+			}
+			if !jsonEqual(out, []byte(tc.want)) {
+				t.Fatalf("输出 = %s, want 等价于 %s", out, tc.want)
+			}
+			if again, changed2 := fixReasoningParamFromError(out, tc.msg); changed2 {
 				t.Fatalf("修复结果应当幂等，二次输入仍改动：%s", again)
 			}
 		})

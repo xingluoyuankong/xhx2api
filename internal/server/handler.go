@@ -1094,6 +1094,22 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 					continue
 				}
 			}
+			// 强制思考的模型（MiniMax-M4）拒绝关闭思考：reasoning_effort=none
+			// 或 thinking.type=disabled 会回 2013。删掉该字段、用上游默认
+			// （adaptive），同号重试，不罚号；与采样参数共用 bodyFixes 预算。
+			if kind == "client" && bodyFixes < maxBodyFixRetries {
+				if fixed, changed := fixReasoningParamFromError(body, msg); changed {
+					body = fixed
+					bodyFixes++
+					attempt--
+					lease.ReleaseSuccess(latency)
+					if tr != nil {
+						tr.rotations++
+					}
+					log.Printf("INFO: [chat] uid=%s model=%s 思考参数不被上游接受，按报错修正后重试", a.UID, model)
+					continue
+				}
+			}
 			// 工具调用历史不一致（MiniMax 2013：id 重复/对不上/缺失）：把
 			// assistant.tool_calls[].id 与 tool.tool_call_id 按报错对齐后重试，
 			// 同采样参数：不罚号、不消耗换号预算，changed=false 时收敛。
