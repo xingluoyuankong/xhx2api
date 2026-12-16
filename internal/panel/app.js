@@ -1291,11 +1291,21 @@ function renderRequestTable() {
     const ok = reqIsOK(e);
     const ch = Number(e.cache_hit_tokens) || 0;
     const cm = Number(e.cache_miss_tokens) || 0;
+    const prompt = Number(e.prompt_tokens) || 0;
+    const completion = Number(e.completion_tokens) || 0;
+    const total = Number(e.total_tokens || e.total) || 0;
+    // Token 列分两行：第一行「输入 / 输出」，有缓存观测时第二行「缓存 ↓ 读取」。
+    // 旧记录可能只有 total（prompt/completion 都缺省），退化为只显示合计。
+    const tokMain = (prompt || completion)
+      ? fmtNum(prompt) + ' / ' + fmtNum(completion)
+      : fmtNum(total);
+    const tokTitle = '输入 ' + fmtNum(prompt) + ' · 输出 ' + fmtNum(completion) +
+      ' · 合计 ' + fmtNum(total || prompt + completion);
     const tokens = e.usage_missing
       ? '<span class="muted" title="上游未返回 usage，这一条的用量未知">?</span>'
-      : fmtNum(e.total_tokens || e.total || 0) +
+      : '<span title="' + tokTitle + '">' + tokMain + '</span>' +
         (ch + cm > 0
-          ? '<div class="note" title="前缀缓存命中 ' + fmtNum(ch) + ' · 未命中 ' + fmtNum(cm) + '">缓存 ' + usCachePct(ch, cm) + '</div>'
+          ? '<div class="note" title="前缀缓存读取 ' + fmtNum(ch) + ' · 未命中 ' + fmtNum(cm) + ' · 命中率 ' + usCachePct(ch, cm) + '">缓存 ↓ ' + fmtNum(ch) + '</div>'
           : '');
     const statusTag = '<span class="tag ' + (ok ? 'ok' : 'bad') + '">' + esc(e.status == null ? '—' : e.status) + '</span>';
     const protoTag = '<span class="tag mute">' + esc(protoLabel(e.protocol)) + '</span>';
