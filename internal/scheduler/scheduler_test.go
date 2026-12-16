@@ -266,7 +266,7 @@ func TestRefreshBalancesRevivesPlanLimitOnlyAfterCreditIncrease(t *testing.T) {
 		// 余额见底（<=2 分）才进入 12h plan_limit 冷却；残值号走短冷却不依赖基线解冻。
 		p.NoteCredits(uid, 2)
 		p.Update(uid, func(st *pool.State) { st.CreditAt = "2026-12-16T14:30:00+08:00" })
-		lease, err := p.PickUID(uid)
+		lease, err := p.PickUID(uid, 0)
 		if err != nil {
 			t.Fatalf("PickUID(%s): %v", uid, err)
 		}

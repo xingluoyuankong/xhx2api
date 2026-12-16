@@ -37,6 +37,11 @@ type State struct {
 	// 这个基线（真有新到账）时才允许自动解冻，否则重启/定时刷新会把同一个号
 	// 反复放出来撞 1000007、再冷却 12h（2026-12-15 线上实测）。0 = 老状态未记录。
 	PlanBaseline int64 `json:"plan_baseline,omitempty"`
+	// PlanCap 是上游 1000007 教出来的「实际可支付上限」（分）：在需要 N 分的
+	// 请求上被拒（且余额仍有残值）后记为 N-1。短冷却到期后若余额刷新还没
+	// 确认增长，需求 >= N 的请求继续跳过它——否则同一个残值号会被反复选中、
+	// 反复撞 1000007、反复进 5 分钟冷却。0 = 未记录上限。
+	PlanCap int64 `json:"plan_cap,omitempty"`
 
 	// BreakerUntil 是熔断截止（unix 秒）；与 CooldownUntil 分开是因为熔断的
 	// 语义是「上游持续异常」，面板要能单独显示「熔断中」而不是「冷却中」。
@@ -121,6 +126,11 @@ func (p *Pool) Restore(path string) (int, error) {
 		if a := p.auths[st.UID]; a != nil {
 			snapAuth := a.Snapshot()
 			if snapAuth.Credit > 0 {
+				// 账号文件里的余额若比状态文件新且更高（已到账），清掉
+				// plan_limit 学到的上限；同值或更低保留，避免重启即遗忘。
+				if snapAuth.Credit > st.Credits && st.PlanCap > 0 {
+					st.PlanCap = 0
+				}
 				st.Credits = snapAuth.Credit
 			}
 			if snapAuth.CheckedIn != "" {

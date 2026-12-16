@@ -28,6 +28,13 @@ import (
 // ErrNoAccount 池里没有可用账号（全部冷却/禁用/不可用）。
 var ErrNoAccount = errors.New("没有可用账号")
 
+// ErrInsufficientCredits 池里有可用账号，但它们的已知余额都不足以支付本次请求。
+//
+// 与 ErrNoAccount 分开：这是「号都在，但都付不起」。调用方应按额度不足直接
+// 返回 429，不能退回不限余额去试——已知付不起的号打上游必回 1000007，
+// 除了让本次请求失败，还会把本来还能接小额请求的残值号逐个冷却掉。
+var ErrInsufficientCredits = errors.New("账号余额不足以支付本次请求")
+
 // ErrNoCapacity 池里有账号，但全部达到了在途上限。
 //
 // 与 ErrNoAccount 分开是因为处置完全不同：前者要等（几百毫秒后就有位置），
@@ -395,6 +402,9 @@ type Lease struct {
 	Started time.Time
 	pool    *Pool
 	once    sync.Once
+	// need 是选号时传入的余额下限（预估消耗/流式门槛），Release 时用于把
+	// plan_limit 学到的「付不起的门槛」记成 PlanCap；0 表示不限额（x0）。
+	need int64
 }
 
 // Auth 返回租约对应的凭证。
@@ -406,8 +416,9 @@ func (l *Lease) Auth() *auth.Auth {
 }
 
 // PickUID 选指定的账号（会话粘性用）。账号不可用时返回 ErrNoAccount，
-// 由调用方决定是回退到普通 Pick 还是换号。
-func (p *Pool) PickUID(uid string) (*Lease, error) {
+// 已知余额不足以支付 minCredits 时返回 ErrInsufficientCredits，
+// 由调用方决定是回退到普通选号还是换号。
+func (p *Pool) PickUID(uid string, minCredits int64) (*Lease, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	now := time.Now()
@@ -415,15 +426,19 @@ func (p *Pool) PickUID(uid string) (*Lease, error) {
 		return nil, ErrNoAccount
 	}
 	st := p.states[uid]
+	if !p.affordLocked(st, minCredits) {
+		return nil, ErrInsufficientCredits
+	}
 	st.InFlight++
 	st.LastUsed = now.Unix()
-	return &Lease{UID: uid, Started: now, pool: p}, nil
+	return &Lease{UID: uid, Started: now, pool: p, need: minCredits}, nil
 }
 
 // Pick 选一个可用账号并占用一个在途名额。
 //
 // exclude 是本次请求已经失败过的 uid（换号重试时排除，避免在同一个号上打转）。
-// minCredits > 0 时跳过已知余额不足的号（额度冷却还没生效时的兜底）。
+// minCredits > 0 时跳过已知余额不足的号；若可用账号全被余额过滤排除，
+// 返回 ErrInsufficientCredits（不是 ErrNoAccount）。
 func (p *Pool) Pick(exclude map[string]bool, minCredits int64) (*Lease, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -468,6 +483,7 @@ func (p *Pool) pickLocked(exclude map[string]bool, minCredits int64, requireUnde
 	now := time.Now()
 	candidates := make([]string, 0, len(p.order))
 	inflight := map[string]int{}
+	skippedCredits := false
 	for _, uid := range p.order {
 		if exclude != nil && exclude[uid] {
 			continue
@@ -479,13 +495,17 @@ func (p *Pool) pickLocked(exclude map[string]bool, minCredits int64, requireUnde
 		// 已知余额（刷新过余额，或余额为正）低于本次预估消耗的号先跳过：
 		// 大请求不再落到只剩几十分的号上撞 1000007。从没刷过余额的号
 		// （Credits=0 且无 CreditAt）视为未知，不因过滤被排除。
-		if minCredits > 0 && (st.Credits > 0 || st.CreditAt != "") && st.Credits < minCredits {
+		if !p.affordLocked(st, minCredits) {
+			skippedCredits = true
 			continue
 		}
 		inflight[uid] = st.InFlight
 		candidates = append(candidates, uid)
 	}
 	if len(candidates) == 0 {
+		if skippedCredits {
+			return nil, ErrInsufficientCredits
+		}
 		return nil, ErrNoAccount
 	}
 	// 在途上限：先按上限过滤。
@@ -520,7 +540,30 @@ func (p *Pool) pickLocked(exclude map[string]bool, minCredits int64, requireUnde
 	st := p.states[chosen]
 	st.InFlight++
 	st.LastUsed = now.Unix()
-	return &Lease{UID: chosen, Started: now, pool: p}, nil
+	return &Lease{UID: chosen, Started: now, pool: p, need: minCredits}, nil
+}
+
+// affordLocked 报告已知余额能否覆盖本次请求下限（调用方持锁）。
+//
+// 余额未知（Credits=0 且无 CreditAt，从没刷过余额）不因过滤被排除：没有依据
+// 判它付不起。PlanCap 是上游 1000007 教给我们的实际上限：若该号在需要 N 分
+// 的请求上被拒，说明余额不足以支付 N，在余额刷新确认增长前，后续需求 >= N
+// 的请求都跳过它，避免短冷却到期后又撞同一个错误、反复冷却。
+func (p *Pool) affordLocked(st *State, minCredits int64) bool {
+	if minCredits <= 0 {
+		return true
+	}
+	if st == nil {
+		return false
+	}
+	if st.Credits <= 0 && st.CreditAt == "" {
+		return true
+	}
+	bal := st.Credits
+	if st.PlanCap > 0 && st.PlanCap < bal {
+		bal = st.PlanCap
+	}
+	return bal >= minCredits
 }
 
 // pickRoundRobin 从游标位置起找第一个候选，保证「每个号轮流用」而不是随机。
@@ -635,7 +678,7 @@ func (l *Lease) Release(kind *ErrKind, message string, latency time.Duration) {
 		return
 	}
 	l.once.Do(func() {
-		l.pool.release(l.UID, kind, message, latency, l.Started)
+		l.pool.release(l.UID, kind, message, latency, l.Started, l.need)
 	})
 }
 
@@ -647,7 +690,7 @@ func (l *Lease) ReleaseSuccess(latency time.Duration) { l.Release(nil, "", laten
 // upstream 不依赖 pool，pool 也不 import upstream；两者用这个别名在 main 里桥接。
 type ErrKind = string
 
-func (p *Pool) release(uid string, kind *ErrKind, message string, latency time.Duration, started time.Time) {
+func (p *Pool) release(uid string, kind *ErrKind, message string, latency time.Duration, started time.Time, need int64) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	st := p.states[uid]
@@ -698,7 +741,7 @@ func (p *Pool) release(uid string, kind *ErrKind, message string, latency time.D
 	st.Fail++
 	st.FailCount++
 	st.LastError = message
-	p.applyPenaltyLocked(st, *kind, now)
+	p.applyPenaltyLocked(st, *kind, now, need)
 	p.markDirtyLocked()
 }
 
@@ -737,7 +780,7 @@ const (
 	planResidualCool    = 5 * time.Minute
 )
 
-func (p *Pool) applyPenaltyLocked(st *State, kind ErrKind, now time.Time) {
+func (p *Pool) applyPenaltyLocked(st *State, kind ErrKind, now time.Time, need int64) {
 	switch ErrKind(kind) {
 	case "plan_limit":
 		// 1000007 的真实含义是「本次请求预估消耗 > 余额」，不等于余额耗尽：
@@ -746,6 +789,20 @@ func (p *Pool) applyPenaltyLocked(st *State, kind ErrKind, now time.Time) {
 		// 余额低于最低扣费（2 分）或未知时才按旧的 12h 额度冷却。
 		if st.Credits > residualCreditFloor {
 			st.PlanBaseline = 0
+			// 这次被拒说明该号当前连 need 分的请求都付不起：记成 PlanCap
+			// （need-1，最低 residualCreditFloor——再低与「未记录」的 0 无
+			// 法区分，且所有付费请求的门槛本来就高于它）。后续同等或更大
+			// 的请求在余额刷新确认增长前不再选它，避免 5 分钟短冷却到期后
+			// 又派同一个请求上去撞 1000007、反复冷却。
+			if need > 0 {
+				cap := need - 1
+				if cap < residualCreditFloor {
+					cap = residualCreditFloor
+				}
+				if st.PlanCap == 0 || cap < st.PlanCap {
+					st.PlanCap = cap
+				}
+			}
 			st.CooldownUntil = cooldownUntil(now, planResidualCool)
 			st.CooldownKind = "plan_low"
 			st.CooldownNote = fmt.Sprintf("余额仅剩 %d，仅够小额请求（短冷却）", st.Credits)
@@ -924,6 +981,7 @@ func (p *Pool) SetDisabled(uid string, disabled bool) bool {
 		st.CooldownKind = ""
 		st.CooldownNote = ""
 		st.PlanBaseline = 0
+		st.PlanCap = 0
 		st.BreakerUntil = 0
 		st.SessionDead = 0
 		st.LastError = ""
@@ -989,6 +1047,7 @@ func (p *Pool) Revive(uid string) bool {
 	st.CooldownKind = ""
 	st.CooldownNote = ""
 	st.PlanBaseline = 0
+	st.PlanCap = 0
 	st.BreakerUntil = 0
 	st.DegradeUntil = 0
 	st.FailCount = 0
@@ -1015,6 +1074,7 @@ func (p *Pool) RevivePlanLimit(uid string) bool {
 	st.CooldownKind = ""
 	st.CooldownNote = ""
 	st.PlanBaseline = 0
+	st.PlanCap = 0
 	st.FailCount = 0
 	st.LastError = ""
 	p.markDirtyLocked()
@@ -1022,6 +1082,10 @@ func (p *Pool) RevivePlanLimit(uid string) bool {
 }
 
 // NoteCredits 更新已知积分（余额刷新/拒绝报文里拿到的值）。
+//
+// 只有余额相对旧快照确实增加（到账/充值）才清除 plan_limit 学到的 PlanCap；
+// 同值刷新必须保留——否则每 5 分钟一次的余额刷新会把同一个付不起的号重新
+// 放出来，冷却到期再撞 1000007，形成「多次冷却 + 多次失败」的循环。
 func (p *Pool) NoteCredits(uid string, credits int64) {
 	if credits < 0 {
 		return
@@ -1029,6 +1093,9 @@ func (p *Pool) NoteCredits(uid string, credits int64) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if st := p.states[uid]; st != nil {
+		if credits > st.Credits && st.PlanCap > 0 {
+			st.PlanCap = 0
+		}
 		st.Credits = credits
 		p.markDirtyLocked()
 	}

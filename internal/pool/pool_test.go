@@ -99,7 +99,7 @@ func TestPlanLimitResidualBalanceShortsCooldown(t *testing.T) {
 	p := newTestPool(t, "a")
 	p.NoteCredits("a", 15)
 	p.Update("a", func(st *State) { st.CreditAt = "2026-12-16T14:30:00+08:00" })
-	lease, err := p.PickUID("a")
+	lease, err := p.PickUID("a", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -119,9 +119,91 @@ func TestPlanLimitResidualBalanceShortsCooldown(t *testing.T) {
 	}
 	// 短冷却到期后账号重新可选（不像 12h 冷却那样整半天退出）。
 	p.Update("a", func(st *State) { st.CooldownUntil = 0 })
-	if _, err := p.PickUID("a"); err != nil {
+	if _, err := p.PickUID("a", 0); err != nil {
 		t.Fatalf("短冷却结束后应可选: %v", err)
 	}
+}
+
+// TestPlanLimitResidualRecordsPlanCapAndSkipsRepeatedFailure 守「短冷却到期后
+// 不拿同一个残值号反复撞 1000007」：余额 15 分的号在需要 3 分的请求上被拒
+// （余额快照偏高 / 实际更低）后记下 PlanCap=2；余额刷新返回同值不清上限，
+// 后续付费请求直接跳过它；只有余额确实增长（到账）才放出来。
+func TestPlanLimitResidualRecordsPlanCapAndSkipsRepeatedFailure(t *testing.T) {
+	p := newTestPool(t, "a")
+	p.NoteCredits("a", 15)
+	p.Update("a", func(st *State) { st.CreditAt = "2026-12-16T14:30:00+08:00" })
+	lease, err := p.Pick(nil, 3)
+	if err != nil {
+		t.Fatalf("余额 15 付得起 3 分: %v", err)
+	}
+	if lease.UID != "a" {
+		t.Fatalf("应选到 a，得到 %s", lease.UID)
+	}
+	kind := "plan_limit"
+	lease.Release(&kind, "额度不足", time.Second)
+	st, _ := p.Get("a")
+	if st.CooldownKind != "plan_low" {
+		t.Fatalf("残值号应进 plan_low 短冷却: %+v", st)
+	}
+	if st.PlanCap != 2 || st.Credits != 15 {
+		t.Fatalf("3 分请求失败应记 PlanCap=2 且保留余额快照 15: %+v", st)
+	}
+	// 模拟 5 分钟短冷却到期 + 余额刷新返回同值 15：上限保留，不再被选中。
+	p.Update("a", func(st *State) {
+		st.CooldownUntil, st.CooldownKind, st.CooldownNote = 0, "", ""
+	})
+	p.NoteCredits("a", 15)
+	if _, err := p.Pick(nil, 3); err != ErrInsufficientCredits {
+		t.Fatalf("短冷却到期但余额未增长，付费请求不应再选它，得到 %v", err)
+	}
+	if _, err := p.PickUID("a", 3); err != ErrInsufficientCredits {
+		t.Fatalf("会话粘性同样不应再选受限号，得到 %v", err)
+	}
+	// x0 免费请求（minCredits=0）不收费，仍可走它。
+	lease, err = p.Pick(nil, 0)
+	if err != nil {
+		t.Fatalf("免费请求不该受余额上限影响: %v", err)
+	}
+	lease.ReleaseSuccess(0)
+	// 余额到账（15 -> 315）才清掉上限。
+	p.NoteCredits("a", 315)
+	st, _ = p.Get("a")
+	if st.PlanCap != 0 {
+		t.Fatalf("余额增长应清掉 PlanCap: %+v", st)
+	}
+	if _, err := p.Pick(nil, 3); err != nil {
+		t.Fatalf("余额增长后应可再选: %v", err)
+	}
+}
+
+// TestPlanCapOnlyBlocksRequestsAtOrAboveFailedNeed 守 PlanCap 只封住「同等或
+// 更大」的请求：余额 99 的号在需要 80 分的请求上失败后，需要 50 分的请求
+// 仍可继续用它，不因一次失败把整个残值号废掉。
+func TestPlanCapOnlyBlocksRequestsAtOrAboveFailedNeed(t *testing.T) {
+	p := newTestPool(t, "a")
+	p.NoteCredits("a", 99)
+	p.Update("a", func(st *State) { st.CreditAt = "2026-12-16T14:30:00+08:00" })
+	lease, err := p.Pick(nil, 80)
+	if err != nil {
+		t.Fatalf("余额 99 付得起 80 分: %v", err)
+	}
+	kind := "plan_limit"
+	lease.Release(&kind, "额度不足", time.Second)
+	st, _ := p.Get("a")
+	if st.PlanCap != 79 {
+		t.Fatalf("80 分请求失败应记 PlanCap=79: %+v", st)
+	}
+	p.Update("a", func(st *State) {
+		st.CooldownUntil, st.CooldownKind, st.CooldownNote = 0, "", ""
+	})
+	if _, err := p.Pick(nil, 80); err != ErrInsufficientCredits {
+		t.Fatalf("需要 80 分的请求应被 PlanCap 挡住，得到 %v", err)
+	}
+	lease, err = p.Pick(nil, 50)
+	if err != nil {
+		t.Fatalf("需要 50 分的请求仍应可用: %v", err)
+	}
+	lease.ReleaseSuccess(0)
 }
 
 // TestPlanLimitLowBalanceLongCooldownAndRevive 守「余额 <= 最低扣费才按 12h 冷却，
@@ -130,7 +212,7 @@ func TestPlanLimitLowBalanceLongCooldownAndRevive(t *testing.T) {
 	p := newTestPool(t, "a")
 	p.NoteCredits("a", 2)
 	p.Update("a", func(st *State) { st.CreditAt = "2026-12-16T14:30:00+08:00" })
-	lease, err := p.PickUID("a")
+	lease, err := p.PickUID("a", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -152,17 +234,17 @@ func TestPlanLimitLowBalanceLongCooldownAndRevive(t *testing.T) {
 	if !st.Paused {
 		t.Fatalf("自动解冻不该清除人工暂停: %+v", st)
 	}
-	if _, err := p.PickUID("a"); err == nil {
+	if _, err := p.PickUID("a", 0); err == nil {
 		t.Fatal("人工暂停的号解冻后仍不应被选中")
 	}
 	p.SetPaused("a", false)
-	if _, err := p.PickUID("a"); err != nil {
+	if _, err := p.PickUID("a", 0); err != nil {
 		t.Fatalf("取消暂停后应可选: %v", err)
 	}
 
 	// 余额恰好 0：基线不能记 0（否则首次刷新到 300 会被当成基线写死）。
 	p.NoteCredits("a", 0)
-	lease, _ = p.PickUID("a")
+	lease, _ = p.PickUID("a", 0)
 	lease.Release(&kind, "额度不足", time.Second)
 	st, _ = p.Get("a")
 	if st.CooldownKind != "plan_limit" || st.PlanBaseline != 1 {
@@ -210,9 +292,14 @@ func TestPickSkipsAccountsWithInsufficientCredits(t *testing.T) {
 		lease.ReleaseSuccess(0)
 	}
 
-	// 把 high 与 unknown 都排除后，过滤条件下无可用号 → ErrNoAccount（调用方会退回不限余额）。
-	if _, err := p.Pick(map[string]bool{"high": true, "unknown": true}, 100); err != ErrNoAccount {
-		t.Fatalf("无付得起的号应返回 ErrNoAccount, got %v", err)
+	// 把 high 与 unknown 都排除后，剩余可用号（low/zero）都被余额过滤排除 →
+	// ErrInsufficientCredits（调用方直接按额度不足 429，不再退回不限余额去撞 1000007）。
+	if _, err := p.Pick(map[string]bool{"high": true, "unknown": true}, 100); err != ErrInsufficientCredits {
+		t.Fatalf("无付得起的号应返回 ErrInsufficientCredits, got %v", err)
+	}
+	// 没有可用账号（全冷却/禁用）才是 ErrNoAccount。
+	if _, err := p.Pick(map[string]bool{"low": true, "high": true, "zero": true, "unknown": true}, 100); err != ErrNoAccount {
+		t.Fatalf("全部被排除应返回 ErrNoAccount, got %v", err)
 	}
 	// 小额请求（需要 3 分）：low(10) 可用。
 	if _, err := p.Pick(map[string]bool{"high": true, "unknown": true, "zero": true}, 3); err != nil {
@@ -404,7 +491,7 @@ func TestClientErrorDoesNotPunish(t *testing.T) {
 
 func TestPickUIDAndPause(t *testing.T) {
 	p := newTestPool(t, "a", "b")
-	lease, err := p.PickUID("b")
+	lease, err := p.PickUID("b", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -413,11 +500,11 @@ func TestPickUIDAndPause(t *testing.T) {
 	}
 	lease.ReleaseSuccess(0)
 	p.SetPaused("b", true)
-	if _, err := p.PickUID("b"); err == nil {
+	if _, err := p.PickUID("b", 0); err == nil {
 		t.Fatal("暂停账号不该被选中")
 	}
 	p.SetPaused("b", false)
-	if _, err := p.PickUID("b"); err != nil {
+	if _, err := p.PickUID("b", 0); err != nil {
 		t.Fatalf("恢复后应可选: %v", err)
 	}
 }
@@ -681,7 +768,7 @@ func TestNoteTokenRenewedClearsOnlyAutoDisable(t *testing.T) {
 	p.mu.Lock()
 	st := p.states["a"]
 	for i := 0; i < 3; i++ {
-		p.applyPenaltyLocked(st, "session_dead", time.Now())
+		p.applyPenaltyLocked(st, "session_dead", time.Now(), 0)
 	}
 	p.mu.Unlock()
 	stA, _ := p.Get("a")

@@ -1263,43 +1263,29 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 
 // pickForRequest 选号：优先复用会话已绑定的账号（若仍可用且余额够付）。
 //
-// minCredits > 0 时先跳过已知余额低于预估消耗的号（残值号只接小额请求）；
-// 若过滤后没有任何可用号，退回不限余额的老行为让池里仅剩的号也去试，
-// 不因过滤直接把请求拒掉。
+// minCredits > 0 时跳过已知余额低于预估消耗的号（残值号只接小额请求）。
+// 过滤后没有任何付得起的可用号时，直接返回 ErrInsufficientCredits（对外
+// 429 insufficient_quota），**不再退回不限余额去试**：拿已知付不起的号打
+// 上游必回 1000007，除了本次失败，还会把本来还能接小额请求的残值号逐个
+// 冷却掉；换号预算耗尽后客户端拿到的仍是 429，白白多制造几次冷却与失败。
 //
 // 全部账号在途满时会最多等 QueueWait（默认 2s）——上游单号并发超过 10-12
 // 就回 429，等一个正在返回的请求比撞限流划算。
 func (h *Handler) pickForRequest(ctx context.Context, sessionKey string, excluded map[string]bool, minCredits int64) (*pool.Lease, error) {
 	if h.cfg.Session != nil && sessionKey != "" {
 		if uid, ok := h.cfg.Session.Lookup(sessionKey); ok && !excluded[uid] {
-			if affordable(h.cfg.Pool, uid, minCredits) {
-				if lease, err := h.cfg.Pool.PickUID(uid); err == nil {
-					return lease, nil
-				}
+			lease, err := h.cfg.Pool.PickUID(uid, minCredits)
+			if err == nil {
+				return lease, nil
+			}
+			if errors.Is(err, pool.ErrNoAccount) {
 				h.cfg.Session.Forget(sessionKey)
 			}
+			// ErrInsufficientCredits：号还在，只是本次付不起；保留粘性映射
+			// （下次小额请求仍可回到它），本次交给普通选号。
 		}
 	}
-	lease, err := h.cfg.Pool.PickWait(ctx, excluded, minCredits, h.cfg.QueueWait)
-	if err != nil && minCredits > 0 && errors.Is(err, pool.ErrNoAccount) {
-		return h.cfg.Pool.PickWait(ctx, excluded, 0, h.cfg.QueueWait)
-	}
-	return lease, err
-}
-
-// affordable 报告账号余额是否够覆盖本次预估消耗（余额未知视为够）。
-func affordable(p *pool.Pool, uid string, minCredits int64) bool {
-	if minCredits <= 0 || p == nil {
-		return true
-	}
-	st, ok := p.Get(uid)
-	if !ok {
-		return false
-	}
-	if st.Credits <= 0 && st.CreditAt == "" {
-		return true
-	}
-	return st.Credits >= minCredits
+	return h.cfg.Pool.PickWait(ctx, excluded, minCredits, h.cfg.QueueWait)
 }
 
 // serveStream 把上游流写给客户端。
@@ -1465,6 +1451,10 @@ func classifyErr(err error, status int, body string) pool.ErrKind {
 	case errors.Is(err, upstream.ErrReasoningExhausted):
 		// 思考吃光额度是 max_tokens 太小，不是账号的问题。
 		return "client"
+	case errors.Is(err, pool.ErrInsufficientCredits):
+		// 池里没有余额够付的可用号：与上游 ErrPlanLimit 同类（对外 429
+		// insufficient_quota），只是这次在网关侧就判出来了，没打上游。
+		return "plan_limit"
 	case errors.Is(err, pool.ErrNoAccount):
 		return "none"
 	case errors.Is(err, context.Canceled):
@@ -1524,6 +1514,11 @@ func shouldRotate(kind pool.ErrKind) bool {
 // 半截报文）只进网关日志与面板的请求明细（requestTrace.errMsg / 账号
 // last_error）。不做「替换密钥后回显」——局部替换挡不住其它敏感字段。
 func errorResponse(err error, kind pool.ErrKind, counts pool.Counts) (int, string, string) {
+	if errors.Is(err, pool.ErrInsufficientCredits) {
+		// 选号阶段就判出「所有可用账号余额都不够付本次请求」：与上游
+		// ErrPlanLimit 同一对外口径（429 / rate_limit_error / insufficient_quota）。
+		return http.StatusTooManyRequests, "insufficient_quota", "上游账号额度不足，请稍后重试"
+	}
 	if errors.Is(err, pool.ErrNoAccount) {
 		if counts.Total == 0 {
 			return http.StatusServiceUnavailable, "no_account", "网关没有配置任何账号，请先在面板导入小浣熊账号"
