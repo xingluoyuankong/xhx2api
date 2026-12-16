@@ -1029,6 +1029,56 @@ func TestV2BudgetSoftFallbackKeepsServing(t *testing.T) {
 	}
 }
 
+// TestStreamSchedulingBalancesDailyUsage 守流式选号三级排序的端到端闭环：
+// 两个号在途都是 0 时，优先选当天调用次数/ token 更少的号，所以连续两次
+// 流式请求会落到不同账号上；服务完成后 handler 必须把当天请求数与 token
+// 写回账号状态（NoteUsage），否则排序永远并列、退化成轮转。
+func TestStreamSchedulingBalancesDailyUsage(t *testing.T) {
+	env := setupEnv(t, sseChat("raccoon-8c4485", "ok"), "1001", "1002")
+	streamReq := map[string]any{
+		"model": "raccoon-8c4485", "stream": true,
+		"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+	}
+	for i := 0; i < 4; i++ {
+		resp := env.post(t, "/v1/chat/completions", streamReq)
+		if resp.StatusCode != 200 {
+			raw, _ := io.ReadAll(resp.Body)
+			t.Fatalf("第 %d 次流式失败，HTTP %d: %s", i+1, resp.StatusCode, raw)
+		}
+		_ = readSSE(t, resp)
+	}
+	byUID := map[string]pool.Entry{}
+	for _, e := range env.pool.List() {
+		byUID[e.UID] = e
+	}
+	for _, uid := range []string{"1001", "1002"} {
+		e := byUID[uid]
+		if e.DailyRequests != 2 || e.DailyTokens != 2*19 {
+			t.Fatalf("uid %s 当天统计 = %d 次/%d tok，期望 2 次/38 tok（sseChat total=19）；"+
+				"四轮流式应被均匀摊到两个号上", uid, e.DailyRequests, e.DailyTokens)
+		}
+	}
+
+	// 非流式 v1 也计入当天统计（排序依据是账号当天整体用量，不只流式）。
+	plainReq := map[string]any{
+		"model":    "raccoon-8c4485",
+		"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+	}
+	resp := env.post(t, "/v1/chat/completions", plainReq)
+	if resp.StatusCode != 200 {
+		raw, _ := io.ReadAll(resp.Body)
+		t.Fatalf("非流式失败 HTTP %d: %s", resp.StatusCode, raw)
+	}
+	var sumReq, sumTok int64
+	for _, e := range env.pool.List() {
+		sumReq += e.DailyRequests
+		sumTok += e.DailyTokens
+	}
+	if sumReq != 5 || sumTok != 5*19 {
+		t.Fatalf("非流式成功后当天合计 = %d 次/%d tok，期望 5 次/95 tok", sumReq, sumTok)
+	}
+}
+
 // TestPlanLimitPublicErrorIs429 守「账号池积分不足对外统一 429 insufficient_quota」。
 //
 // 上游 400 + code 1000007「积分余额不足」说的是网关账号池里某个号的余额，不能把

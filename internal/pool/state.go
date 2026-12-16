@@ -73,6 +73,28 @@ type State struct {
 	Success      int64 `json:"success,omitempty"`
 	Fail         int64 `json:"fail,omitempty"`
 	AvgLatencyMS int64 `json:"avg_latency_ms,omitempty"`
+
+	// DailyDate 是 DailyRequests / DailyTokens 所属的自然日（本地时区 YYYY-MM-DD）。
+	// 跨天在选号/结算/恢复时惰性归零，不需要定时任务。
+	DailyDate string `json:"daily_date,omitempty"`
+	// DailyRequests / DailyTokens 当天该号成功服务的请求数与 token 总量：
+	// 流式（v2）选号的三级排序后两级（在途并发 → 当天请求数 → 当天 token），
+	// 用来摊平单号吞吐、压 200109 风控面。
+	DailyRequests int64 `json:"daily_requests,omitempty"`
+	DailyTokens   int64 `json:"daily_tokens,omitempty"`
+}
+
+// dailyDateOf 返回 now 本地时区的自然日键。
+func dailyDateOf(now time.Time) string { return now.Format("2006-01-02") }
+
+// ensureDayLocked 跨天时把当天计数清零（调用方持锁）。
+func ensureDayLocked(st *State, now time.Time) {
+	today := dailyDateOf(now)
+	if st.DailyDate != today {
+		st.DailyDate = today
+		st.DailyRequests = 0
+		st.DailyTokens = 0
+	}
 }
 
 // snapshot 是 state.json 的顶层形状。
@@ -131,6 +153,11 @@ func (p *Pool) Restore(path string) (int, error) {
 		st.InFlight = 0
 		if st.Priority <= 0 {
 			st.Priority = 100
+		}
+		if st.DailyDate != dailyDateOf(time.Now()) {
+			st.DailyDate = ""
+			st.DailyRequests = 0
+			st.DailyTokens = 0
 		}
 		p.states[st.UID] = st
 		// 账号文件里的积分/签到是更权威的落点（用户可能手工改过）。

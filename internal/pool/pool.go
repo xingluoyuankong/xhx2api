@@ -101,27 +101,31 @@ type Config struct {
 
 // Entry 是对外（面板）的账号视图。
 type Entry struct {
-	UID           string  `json:"uid"`
-	Nickname      string  `json:"nickname"`
-	Disabled      bool    `json:"disabled"`
-	Paused        bool    `json:"paused"`
-	CooldownUntil int64   `json:"cooldown_until"` // unix 秒；0 = 不在冷却
-	CooldownKind  string  `json:"cooldown_kind,omitempty"`
-	CooldownNote  string  `json:"cooldown_note,omitempty"`
-	BreakerUntil  int64   `json:"breaker_until"`
-	DegradeUntil  int64   `json:"degrade_until"`
-	FailCount     int     `json:"fail_count"`
-	InFlight      int     `json:"in_flight"`
-	Credits       int64   `json:"credits"`
-	CreditAt      string  `json:"credit_at,omitempty"`
-	CheckedIn     string  `json:"checked_in"`
-	LastError     string  `json:"last_error,omitempty"`
-	LastUsed      int64   `json:"last_used"`
-	LastSuccess   int64   `json:"last_success"`
-	Total         int64   `json:"total"`
-	Success       int64   `json:"success"`
-	Fail          int64   `json:"fail"`
-	AvgLatencyMS  int64   `json:"avg_latency_ms"`
+	UID           string `json:"uid"`
+	Nickname      string `json:"nickname"`
+	Disabled      bool   `json:"disabled"`
+	Paused        bool   `json:"paused"`
+	CooldownUntil int64  `json:"cooldown_until"` // unix 秒；0 = 不在冷却
+	CooldownKind  string `json:"cooldown_kind,omitempty"`
+	CooldownNote  string `json:"cooldown_note,omitempty"`
+	BreakerUntil  int64  `json:"breaker_until"`
+	DegradeUntil  int64  `json:"degrade_until"`
+	FailCount     int    `json:"fail_count"`
+	InFlight      int    `json:"in_flight"`
+	Credits       int64  `json:"credits"`
+	CreditAt      string `json:"credit_at,omitempty"`
+	CheckedIn     string `json:"checked_in"`
+	LastError     string `json:"last_error,omitempty"`
+	LastUsed      int64  `json:"last_used"`
+	LastSuccess   int64  `json:"last_success"`
+	Total         int64  `json:"total"`
+	Success       int64  `json:"success"`
+	Fail          int64  `json:"fail"`
+	AvgLatencyMS  int64  `json:"avg_latency_ms"`
+	// DailyRequests / DailyTokens 是当天该号成功服务的请求数与 token（流式
+	// 调度三级排序的后两级；跨天自动归零）。
+	DailyRequests int64   `json:"daily_requests,omitempty"`
+	DailyTokens   int64   `json:"daily_tokens,omitempty"`
 	SessionDead   int     `json:"session_dead"`
 	Weight        float64 `json:"weight"`
 	ExpiresAt     int64   `json:"expires_at"`
@@ -441,6 +445,12 @@ type Lease struct {
 	v2 bool
 	// overBudget 表示这是「全池 v2 预算耗尽后」的软回退放行。
 	overBudget bool
+	// served 表示这次租约真实服务完了一次请求（调用方在成功收尾前调
+	// NoteUsage 置位）：只有这种才进当天请求数/token 统计。重试前主动
+	// ReleaseSuccess 的「假成功」不计，否则一次重试能虚增当天调用数。
+	served bool
+	// tokens 是本次真实用量（当天统计用，NoteUsage 写入）。
+	tokens int64
 }
 
 // Auth 返回租约对应的凭证。
@@ -636,20 +646,64 @@ func (p *Pool) pickLocked(exclude map[string]bool, minCredits int64, requireUnde
 	}
 
 	var chosen string
-	switch p.cfg.Strategy {
-	case StrategyPriority:
-		chosen = p.pickPriority(candidates)
-	case StrategyWeighted:
-		chosen = p.pickWeighted(candidates, now)
-	case StrategyLeastInflight:
-		chosen = p.pickLeastInflight(candidates, inflight)
-	default:
-		chosen = p.pickRoundRobin(candidates)
+	if v2 {
+		// 流式（v2）专用三级排序：在途并发最少 → 当天调用次数最少 → 当天
+		// token 最少，仍相同则轮转。前两级把流量摊给最闲、当天最省着用的号，
+		// 各级都直接对应 200109 风控看到的单号吞吐/频率特征。
+		chosen = p.pickStreamBalanced(candidates, inflight, now)
+	} else {
+		switch p.cfg.Strategy {
+		case StrategyPriority:
+			chosen = p.pickPriority(candidates)
+		case StrategyWeighted:
+			chosen = p.pickWeighted(candidates, now)
+		case StrategyLeastInflight:
+			chosen = p.pickLeastInflight(candidates, inflight)
+		default:
+			chosen = p.pickRoundRobin(candidates)
+		}
 	}
 	st := p.states[chosen]
 	st.InFlight++
 	st.LastUsed = now.Unix()
 	return &Lease{UID: chosen, Started: now, pool: p, need: minCredits, v2: v2, overBudget: overBudget}, nil
+}
+
+// pickStreamBalanced 流式（v2）选号：按字典序最小
+// (在途并发, 当天调用次数, 当天 token 总量)，完全并列时走轮转。
+// 调用方持锁；candidates 非空。
+func (p *Pool) pickStreamBalanced(candidates []string, inflight map[string]int, now time.Time) string {
+	first := candidates[0]
+	st0 := p.states[first]
+	ensureDayLocked(st0, now)
+	best := [3]int64{int64(inflight[first]), st0.DailyRequests, st0.DailyTokens}
+	tied := []string{first}
+	for _, uid := range candidates[1:] {
+		st := p.states[uid]
+		ensureDayLocked(st, now)
+		cur := [3]int64{int64(inflight[uid]), st.DailyRequests, st.DailyTokens}
+		switch {
+		case tupleLess(cur, best):
+			best = cur
+			tied = append(tied[:0], uid)
+		case cur == best:
+			tied = append(tied, uid)
+		}
+	}
+	if len(tied) == 1 {
+		return tied[0]
+	}
+	return p.pickRoundRobin(tied)
+}
+
+// tupleLess 返回 a 是否按字典序严格小于 b。
+func tupleLess(a, b [3]int64) bool {
+	for i := range a {
+		if a[i] != b[i] {
+			return a[i] < b[i]
+		}
+	}
+	return false
 }
 
 // affordLocked 报告已知余额能否覆盖本次请求下限（调用方持锁）。
@@ -787,8 +841,22 @@ func (l *Lease) Release(kind *ErrKind, message string, latency time.Duration) {
 		return
 	}
 	l.once.Do(func() {
-		l.pool.release(l.UID, kind, message, latency, l.Started, l.need, l.v2)
+		l.pool.release(l.UID, kind, message, latency, l.Started, l.need, l.v2, l.served, l.tokens)
 	})
+}
+
+// NoteUsage 标记这次租约真实服务完一次请求，并记下用量（当天调度统计用）。
+//
+// 必须在成功收尾的 ReleaseSuccess 之前调用；重试循环里那些「先释放再换号/修
+// 参数重试」的 ReleaseSuccess 不调它，所以不会被算成当天调用。
+func (l *Lease) NoteUsage(tokens int64) {
+	if l == nil {
+		return
+	}
+	l.served = true
+	if tokens > 0 {
+		l.tokens += tokens
+	}
 }
 
 // ReleaseSuccess 是 Release(nil) 的语义糖。
@@ -799,7 +867,7 @@ func (l *Lease) ReleaseSuccess(latency time.Duration) { l.Release(nil, "", laten
 // upstream 不依赖 pool，pool 也不 import upstream；两者用这个别名在 main 里桥接。
 type ErrKind = string
 
-func (p *Pool) release(uid string, kind *ErrKind, message string, latency time.Duration, started time.Time, need int64, stream bool) {
+func (p *Pool) release(uid string, kind *ErrKind, message string, latency time.Duration, started time.Time, need int64, stream, served bool, tokens int64) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	st := p.states[uid]
@@ -836,6 +904,13 @@ func (p *Pool) release(uid string, kind *ErrKind, message string, latency time.D
 		st.FailCount = 0
 		st.SessionDead = 0
 		st.LastSuccess = now.Unix()
+		if served {
+			ensureDayLocked(st, now)
+			st.DailyRequests++
+			if tokens > 0 {
+				st.DailyTokens += tokens
+			}
+		}
 		// 并发在途的另一次成功不能抹掉仍在生效的账号级硬冷却。
 		//
 		// 2026-12-16 线上实测（uid 8098992）：16:10:38 被 200109 风控锁写 30m 冷却，
@@ -1081,6 +1156,7 @@ func (p *Pool) List() []Entry {
 			LastUsed: st.LastUsed, LastSuccess: st.LastSuccess,
 			Total: st.Total, Success: st.Success, Fail: st.Fail,
 			AvgLatencyMS: st.AvgLatencyMS, SessionDead: st.SessionDead,
+			DailyRequests: st.DailyRequests, DailyTokens: st.DailyTokens,
 			Weight:    round2(p.weightOf(st, now)),
 			ExpiresAt: snap.ExpiresAt, ImportedAt: snap.ImportedAt,
 			FilePath: a.FilePath, HasRefresh: snap.RefreshToken != "",

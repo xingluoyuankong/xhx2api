@@ -1286,6 +1286,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		// 不把 max_tokens 放大到 8192——输出 token 必须对得上输入 max_tokens。
 		promptTokens, completionTokens, total := tokenCounts(obj["usage"])
 		cacheHit, cacheMiss := usageCacheCounts(obj["usage"], true)
+		lease.NoteUsage(total)
 		lease.ReleaseSuccess(time.Since(callStart))
 		if tr != nil {
 			tr.prompt, tr.completion, tr.total = promptTokens, completionTokens, total
@@ -1406,6 +1407,11 @@ func (h *Handler) serveStream(w http.ResponseWriter, r *http.Request, stream io.
 	if estTokens > 0 && total > 0 {
 		lease.ChargeV2(total - estTokens)
 	}
+	servedTokens := total
+	if servedTokens <= 0 {
+		servedTokens = estTokens
+	}
+	lease.NoteUsage(servedTokens)
 	lease.ReleaseSuccess(time.Since(started))
 	if tr != nil {
 		tr.prompt, tr.completion, tr.total = promptTokens, completionTokens, total
