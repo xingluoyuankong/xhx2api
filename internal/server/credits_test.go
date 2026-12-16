@@ -42,4 +42,12 @@ func TestEstimateRequestCredits(t *testing.T) {
 	if low := estimateRequestCredits(big, "x0.25"); low >= got {
 		t.Fatalf("x0.25 预估 %d 应低于 x1 的 %d", low, got)
 	}
+	// 目录未加载/模型不在目录：按 x1 保守估算，不能退化成 0 放行（否则重启后
+	// 目录就绪前的大请求会打到残值号上撞 1000007）。
+	if unknown := requestMinCredits(big, "", false); unknown != got {
+		t.Fatalf("目录未知时预估 = %d, want x1 的 %d", unknown, got)
+	}
+	if known := requestMinCredits(big, "x0", true); known != 0 {
+		t.Fatalf("目录已知 x0 应不限制，得到 %d", known)
+	}
 }

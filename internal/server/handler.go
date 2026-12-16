@@ -954,10 +954,8 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	body = upstream.PrepareBody(body)
 	// 选号时按预估消耗跳过付不起的残值号：把大请求导给余额富足的号，
 	// 残值留给小额请求（余额耗尽前继续发挥）。免费模型 / 目录外模型保守处理。
-	needCredits := int64(0)
-	if mi, ok := h.cfg.Upstream.ResolveModel(model); ok {
-		needCredits = estimateRequestCredits(body, mi.Credits)
-	}
+	mi, modelKnown := h.cfg.Upstream.ResolveModel(model)
+	needCredits := requestMinCredits(body, mi.Credits, modelKnown)
 	// max_tokens 严格透传客户端值后，很小的额度会让思考型模型一帧不吐
 	// （空流）。空流要按「预算不足」处理，不能当账号/上游故障去换号、罚号
 	// （2026-12-16 实测：mt=16 的请求把 3 个无辜账号各打了一次 server 失败，

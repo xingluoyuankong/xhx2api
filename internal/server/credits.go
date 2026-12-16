@@ -65,6 +65,16 @@ func estimatePromptTokens(body []byte) int64 {
 	return ascii/4 + wide/3
 }
 
+// requestMinCredits 按目录倍率取本次请求的余额下限；目录未加载或模型不在目录
+// 时按 x1 保守估计——不能因为查不到倍率就当成 0 放行，否则重启后目录尚未加载
+// 的几秒里大请求会按轮转打到残值号上撞 1000007（2026-12-16 部署时实测）。
+func requestMinCredits(body []byte, credits string, found bool) int64 {
+	if !found {
+		credits = "x1"
+	}
+	return estimateRequestCredits(body, credits)
+}
+
 // estimateRequestCredits 返回本次请求需要的余额下限（分；0 = 免费模型不限制）。
 //
 // 倍率为 x0（限免）时上游不扣分，不做余额过滤。
