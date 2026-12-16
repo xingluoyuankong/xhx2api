@@ -28,6 +28,8 @@ services:
     image: ghcr.io/rsfree/xhx2api:${XHX2API_IMAGE_TAG:-latest}
     container_name: xhx2api
     restart: unless-stopped
+    # PID 1 由 docker-init(tini) 承担，回收无头 Chrome 的孤儿子进程（防 zombie 累积）。
+    init: true
     user: "${PUID:-10001}:${PGID:-10001}"
     # 覆盖镜像默认的 `-config /app/config.json`，指到目录挂载里（迁移步骤见 README）。
     entrypoint: ["/app/xhx2api", "-config", "/app/conf/config.json"]

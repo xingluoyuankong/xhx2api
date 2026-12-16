@@ -26,6 +26,8 @@ services:
     image: xhx2api:latest
     container_name: xhx2api
     restart: unless-stopped
+    # PID 1 由 docker-init(tini) 承担，回收无头 Chrome 的孤儿子进程（防 zombie 累积）。
+    init: true
     # 容器以 uid 10001 运行；宿主机目录属主不同时用 PUID/PGID 覆盖。
     user: "${PUID:-10001}:${PGID:-10001}"
     entrypoint: ["/app/xhx2api", "-config", "/app/conf/config.json"]

@@ -7,6 +7,9 @@ services:
     image: xhx2api:latest
     container_name: xhx2api
     restart: unless-stopped
+    # 容器主进程是 PID 1：无头 Chrome 的孤儿子进程要 docker-init(tini) 回收，
+    # 否则每铸一次验证码就留一批 zombie（长时间累积会顶满进程表）。
+    init: true
     # 容器以 uid 10001 运行。宿主机挂载目录属主不同会导致
     # 「写入 auths/*.json.tmp 失败 permission denied」，三种解法任选：
     #   1) 让容器以你自己的 uid 运行：PUID=$(id -u) PGID=$(id -g) docker compose up -d
