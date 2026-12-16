@@ -237,9 +237,12 @@ button.xs.chip { min-height: 28px; }
 .acc.req tbody tr { cursor: default; }
 .acc.zebra tbody tr:nth-child(even) { background: color-mix(in srgb, var(--surface-2) 55%, transparent); }
 .acc.zebra tbody tr:hover { background: var(--surface-2); }
-.acc .who { min-width: 118px; max-width: 200px; }
+.acc .who { min-width: 150px; max-width: 280px; }
 .who .nm { font-weight: 550; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.who .nm .tag { flex: none; }
+.who .nm .ph { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--mono); font-variant-numeric: tabular-nums; }
 .who .id { font-family: var(--mono); font-size: 11.5px; color: var(--ink-3); margin-top: 1px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.req-who .ph { display: inline-block; vertical-align: bottom; font-family: var(--mono); font-variant-numeric: tabular-nums; font-weight: 550; white-space: nowrap; max-width: 130px; overflow: hidden; text-overflow: ellipsis; }
 .acc.md .who .nm { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .acc.md .who .nm .mid { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .md-copy { cursor: copy; }
@@ -271,6 +274,7 @@ button.xs.chip { min-height: 28px; }
 .tag.warn { background: var(--warn-soft); color: var(--warn); }
 .tag.bad { background: var(--bad-soft); color: var(--bad); }
 .tag.mute { background: var(--surface-2); color: var(--ink-3); border: 1px solid var(--line); }
+.tag.pay { background: var(--accent-soft); color: var(--accent); border: 1px solid color-mix(in srgb, var(--accent) 26%, transparent); font-weight: 600; }
 button.tag.alias { border: 1px solid var(--line); background: var(--surface-2); color: var(--ink-2); cursor: copy; font-weight: 500; }
 button.tag.alias:hover:not(:disabled) { border-color: var(--accent); color: var(--ink); }
 .acts { display: flex; gap: 5px; justify-content: flex-end; white-space: nowrap; }
@@ -298,8 +302,8 @@ button.tag.alias:hover:not(:disabled) { border-color: var(--accent); color: var(
   .acc.dense .mark { padding: 0; }
   .acc.dense .mark i { min-height: 22px; }
   .acc.dense .who .nm {
-    display: inline-block; vertical-align: bottom; max-width: calc(100% - 112px);
-    font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    display: inline-flex; align-items: center; gap: 5px; vertical-align: bottom;
+    max-width: calc(100% - 118px); font-size: 13px; overflow: hidden; white-space: nowrap;
   }
   .acc.dense .who .id {
     display: inline-block; vertical-align: bottom; max-width: 106px; margin-left: 6px; margin-top: 0;

@@ -76,6 +76,7 @@
         <div class="stat bad" data-filter="off"><div class="v" id="sDisabled">-</div><div class="k">已禁用</div></div>
         <div class="stat warn" data-filter="paused"><div class="v" id="sPaused">-</div><div class="k">已暂停选号</div></div>
         <div class="stat"><div class="v" id="sCredits">-</div><div class="k">积分剩余</div></div>
+        <div class="stat"><div class="v" id="sPaid">-</div><div class="k">付费号</div></div>
         <div class="stat"><div class="v" id="sSticky">-</div><div class="k">粘性会话</div></div>
       </div>
 
@@ -108,13 +109,15 @@
           <div class="row">
             <div class="acc-search" id="accSearch">
               <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" aria-hidden="true"><circle cx="7" cy="7" r="4.4"/><path d="M10.4 10.4L14 14" stroke-linecap="round"/></svg>
-              <input id="accQ" type="search" placeholder="搜索昵称 / uid" autocomplete="off" spellcheck="false" aria-label="搜索账号">
+              <input id="accQ" type="search" placeholder="搜索手机号 / 昵称 / uid" autocomplete="off" spellcheck="false" aria-label="搜索账号">
               <button class="clr" id="accQClear" type="button" title="清空搜索" aria-label="清空搜索">×</button>
             </div>
             <div class="chips" id="accStatusChips"></div>
+            <div class="chips" id="accKindChips"></div>
             <span class="grow"></span>
             <label class="sel-note">排序<select id="accSort" aria-label="排序方式">
               <option value="default">异常优先</option>
+              <option value="paid">付费号优先</option>
               <option value="credits_desc">积分 ↓</option>
               <option value="credits_asc">积分 ↑</option>
               <option value="fails_desc">失败次数 ↓</option>
@@ -366,7 +369,7 @@
           <span class="note" id="reqNote">—</span>
         </header>
         <div class="fbar" id="reqFilter">
-          <input id="reqQ" type="search" placeholder="搜索模型 / 账号 / 协议 / 错误 / IP" aria-label="搜索请求记录">
+          <input id="reqQ" type="search" placeholder="搜索手机号 / 模型 / 账号 / 协议 / 错误 / IP" aria-label="搜索请求记录">
           <select id="reqOutcome" aria-label="按结果筛选">
             <option value="">全部结果</option>
             <option value="ok">成功</option>

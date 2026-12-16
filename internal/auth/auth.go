@@ -70,6 +70,13 @@ type Data struct {
 	Nation        string `json:"nation,omitempty"`
 	Password      string `json:"password,omitempty"`
 	PasswordSetAt string `json:"password_set_at,omitempty"`
+	// Paid / PaidUntil 是上游 user_info 的会员权益快照（pro_office_*）：
+	// 付费会员与普通账号（积分来源不同、风控画像可能不同）要在号池与日志里
+	// 区分开，面板按 Paid 显示「付费 / 普号」并支持筛选。
+	// PlanCheckedAt 是上一次查权益字段的时刻（RFC3339），低频变化、随 user_info 刷新。
+	Paid          bool   `json:"paid,omitempty"`
+	PaidUntil     string `json:"paid_until,omitempty"`
+	PlanCheckedAt string `json:"plan_checked_at,omitempty"`
 	// ExpiresAt 是 access_token 到期时刻（Unix 毫秒）；0 = 未知。
 	// 未知时不主动刷新，等上游 401 再刷（少打一次没必要的续期请求）。
 	ExpiresAt int64 `json:"expires_at,omitempty"`
@@ -505,6 +512,9 @@ func buildAuth(payload map[string]any) (*Auth, error) {
 		Nation:        text(payload, "nation"),
 		Password:      text(payload, "password"),
 		PasswordSetAt: text(payload, "password_set_at"),
+		Paid:          boolOf(payload["paid"]),
+		PaidUntil:     text(payload, "paid_until"),
+		PlanCheckedAt: text(payload, "plan_checked_at"),
 	}}
 	if a.ExpiresAt == 0 {
 		a.ExpiresAt = JWTExpiry(access)
@@ -786,6 +796,23 @@ func normalizeMillis(v int64) int64 {
 		return v * 1000
 	}
 	return v
+}
+
+// boolOf 把 JSON 布尔/字符串布尔读成 bool（缺省 false）。
+func boolOf(v any) bool {
+	switch typed := v.(type) {
+	case bool:
+		return typed
+	case string:
+		s := strings.ToLower(strings.TrimSpace(typed))
+		return s == "true" || s == "1" || s == "yes"
+	case float64:
+		return typed != 0
+	case json.Number:
+		n, err := typed.Int64()
+		return err == nil && n != 0
+	}
+	return false
 }
 
 // int64Of 取第一个能解析成整数的字段（0 = 没有）。

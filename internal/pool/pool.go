@@ -141,10 +141,15 @@ type Entry struct {
 	// DeviceBound 是上游可信设备绑定态：bound / unbound / ""（还没查过）。
 	// 只有 bound 的号才会拿到每日积分，是「签到一直没分」的唯一解释。
 	DeviceBound string `json:"device_bound,omitempty"`
-	// HasPassword / HasPhone 告诉面板这个号能不能走密码重登自动续期
-	// （只暴露布尔，不回显手机号/密码本身）。
-	HasPassword  bool   `json:"has_password"`
-	HasPhone     bool   `json:"has_phone"`
+	// HasPassword / HasPhone 告诉面板这个号能不能走密码重登自动续期。
+	// Phone 是账号手机号（面板用来替代重名率高、没有区分度的昵称做识别与搜索；
+	// 密码仍只暴露布尔，不回显）。
+	HasPassword bool   `json:"has_password"`
+	HasPhone    bool   `json:"has_phone"`
+	Phone       string `json:"phone,omitempty"`
+	// Paid / PaidUntil 是会员权益快照：面板按它区分「付费 / 普号」并支持筛选。
+	Paid         bool   `json:"paid"`
+	PaidUntil    string `json:"paid_until,omitempty"`
 	AutoDisabled bool   `json:"auto_disabled,omitempty"`
 	Realm        string `json:"realm"`
 }
@@ -1211,6 +1216,7 @@ func (p *Pool) List() []Entry {
 			FilePath: a.FilePath, HasRefresh: snap.RefreshToken != "",
 			DeviceBound: snap.DeviceBound,
 			HasPassword: snap.Password != "", HasPhone: snap.Phone != "",
+			Phone: snap.Phone, Paid: snap.Paid, PaidUntil: snap.PaidUntil,
 			AutoDisabled: st.AutoDisabled,
 			Realm:        auth.RealmCN,
 		}

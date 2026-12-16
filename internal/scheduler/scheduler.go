@@ -907,6 +907,10 @@ func (s *Scheduler) profile(ctx context.Context, a *auth.Auth) (prof deviceProfi
 		}
 		d.DeviceBound = prof.DeviceState
 		d.DeviceCheckedAt = time.Now().Format(time.RFC3339)
+		// 会员权益与设备态同一次 user_info 带回来（付费号 / 普号区分）。
+		d.Paid = remote.Paid
+		d.PaidUntil = remote.PaidUntil
+		d.PlanCheckedAt = time.Now().Format(time.RFC3339)
 	})
 	_ = a.SaveAtomic()
 	return prof, true

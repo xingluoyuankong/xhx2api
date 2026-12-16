@@ -22,11 +22,15 @@ let accRows = new Map();
    全部是内存运算：数据源仍是 overview 快照，筛选与翻页只重渲染表格，不发请求。 */
 const ACC_STATUS = ['all', 'issue', 'ok', 'cool', 'paused', 'off'];
 const ACC_STATUS_LABEL = { all: '全部', issue: '需处理', ok: '可用', cool: '冷却', paused: '暂停', off: '禁用' };
-let accView = { q: '', status: 'all', sort: 'default', size: 50, page: 1 };
+// 账号类型筛选：付费会员（user_info.pro_office_*）与普通账号分开看。
+const ACC_KINDS = ['all', 'paid', 'free'];
+const ACC_KIND_LABEL = { all: '类型', paid: '付费', free: '普号' };
+let accView = { q: '', status: 'all', kind: 'all', sort: 'default', size: 50, page: 1 };
 try {
   const v = JSON.parse(localStorage.getItem(LS_ACC_VIEW) || '{}') || {};
   if (typeof v.q === 'string') accView.q = v.q;
   if (ACC_STATUS.indexOf(v.status) >= 0) accView.status = v.status;
+  if (ACC_KINDS.indexOf(v.kind) >= 0) accView.kind = v.kind;
   if (typeof v.sort === 'string' && ACC_SORTS[v.sort]) accView.sort = v.sort;
   if ([0, 20, 50, 100, 200].indexOf(Number(v.size)) >= 0) accView.size = Number(v.size);
 } catch (e) {}
@@ -303,7 +307,7 @@ function go(v) {
   if (v === 'usage') loadUsage();
   if (v === 'points') loadPoints();
   if (v === 'config') loadConfig();
-  if (v === 'logs') { loadLogs(); loadRequests(); }
+  if (v === 'logs') { loadOverview(true, true); loadLogs(); loadRequests(); }
   if (v === 'accounts') loadOverview(true);
 }
 document.querySelectorAll('.nav a').forEach(a => {
@@ -362,19 +366,25 @@ function agoBucket(ts) {
   if (sec < 86400) return 60 + Math.floor(sec / 3600);
   return 24 * 60 + Math.floor(sec / 86400);
 }
+// phoneKey 把手机号归一成纯数字，搜索时不带 +/空格/- 也能命中（+852… / 852… / 尾号都行）。
+function phoneKey(p) { return String(p || '').replace(/[^\d]/g, ''); }
 function accMatches(s) {
   if (accView.status !== 'all') {
     if (accView.status === 'issue') {
       if (accStatus(s) === 'ok') return false;
     } else if (accStatus(s) !== accView.status) return false;
   }
+  if (accView.kind === 'paid' && !s.paid) return false;
+  if (accView.kind === 'free' && s.paid) return false;
   const q = (accView.q || '').trim().toLowerCase();
   if (!q) return true;
-  const text = (String(s.nickname || '') + ' ' + String(s.uid || '') + ' ' + String(s.file || '')).toLowerCase();
+  const text = [s.nickname, s.uid, s.file, s.phone, phoneKey(s.phone), s.paid ? '付费' : '普号']
+    .filter(Boolean).join(' ').toLowerCase();
   return q.split(/\s+/).filter(Boolean).every(k => text.includes(k));
 }
 const ACC_SORTS = {
   default: (a, b) => (accRank(a) - accRank(b)) || ((parseAPITime(b.imported_at) || 0) - (parseAPITime(a.imported_at) || 0)),
+  paid: (a, b) => ((b.paid ? 1 : 0) - (a.paid ? 1 : 0)) || ACC_SORTS.default(a, b),
   credits_desc: (a, b) => ((b.credits || 0) - (a.credits || 0)) || ((parseAPITime(b.imported_at) || 0) - (parseAPITime(a.imported_at) || 0)),
   credits_asc: (a, b) => ((a.credits || 0) - (b.credits || 0)) || ((parseAPITime(b.imported_at) || 0) - (parseAPITime(a.imported_at) || 0)),
   fails_desc: (a, b) => (errOf(b) - errOf(a)) || ((parseAPITime(b.imported_at) || 0) - (parseAPITime(a.imported_at) || 0)),
@@ -390,7 +400,7 @@ function accSortList(list) {
 function saveAccView() {
   try {
     localStorage.setItem(LS_ACC_VIEW, JSON.stringify({
-      q: accView.q, status: accView.status, sort: accView.sort, size: accView.size,
+      q: accView.q, status: accView.status, kind: accView.kind, sort: accView.sort, size: accView.size,
     }));
   } catch (e) {}
 }
@@ -410,6 +420,7 @@ function accRowSig(s, maxCred) {
     total, s.success || 0, errOf(s), s.avg_latency_ms || 0, rate,
     agoBucket(s.last_used), s.session_dead || 0,
     expSig(s.expires_at), s.has_password ? 1 : 0, s.has_phone ? 1 : 0,
+    s.phone || '', s.paid ? 1 : 0, s.paid_until || '',
   ].join('\u0001');
 }
 function accRowHtml(s, maxCred) {
@@ -465,10 +476,19 @@ function accRowHtml(s, maxCred) {
   const renewTitle = s.has_refresh ? ''
     : (!s.has_phone ? '无手机号，到期后需重新登录或验证码登录'
       : (s.has_password ? '到期前自动用手机号+密码重登换新票' : '到期前自动设置登录密码（落盘固化）并密码重登换新票'));
-  return '<tr class="' + cls + '" data-uid="' + esc(s.uid) + '" title="uid: ' + esc(s.uid) + (s.file ? ' · ' + esc(s.file) : '') + '">' +
+  // 账号列：手机号做主标识（昵称重名率太高，十几个 RaccoonLiam 根本分不清），
+  // 昵称 + uid 退到第二行；付费号带「付费」标签，普号标「普号」。
+  const phone = String(s.phone || '').trim();
+  const kindTag = s.paid
+    ? '<span class="tag pay" title="付费会员' + (s.paid_until ? ' · 到期 ' + esc(String(s.paid_until).slice(0, 10)) : '') + '">付费</span>'
+    : '<span class="tag mute" title="普通账号（非付费会员）">普号</span>';
+  const whoMain = phone ? esc(phone)
+    : (s.nickname ? esc(s.nickname) : '<span style="color:var(--ink-3)">未命名</span>');
+  const whoSub = (phone && s.nickname ? esc(s.nickname) + ' · ' : '') + esc(s.uid) + renewHint;
+  return '<tr class="' + cls + '" data-uid="' + esc(s.uid) + '" title="uid: ' + esc(s.uid) + (phone ? ' · 手机号 ' + esc(phone) : '') + (s.file ? ' · ' + esc(s.file) : '') + '">' +
     '<td class="mark" aria-hidden="true"><i></i></td>' +
-    '<td class="who"><div class="nm">' + (s.nickname ? esc(s.nickname) : '<span style="color:var(--ink-3)">未命名</span>') + '</div>' +
-      '<div class="id" title="' + esc(renewTitle) + '">' + esc(s.uid) + renewHint + '</div></td>' +
+    '<td class="who"><div class="nm">' + kindTag + '<span class="ph">' + whoMain + '</span></div>' +
+      '<div class="id" title="' + esc(renewTitle) + '">' + whoSub + '</div></td>' +
     '<td>' + tag + (extra.length ? ' ' + extra.join(' ') : '') + noteHtml + '</td>' +
     '<td>' + checkin + '</td>' +
     '<td class="cred" title="' + esc(credTitle) + '"><div class="n">' + fmtNum(s.credits || 0) + '</div>' +
@@ -501,6 +521,19 @@ function renderAccStatusChips(all) {
   box.innerHTML = ACC_STATUS.map(k =>
     '<button class="xs chip' + (accView.status === k ? ' on' : '') + '" data-filter="' + k + '" type="button">' +
       esc(ACC_STATUS_LABEL[k]) + '<span class="n">' + n[k] + '</span></button>').join('');
+}
+/* 账号类型 chips：付费 / 普号分开看（与状态筛选叠加，互不干扰）。 */
+function renderAccKindChips(all) {
+  const box = $('accKindChips');
+  if (!box) return;
+  const paid = all.filter(s => s.paid).length;
+  const n = { all: all.length, paid: paid, free: all.length - paid };
+  const sig = ACC_KINDS.map(k => k + n[k]).join('|') + '|' + accView.kind;
+  if (box.dataset.sig === sig) return;
+  box.dataset.sig = sig;
+  box.innerHTML = ACC_KINDS.map(k =>
+    '<button class="xs chip' + (accView.kind === k ? ' on' : '') + '" data-kind="' + k + '" type="button">' +
+      esc(ACC_KIND_LABEL[k]) + '<span class="n">' + n[k] + '</span></button>').join('');
 }
 function renderAlertBar(accounts) {
   const bar = $('alertBar');
@@ -567,7 +600,7 @@ function linkStatFilters() {
   });
 }
 function markZeroStats() {
-  ['sTotal', 'sHealthy', 'sCooling', 'sDisabled', 'sPaused', 'sCredits', 'sSticky'].forEach(id => {
+  ['sTotal', 'sHealthy', 'sCooling', 'sDisabled', 'sPaused', 'sCredits', 'sPaid', 'sSticky'].forEach(id => {
     const el = $(id);
     if (!el) return;
     const tile = el.closest('.stat');
@@ -600,6 +633,7 @@ function renderAccounts(list) {
   const pageRows = ranked.slice(start, start + size);
 
   renderAccStatusChips(all);
+  renderAccKindChips(all);
   renderAccPager(total, pages, start, pageRows.length);
   renderAlertBar(all);
   syncAccControls();
@@ -736,6 +770,18 @@ if ($('alertChips')) {
     setAccFilter(accView.status === f ? 'all' : f);
   });
 }
+if ($('accKindChips')) {
+  $('accKindChips').addEventListener('click', ev => {
+    const chip = ev.target.closest('[data-kind]');
+    if (!chip) return;
+    const k = chip.getAttribute('data-kind');
+    accView.kind = (ACC_KINDS.indexOf(k) >= 0 && accView.kind !== k) ? k : 'all';
+    accView.page = 1;
+    saveAccView();
+    const accounts = (overviewData && overviewData.accounts) || [];
+    renderAccounts(accounts);
+  });
+}
 let accQTimer = null;
 if ($('accQ')) $('accQ').oninput = () => {
   clearTimeout(accQTimer);
@@ -823,6 +869,13 @@ async function loadOverview(quiet, metricsOnly) {
     if ($('sCredits')) {
       $('sCredits').textContent = fmtCredShort(remSum);
       $('sCredits').parentNode.title = '剩余 ' + fmtNum(remSum) + ' 分（' + accounts.length + ' 个号）';
+    }
+    if ($('sPaid')) {
+      const paidAccs = accounts.filter(a => a.paid);
+      const paidSum = paidAccs.reduce((a, s) => a + (Number(s.credits) || 0), 0);
+      $('sPaid').textContent = String(paidAccs.length);
+      $('sPaid').parentNode.title = '付费会员 ' + paidAccs.length + ' 个（剩余 ' + fmtNum(paidSum) +
+        ' 分）· 普号 ' + (accounts.length - paidAccs.length) + ' 个；点筛选可只看付费号';
     }
     if ($('sSticky')) {
       const sess = d.session || {};
@@ -1251,11 +1304,24 @@ function fmtTPS(tps) {
   if (!tps) return '—';
   return tps >= 100 ? String(Math.round(tps)) : tps.toFixed(1);
 }
+// uid → 账号快照（overviewData 换新时重建）：请求记录只存 uid/昵称，手机号、
+// 付费标识要从账号表映射；日志页没有轮询 overview，切过去时补拉一次。
+let accIndexRef = null, accIndexCache = {};
+function accIndexMap() {
+  if (accIndexRef !== overviewData) {
+    accIndexRef = overviewData;
+    accIndexCache = {};
+    ((overviewData && overviewData.accounts) || []).forEach(a => { accIndexCache[a.uid] = a; });
+  }
+  return accIndexCache;
+}
 function reqMatch(e) {
   if (reqFilter.outcome === 'ok' && !reqIsOK(e)) return false;
   if (reqFilter.outcome === 'err' && reqIsOK(e)) return false;
   if (reqFilter.q) {
-    const text = [e.id, e.time, e.model, e.account, e.uid, e.protocol, protoLabel(e.protocol), e.error_kind, e.error, e.c2pa_signer, e.client_ip, e.egress_ip]
+    const acc = accIndexMap()[e.uid] || {};
+    const text = [e.id, e.time, e.model, e.account, e.uid, acc.phone, phoneKey(acc.phone), acc.paid ? '付费' : '',
+      e.protocol, protoLabel(e.protocol), e.error_kind, e.error, e.c2pa_signer, e.client_ip, e.egress_ip]
       .filter(Boolean).join(' ').toLowerCase();
     for (const kw of reqFilter.q.toLowerCase().split(/\s+/).filter(Boolean)) if (!text.includes(kw)) return false;
   }
@@ -1323,12 +1389,23 @@ function renderRequestTable() {
       ? '<span class="tag bad" title="' + esc(e.error || '') + '">' + esc(e.error_kind) + '</span>'
       : '';
     const rowTitle = e.error ? ('error: ' + e.error) : '';
+    // 账号列同账号表口径：手机号做主标识（昵称重名多、没有区分度），
+    // 昵称 · uid 退第二行；付费号带「付费」标签。
+    const acc = accIndexMap()[e.uid] || {};
+    const accPhone = String(acc.phone || '').trim();
+    const accCell = '<td class="who req-who" title="' +
+      esc([accPhone, e.account || acc.nickname || '', e.uid || ''].filter(Boolean).join(' · ')) + '">' +
+      (acc.paid ? '<span class="tag pay">付费</span> ' : '') +
+      '<span class="ph">' + esc(accPhone || e.account || e.uid || '-') + '</span>' +
+      (accPhone || acc.nickname || e.account
+        ? '<div class="id">' + esc([acc.nickname || e.account || '', e.uid || ''].filter(Boolean).join(' · ')) + '</div>'
+        : '') + '</td>';
     return '<tr' + (rowTitle ? ' title="' + esc(rowTitle) + '"' : '') + '>' +
       '<td class="num nowrap">' + esc(fmtTime(e.time)) + '</td>' +
       '<td>' + protoTag + '</td>' +
       '<td>' + modeTag + '</td>' +
       '<td class="mono">' + esc(e.model || '-') + '</td>' +
-      '<td>' + esc(e.account || e.uid || '-') + '</td>' +
+      accCell +
       '<td>' + ipRouteTag(e) + '</td>' +
       '<td>' + statusTag + '</td>' +
       '<td class="num">' + fmtDur(e.duration_ms) + '</td>' +
@@ -2613,7 +2690,7 @@ if ($('btnRefresh')) $('btnRefresh').onclick = async () => {
 function refreshVisible() {
   if (document.visibilityState !== 'visible') return;
   if (view === 'accounts') loadOverview(true);
-  else if (view === 'logs') { loadLogs(true); loadRequests(true); }
+  else if (view === 'logs') { loadOverview(true, true); loadLogs(true); loadRequests(true); }
   // 积分页自动刷新（60s，一次要逐号查上游，不能跟 5s 账号轮询同频）：
   // 任务 / 邀请列要“实时”，自动领取后的到账也会随下一轮刷新出现。
   else if (view === 'points' && Date.now() - lastPointsLoad >= 60000) loadPoints(true);

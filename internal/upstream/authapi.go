@@ -558,6 +558,9 @@ func (c *Client) finishLogin(ctx context.Context, account *auth.Auth) (*auth.Aut
 		if !prof.CreatedAt.IsZero() {
 			account.RegisterAt = prof.CreatedAt.Format(time.RFC3339)
 		}
+		account.Paid = prof.Paid
+		account.PaidUntil = prof.PaidUntil
+		account.PlanCheckedAt = time.Now().Format(time.RFC3339)
 		needBind = !prof.DeviceBound
 	}
 	// 没绑就当场绑上。

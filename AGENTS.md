@@ -294,3 +294,16 @@ tag 与 `latest`（默认分支）。
 - `auths/`、`data/`、`config.json` 永不入库（`.gitignore` + `.dockerignore`）；
 - 请求归档不含正文；
 - 日志里不打印 token（用 `auth.MaskToken`）。
+
+## 账号表与日志：手机号主标识、付费号区分（2026-12-16）
+
+- 面板账号表与请求记录表的账号列以**手机号**为主标识（昵称重名严重、没有区分度），
+  第二行显示 `昵称 · uid`；`pool.Entry` 暴露 `phone`（`auth.Data.Phone`），
+  `overview` 随快照下发；搜索支持手机号（归一成纯数字，`+852…`/尾号都能命中，`accMatches`/`reqMatch`）。
+- 付费号 vs 普号：`upstream.UserProfile` 解析 `user_info.pro_office_enabled` /
+  `pro_office_expired_time` / `pro_office_reserved`，归一成 `auth.Data.Paid` +
+  `PaidUntil`（`PlanCheckedAt` 记检查时刻），登录 `finishLogin`、导入 `PrepareAccount`、
+  调度器 `profile()` 三处写入；`pool.Entry` 下发 `paid` / `paid_until`。
+  面板账号表显示「付费 / 普号」标签、类型 chips 筛选（付费/普号）、「付费号优先」排序、
+  `sPaid` 统计卡；`mergeExisting` 覆盖导入时沿用旧 `paid` 字段。
+  测试 `TestUserProfileParsesPaidPlan`、`TestSaveLoadPreservesPaidPlan`、`TestListExposesPhoneAndPaid`。

@@ -275,3 +275,30 @@ func TestSaveLoadPreservesLoginPassword(t *testing.T) {
 		t.Fatalf("SetLoginPassword 未生效: %+v", s)
 	}
 }
+
+// TestSaveLoadPreservesPaidPlan 守「付费号 / 普号标识随账号文件往返」：
+// 面板按 paid/paid_until 区分付费号与普号并支持筛选，丢了就全成普号。
+func TestSaveLoadPreservesPaidPlan(t *testing.T) {
+	dir := t.TempDir()
+	a := &Auth{Data: Data{UID: "7772869", AccessToken: "t", Phone: "18550288233",
+		Paid: true, PaidUntil: "2027-12-16T23:59:59+08:00", PlanCheckedAt: "2026-12-16T21:50:00+08:00"}}
+	if err := a.Save(dir); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := LoadDir(dir)
+	if err != nil || len(loaded) != 1 {
+		t.Fatalf("LoadDir: %v (%d)", err, len(loaded))
+	}
+	got := loaded[0].Snapshot()
+	if !got.Paid || got.PaidUntil != "2027-12-16T23:59:59+08:00" || got.PlanCheckedAt == "" {
+		t.Fatalf("会员标识没保留: %+v", got)
+	}
+
+	parsed, err := Parse([]byte(`{"uid":"7772869","access_token":"eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJwdS0xIn0.sig","paid":true,"paid_until":"2027-12-16T23:59:59+08:00"}`))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if pd := parsed.Snapshot(); !pd.Paid || pd.PaidUntil == "" {
+		t.Fatalf("Parse 丢了会员标识: %+v", pd)
+	}
+}

@@ -739,6 +739,34 @@ func mergeExisting(account *auth.Auth, existing *auth.Auth) {
 		account.Password = snap.Password
 		account.PasswordSetAt = snap.PasswordSetAt
 	}
+	// 会员权益也是「查询结果」：覆盖导入（重贴 token）时新对象不带这些字段，
+	// 不沿用会把付费号打回普号。
+	if !account.Paid && snap.Paid {
+		account.Paid = snap.Paid
+		account.PaidUntil = snap.PaidUntil
+		account.PlanCheckedAt = snap.PlanCheckedAt
+	}
+}
+
+// accountLogLabel 是面板运行日志里展示账号用的标识：优先手机号（昵称重名
+// 太多、没有区分度），没有手机号时退回昵称（uid）。
+func accountLogLabel(a *auth.Auth) string {
+	if a == nil {
+		return ""
+	}
+	s := a.Snapshot()
+	phone := strings.TrimSpace(s.Phone)
+	name := strings.TrimSpace(s.Nickname)
+	switch {
+	case phone != "" && name != "":
+		return phone + "（" + name + " / " + s.UID + "）"
+	case phone != "":
+		return phone + "（" + s.UID + "）"
+	case name != "":
+		return name + "（" + s.UID + "）"
+	default:
+		return s.UID
+	}
 }
 
 // claimWelcome 新号入池就领一次性奖励（桌面端登录 + 移动端登录），并立即
@@ -810,7 +838,7 @@ func (p *Panel) admit(w http.ResponseWriter, account *auth.Auth) {
 	}
 	p.cfg.Pool.Add(account)
 	p.claimWelcome(account)
-	log.Printf("[panel] 导入账号 %s（%s）", account.Nickname, account.UID)
+	log.Printf("[panel] 导入账号 %s", accountLogLabel(account))
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok": true, "uid": account.UID, "nickname": account.Nickname,
 		"file": account.FilePath,
@@ -1268,7 +1296,7 @@ func (p *Panel) admitQuiet(account *auth.Auth) error {
 		return err
 	}
 	p.cfg.Pool.Add(account)
-	log.Printf("[panel] 登录入池 %s（%s）", account.Nickname, account.UID)
+	log.Printf("[panel] 登录入池 %s", accountLogLabel(account))
 	p.claimWelcome(account)
 	return nil
 }

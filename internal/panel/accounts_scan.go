@@ -264,7 +264,7 @@ func (p *Panel) smsLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if p.cfg.Logs != nil {
-		p.cfg.Logs.Add("短信登录成功：" + account.Nickname + "（" + account.UID + "）")
+		p.cfg.Logs.Add("短信登录成功：" + accountLogLabel(account))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok": true, "updated": updated,
@@ -317,7 +317,7 @@ func (p *Panel) passwordLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if p.cfg.Logs != nil {
-		p.cfg.Logs.Add("密码登录成功：" + account.Nickname + "（" + account.UID + "）")
+		p.cfg.Logs.Add("密码登录成功：" + accountLogLabel(account))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok": true, "updated": updated,
@@ -379,7 +379,7 @@ func (p *Panel) accountSetPassword(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if p.cfg.Logs != nil {
-		p.cfg.Logs.Add("已设置登录密码：" + a.Nickname + "（" + a.UID + "）")
+		p.cfg.Logs.Add("已设置登录密码：" + accountLogLabel(a))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "relogged": relogged})
 }

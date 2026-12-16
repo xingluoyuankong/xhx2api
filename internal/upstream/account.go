@@ -414,6 +414,42 @@ type UserProfile struct {
 	DeviceState string
 	// DeviceReason 是上游解释为什么没绑（如 session_without_bound_device），便于排障。
 	DeviceReason string
+	// ProOffice / ProExpire / ProReserved 是会员权益原始字段（user_info.pro_office_*）：
+	// 付费会员与普通账号要区分展示（面板「付费 / 普号」标签与筛选）。
+	ProOffice        bool
+	ProExpire        time.Time
+	ProReserved      bool
+	ProReservedUntil time.Time
+	// Paid 是归一后的「当前付费号」：enabled 且未到期，或处于保留期；
+	// PaidUntil 是展示用的到期时刻（RFC3339，取 pro_office_expired_time）。
+	Paid      bool
+	PaidUntil string
+}
+
+// ApplyProfilePlan 把 user_info 的会员权益写进账号快照（登录与调度器共用一套判据）。
+func ApplyProfilePlan(a *auth.Auth, prof UserProfile, now time.Time) {
+	if a == nil {
+		return
+	}
+	a.Apply(func(d *auth.Data) {
+		d.Paid = prof.Paid
+		d.PaidUntil = prof.PaidUntil
+		d.PlanCheckedAt = now.Format(time.RFC3339)
+	})
+}
+
+// parseProfileTime 解析 user_info 里的时间字段（RFC3339 带纳秒/不带纳秒/无时区）。
+func parseProfileTime(raw string) time.Time {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return time.Time{}
+	}
+	for _, layout := range []string{time.RFC3339Nano, time.RFC3339, "2006-01-02T15:04:05", "2006-01-02 15:04:05"} {
+		if t, err := time.Parse(layout, raw); err == nil {
+			return t
+		}
+	}
+	return time.Time{}
 }
 
 // UserProfile 取账号的上游资料：注册时间 + 可信设备绑定状态。
@@ -435,12 +471,7 @@ func (c *Client) UserProfile(ctx context.Context, a *auth.Auth) (UserProfile, er
 		return prof, err
 	}
 	if raw := text(data, "created_at", "register_time", "createdAt"); raw != "" {
-		for _, layout := range []string{time.RFC3339Nano, time.RFC3339, "2006-01-02T15:04:05", "2006-01-02 15:04:05"} {
-			if t, perr := time.Parse(layout, raw); perr == nil {
-				prof.CreatedAt = t
-				break
-			}
-		}
+		prof.CreatedAt = parseProfileTime(raw)
 	}
 	// trusted_device 是嵌套对象；老账号 / 未绑定的号也可能整个缺字段，
 	// 这时保持零值（= 未知），别把「没这个字段」当成「确认未绑定」。
@@ -453,6 +484,20 @@ func (c *Client) UserProfile(ctx context.Context, a *auth.Auth) (UserProfile, er
 				prof.DeviceState = map[bool]string{true: "bound", false: "unbound"}[bound]
 			}
 		}
+	}
+	// 会员权益（付费号 vs 普号）：2026-12-16 实测付费号 user_info 带
+	// pro_office_enabled=true + pro_office_expired_time（2027-12-16），
+	// 普号 pro_office_enabled=false 且到期时间早已过去。
+	prof.ProOffice = boolOf(data["pro_office_enabled"])
+	prof.ProExpire = parseProfileTime(text(data, "pro_office_expired_time"))
+	prof.ProReserved = boolOf(data["pro_office_reserved"])
+	prof.ProReservedUntil = parseProfileTime(text(data, "pro_office_reserved_time"))
+	now := time.Now()
+	if prof.ProOffice && (prof.ProExpire.IsZero() || prof.ProExpire.After(now) || prof.ProReserved) {
+		prof.Paid = true
+	}
+	if !prof.ProExpire.IsZero() {
+		prof.PaidUntil = prof.ProExpire.Format(time.RFC3339)
 	}
 	return prof, nil
 }
@@ -524,6 +569,13 @@ func (c *Client) PrepareAccount(ctx context.Context, payload map[string]any) (*a
 	}
 	if account.Nickname == "" {
 		account.Nickname = account.UID
+	}
+	// 顺手记下会员权益（付费号 vs 普号）：面板按它区分展示，导入一次即可知道。
+	// 这次 user_info 查询失败不影响导入（权益只是展示标记，后续登录/签到会再补）。
+	if prof, perr := c.UserProfile(ctx, account); perr == nil {
+		account.Paid = prof.Paid
+		account.PaidUntil = prof.PaidUntil
+		account.PlanCheckedAt = time.Now().Format(time.RFC3339)
 	}
 	return account, nil
 }
