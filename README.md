@@ -306,14 +306,14 @@ wire_api = "responses"
 | `default_model` | `raccoon-090dd3` | 请求未给 model 时使用（上游目录的默认 chat 模型；改名/下线后请在面板更新） |
 | `aliases` | `gpt-4o → raccoon-090dd3`、`sn-kimi-k3 → sn-kimi-k3-1-pro` 等 | 通用名映射（与 `models.redirect` 合并，冲突时 redirect 优先；热改生效）。上游下线/改名旧模型后，旧名可在这里映射到新 id 兼容写死的客户端 |
 | `upstream.*` | 见上表 | 四个基址 + 三档超时 + 客户端版本 |
-| `upstream.nonstream_via_stream` | `[]` | 模型（上游 id）名单：这些模型的非流式请求由网关改走上游 v2 流式（`stream:true`）再聚合成普通 `chat.completion` JSON 返回，客户端协议不变。解决非流式长思考输出等响应头超过 `header_timeout_seconds` 变 504 的问题（`sn-minimax-m4` 32k 输出约 400s+）；该模型非流式随之进入 v2 流式面（200109 风控冷却/预算/`v2_max_in_flight` 随之生效），按模型粒度开启。热改生效 |
+| `upstream.nonstream_via_stream` | `[]` | 模型（上游 id）名单：这些模型的非流式请求由网关改走上游 v2 流式（`stream:true`）再聚合成普通 `chat.completion` JSON 返回，客户端协议不变。解决非流式长思考输出等响应头超过 `header_timeout_seconds` 变 504 的问题（`sn-minimax-m4` 32k 输出约 400s+）；该模型非流式随之进入 v2 流式面（200109 风控冷却/`v2_max_in_flight` 随之生效；**v2 token 预算只针对流式，非流式不判定也不扣减**），按模型粒度开启。热改生效 |
 | `cooldown.plan_credit` | `12h` | 额度不足冷却（`0` = 到次日 04:00） |
 | `cooldown.soft_rate` / `soft_rate_max` | `60s` / `2h` | 限流软冷却基数与封顶 |
 | `pool.strategy` | `round_robin` | `round_robin` / `priority` / `weighted_random` / `least_inflight` |
 | `pool.max_in_flight` | `5` | 单号在途软上限。上游硬上限就是 5（2026-11-01 实测：第 6 个起 0.1s 内 429，按账号算且跨模型共享）；超发不会多挤一个，只会把号打进上游的频率惩罚 |
 | `pool.queue_wait` | `2s` | 全部账号在途满时的最长等待；超时软回退（多排一个）。`0` = 不等待 |
 | `pool.strategy`（流式例外） | — | **流式（v2）请求不走 strategy**：固定按三级字典序选号 —— ① 在途并发最少 ② 当天调用次数最少 ③ 当天 token 总量最少，仍并列则轮转；非流式 v1/生图仍按 `pool.strategy`。当天计数随成功收尾累计、跨天自动归零 |
-| `pool.v2_tokens_per_min` | `40000` | 单号 v2（流式）token 预算（每分钟，令牌桶）。**防 200109 账号级风控锁**：2026-12-16 实测被锁号 v2 吞吐 96k~134k token/分钟、只跑 v1 非流式的号 0 锁定。流式请求选号时跳过预算用尽的号、溢出换号（并发射出时先按请求体估算预扣、收到 usage 后按真实用量回补）；v1 非流式与生图不扣。**只影响选号，不罚号、不冷却**。`0` = 关闭，热改生效 |
+| `pool.v2_tokens_per_min` | `40000` | 单号 v2（流式）token 预算（每分钟，令牌桶）。**防 200109 账号级风控锁**：2026-12-16 实测被锁号 v2 吞吐 96k~134k token/分钟、只跑 v1 非流式的号 0 锁定。流式请求选号时跳过预算用尽的号、溢出换号（发出时先按请求体估算预扣、收到 usage 后按真实用量回补）；**只针对客户端流式**——v1 非流式、生图、以及 `upstream.nonstream_via_stream` 的非流式请求都不判定也不扣。**只影响选号，不罚号、不冷却**。`0` = 关闭，热改生效 |
 | `pool.v2_max_in_flight` | `2` | 单账号 v2（流式）并发上限（只在流式路径生效，比 `pool.max_in_flight` 更严）：同号 v2 槽位满时 `PickWaitV2` 先等 `queue_wait`，等不到再软回退；不阻塞 v1 非流式/生图。`1` 最严（同号同时只服务一段流式）；`<=0` 回落默认 2。依据：多会话同时打同一账号是 200109 风控的已知特征 |
 | `pool.v2_budget_reject` | `false` | 全池 v2 预算都耗尽时：`false` 软回退继续放行（选剩余预算最多的号并记透支次数）；`true` 直接 429 `rate_limit_exceeded`「网关流式通道本分钟额度已用尽，请稍后重试或改用非流式请求」 |
 | `pool.breaker_*` / `degrade_*` | `3 次 / 10m` | 熔断与降权阈值 |

@@ -1030,7 +1030,10 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// 上游对非流式要整段生成完才回响应头，长思考输出（32k 约 400s+）会超过
 	// header_timeout_seconds 变成 504；改发上游 v2 SSE（stream:true）再在网关
 	// 内聚合，首帧几秒到、生成多久都不受等响应头超时约束（见 livecfg 字段注释）。
-	// upstreamStream 是「上游实际是否走流式」，选号/预算/并发都按它判定。
+	// upstreamStream 是「上游实际是否走流式」：出站形态、v2 流式面（风控冷却
+	// 排除 / v2 并发槽 / 流式排序）都按它判定。v2 token 预算只针对客户端流式
+	// （outboundStream）——viaStream 是非流式请求，不判定也不扣减预算，否则
+	// 非流式主流量会把预算打穿、连 429 自己（2026-12-16 23:28 线上实测）。
 	viaStream := !outboundStream && h.nonstreamViaStream(model)
 	upstreamStream := outboundStream || viaStream
 	// 选号时按预估消耗跳过付不起的残值号：把大请求导给余额富足的号，
@@ -1100,7 +1103,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		if tr != nil {
 			tr.attempts = attempt + 1 + bodyFixes
 		}
-		lease, perr := h.pickForRequest(r.Context(), sessionKey, excluded, needCredits, upstreamStream)
+		lease, perr := h.pickForRequest(r.Context(), sessionKey, excluded, needCredits, upstreamStream, outboundStream)
 		if perr != nil {
 			// 已经有过上游错误时不要用「没有可用账号」盖掉它：单账号部署下，
 			// 第一次 5xx 会把唯一的号排除，第二次 Pick 必然 no_account，
@@ -1146,9 +1149,10 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		latency := time.Since(callStart)
 		// v2 预算：先按请求体估算预扣（让并发的选号立刻看得到这次消耗），
 		// 拿到 usage 后在 serveStream / 非流式聚合收尾里按「实际 - 估算」回补。
-		// 不走 v2 的请求（v1 非流式）不扣——扣它只会白白挤掉流式容量。
+		// 只有客户端流式请求（outboundStream）扣：v1 非流式不在风控面上；
+		// viaStream 虽打 v2 流式面，但预算只针对流式，不扣也不退。
 		estTokens := estimateTokens(sendBody)
-		if upstreamStream {
+		if outboundStream {
 			lease.ChargeV2(estTokens)
 			if lease.OverBudget() {
 				h.logV2Budget("WARN: [chat] uid=%s model=%s 全池 v2 预算已耗尽，软回退放行（本次预估 %d token）",
@@ -1158,7 +1162,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		if cerr != nil {
 			// 这次没有真正消耗 v2 容量：退还预扣的预算（否则客户端连发参数错
 			// 就能把所有号的 v2 预算白白耗光）。失败分类之后照常按「失败」处理。
-			if upstreamStream && estTokens > 0 {
+			if outboundStream && estTokens > 0 {
 				lease.ChargeV2(-estTokens)
 			}
 			kind := classifyErr(cerr, status, string(rawErr))
@@ -1322,8 +1326,10 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		_ = stream.Close()
 		if aerr != nil {
 			// 聚合失败（空流/流内错误/上游中断）：没有拿到 usage，把预扣的
-			// v2 预算原样退还，否则连续失败会把该号预算白白耗光。
-			if upstreamStream && estTokens > 0 {
+			// v2 预算原样退还，否则连续失败会把该号预算白白耗光。是否预扣
+			// 只由 outboundStream 决定（与发请求前的预扣同一判据；viaStream
+			// 不扣预算，这里也不退）。
+			if outboundStream && estTokens > 0 {
 				lease.ChargeV2(-estTokens)
 			}
 			// 客户端把 max_tokens 压到安全下限以下后，思考型模型会一个帧都不吐
@@ -1371,9 +1377,10 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		// 不把 max_tokens 放大到 8192——输出 token 必须对得上输入 max_tokens。
 		promptTokens, completionTokens, total := tokenCounts(obj["usage"])
 		cacheHit, cacheMiss := usageCacheCounts(obj["usage"], true)
-		// 上游走的是 v2 流式（原生流式或非流式改走流式）：按真实 usage 对齐
-		// 预扣的 v2 预算，再记当天用量与成功。
-		if upstreamStream && estTokens > 0 && total > 0 {
+		// 预扣过 v2 预算的（outboundStream=true 却被解成非流式聚合的边角
+		// 情况）按真实 usage 对齐，再记当天用量与成功。常规 viaStream 不扣
+		// 预算（v2 预算只针对流式），这里自然跳过。
+		if outboundStream && estTokens > 0 && total > 0 {
 			lease.ChargeV2(total - estTokens)
 		}
 		lease.NoteUsage(total)
@@ -1408,19 +1415,26 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 // 上游必回 1000007，除了本次失败，还会把本来还能接小额请求的残值号逐个
 // 冷却掉；换号预算耗尽后客户端拿到的仍是 429，白白多制造几次冷却与失败。
 //
-// v2=true 时额外按单账号 v2 token 预算过滤（见 pool/budget.go）：本分钟已
-// 打满的号退出候选，流量溢出到还有预算的号；全池都打满时按配置拒绝或软回退。
+// v2=true 表示这次请求会打上游 v2 流式面（排除风控冷却号、占 v2 并发槽、
+// 流式三级排序）；budget=true 才额外按单账号 v2 token 预算过滤（见
+// pool/budget.go）：本分钟已打满的号退出候选，流量溢出到还有预算的号；
+// 全池都打满时按配置拒绝或软回退。预算只针对客户端流式请求（budget =
+// outboundStream）；非流式改走上游流式（nonstream_via_stream）只借 v2 面，
+// 不判定也不扣减预算。
 //
 // 全部账号在途满时会最多等 QueueWait（默认 2s）——上游单号并发超过 10-12
 // 就回 429，等一个正在返回的请求比撞限流划算。
-func (h *Handler) pickForRequest(ctx context.Context, sessionKey string, excluded map[string]bool, minCredits int64, v2 bool) (*pool.Lease, error) {
+func (h *Handler) pickForRequest(ctx context.Context, sessionKey string, excluded map[string]bool, minCredits int64, v2, budget bool) (*pool.Lease, error) {
 	if h.cfg.Session != nil && sessionKey != "" {
 		if uid, ok := h.cfg.Session.Lookup(sessionKey); ok && !excluded[uid] {
 			var lease *pool.Lease
 			var err error
-			if v2 {
+			switch {
+			case v2 && budget:
 				lease, err = h.cfg.Pool.PickUIDV2(uid, minCredits)
-			} else {
+			case v2:
+				lease, err = h.cfg.Pool.PickUIDV2NoBudget(uid, minCredits)
+			default:
 				lease, err = h.cfg.Pool.PickUID(uid, minCredits)
 			}
 			if err == nil {
@@ -1435,7 +1449,10 @@ func (h *Handler) pickForRequest(ctx context.Context, sessionKey string, exclude
 		}
 	}
 	if v2 {
-		return h.cfg.Pool.PickWaitV2(ctx, excluded, minCredits, h.cfg.QueueWait)
+		if budget {
+			return h.cfg.Pool.PickWaitV2(ctx, excluded, minCredits, h.cfg.QueueWait)
+		}
+		return h.cfg.Pool.PickWaitV2NoBudget(ctx, excluded, minCredits, h.cfg.QueueWait)
 	}
 	return h.cfg.Pool.PickWait(ctx, excluded, minCredits, h.cfg.QueueWait)
 }

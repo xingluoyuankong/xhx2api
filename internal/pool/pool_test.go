@@ -1165,7 +1165,7 @@ func TestV2MaxInFlightCapsStreamConcurrency(t *testing.T) {
 	}
 	// 两个号 v2 槽位都满：requireUnder 路径（PickWaitV2 的核心）应等不到位。
 	p.mu.Lock()
-	_, err = p.pickLocked(nil, 0, true, true, false)
+	_, err = p.pickLocked(nil, 0, true, true, false, true)
 	p.mu.Unlock()
 	if !errors.Is(err, ErrNoCapacity) {
 		t.Fatalf("全池 v2 并发已满时 requireUnder 应返回 ErrNoCapacity，got %v", err)

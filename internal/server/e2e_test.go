@@ -6097,11 +6097,75 @@ func TestNonstreamViaStreamAggregatesUpstreamSSE(t *testing.T) {
 	if gotModel != "raccoon-8c4485" {
 		t.Fatalf("发往上游的 model 应解析为上游 id，得到 %q", gotModel)
 	}
-	// 聚合收尾按真实 usage(19) 对齐了预算：桶初始 100000，扣完后约剩 99981。
-	// 令牌桶按秒回填（100000/分钟 ≈ 1667/秒），CI 慢机器上耗时几十毫秒会多回填
-	// 几十 token，所以上界放宽一些；关键是必须明显小于满桶（没有被按估算多扣）。
-	if avail := env.pool.V2Avail("1001"); avail < 100000-19-1 || avail > 100000-19+200 {
-		t.Fatalf("v2 预算应按聚合后的真实 usage 扣减，剩余 %v（期望约 %d）", avail, 100000-19)
+	// 非流式改走上游流式打的是 v2 流式面，但 v2 token 预算只针对客户端流式
+	// 请求：不判定、不扣减，桶应保持满桶（否则非流式主流量把预算打穿、
+	// 连带把流式请求 429 掉）。
+	if avail := env.pool.V2Avail("1001"); avail != 100000 {
+		t.Fatalf("非流式改走上游流式不应扣减 v2 预算，剩余 %v（期望满桶 100000）", avail)
+	}
+}
+
+// TestNonstreamViaStreamNotBlockedByV2Budget 守「v2 token 预算只针对流式」：
+// 非流式改走上游流式（nonstream_via_stream）虽打 v2 流式面，但不当流式请求
+// 对待——全池 v2 预算已被流式打穿、流式已被 429 时，同模型的非流式仍应正常
+// 返回，且不扣减预算（2026-12-16 23:28 线上实测：sn-minimax-m4 的 248 条
+// 非流式被 v2_budget 429，而它正是 nonstream_via_stream 名单里的模型）。
+func TestNonstreamViaStreamNotBlockedByV2Budget(t *testing.T) {
+	env := setupEnv(t, sseChat("raccoon-8c4485", "ok"), "1001")
+	env.pool.Configure(func(c *pool.Config) {
+		c.V2TokensPerMin = 5 // sseChat 回报 total_tokens=19，一次流式就透支
+		c.V2BudgetReject = true
+	})
+	env.handler.cfg.Live.Store(livecfg.Snapshot{NonstreamViaStream: []string{"raccoon-8c4485"}})
+
+	streamReq := map[string]any{
+		"model": "raccoon-8c4485", "stream": true,
+		"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+	}
+	resp := env.post(t, "/v1/chat/completions", streamReq)
+	if resp.StatusCode != 200 {
+		raw, _ := io.ReadAll(resp.Body)
+		t.Fatalf("首次流式应成功，HTTP %d: %s", resp.StatusCode, raw)
+	}
+	_ = readSSE(t, resp)
+	if avail := env.pool.V2Avail("1001"); avail > 0 {
+		t.Fatalf("按真实 usage(19) 对齐后预算应透支，avail=%v", avail)
+	}
+	// 第二次流式：全池预算耗尽且 reject=true -> 429（流式仍受预算约束）。
+	resp = env.post(t, "/v1/chat/completions", streamReq)
+	if resp.StatusCode != http.StatusTooManyRequests {
+		raw, _ := io.ReadAll(resp.Body)
+		t.Fatalf("预算耗尽后流式应 429，实际 HTTP %d: %s", resp.StatusCode, raw)
+	}
+	_, _ = io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if st := env.pool.V2Budget(); st.Rejections != 1 {
+		t.Fatalf("只有流式应计入预算拒绝，stats=%+v", st)
+	}
+	availBefore := env.pool.V2Avail("1001")
+
+	// 同一模型同一时刻的非流式（改走上游流式）：不应被 v2 预算拒绝，也不扣预算。
+	plain := map[string]any{
+		"model":    "raccoon-8c4485",
+		"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+	}
+	for i := 0; i < 2; i++ {
+		resp = env.post(t, "/v1/chat/completions", plain)
+		if resp.StatusCode != 200 {
+			raw, _ := io.ReadAll(resp.Body)
+			t.Fatalf("第 %d 次非流式不应被 v2 预算挡下，HTTP %d: %s", i+1, resp.StatusCode, raw)
+		}
+		obj := readJSON(t, resp)
+		if obj["object"] != "chat.completion" {
+			t.Fatalf("非流式应返回 chat.completion，得到 %v", obj["object"])
+		}
+	}
+	// 预算桶不因非流式扣减（按秒回填极小，只允许不变/略增，绝不能再被拉低）。
+	if avail := env.pool.V2Avail("1001"); avail < availBefore {
+		t.Fatalf("非流式不应扣减 v2 预算：avail %v -> %v", availBefore, avail)
+	}
+	if st := env.pool.V2Budget(); st.Rejections != 1 {
+		t.Fatalf("非流式不应计入预算拒绝，stats=%+v", st)
 	}
 }
 

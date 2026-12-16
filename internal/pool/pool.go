@@ -455,8 +455,13 @@ type Lease struct {
 	// need 是选号时传入的余额下限（预估消耗/流式门槛），Release 时用于把
 	// plan_limit 学到的「付不起的门槛」记成 PlanCap；0 表示不限额（x0）。
 	need int64
-	// v2 表示这次选号走 v2（流式）通道，ChargeV2 只对 v2 生效。
+	// v2 表示这次选号走 v2（流式）通道：排除风控冷却号、占 v2 并发槽、
+	// 按流式三级排序；释放时也按它归还 V2InFlight。
 	v2 bool
+	// v2Budget 表示这次选号判定并扣减 v2 token 预算。只有客户端流式请求
+	// 才为 true；非流式改走上游流式（nonstream_via_stream）也打 v2 流式面，
+	// 但预算只针对流式——不判定、不拒绝、不扣减。
+	v2Budget bool
 	// overBudget 表示这是「全池 v2 预算耗尽后」的软回退放行。
 	overBudget bool
 	// served 表示这次租约真实服务完了一次请求（调用方在成功收尾前调
@@ -479,17 +484,25 @@ func (l *Lease) Auth() *auth.Auth {
 // 已知余额不足以支付 minCredits 时返回 ErrInsufficientCredits，
 // 由调用方决定是回退到普通选号还是换号。
 func (p *Pool) PickUID(uid string, minCredits int64) (*Lease, error) {
-	return p.pickUID(uid, minCredits, false)
+	return p.pickUID(uid, minCredits, false, false)
 }
 
-// PickUIDV2 与 PickUID 相同，但按 v2 预算判定：本分钟预算已用尽时返回
-// ErrV2Budget（调用方应回退到普通选号，保留粘性映射——号没坏，只是这一分钟
-// 不该再往 v2 打流量）。
+// PickUIDV2 与 PickUID 相同，但走 v2（流式）面并按 v2 token 预算判定：
+// 本分钟预算已用尽时返回 ErrV2Budget（调用方应回退到普通选号，保留粘性
+// 映射——号没坏，只是这一分钟不该再往 v2 打流量）。
 func (p *Pool) PickUIDV2(uid string, minCredits int64) (*Lease, error) {
-	return p.pickUID(uid, minCredits, true)
+	return p.pickUID(uid, minCredits, true, true)
 }
 
-func (p *Pool) pickUID(uid string, minCredits int64, v2 bool) (*Lease, error) {
+// PickUIDV2NoBudget 与 PickUIDV2 相同（排除风控冷却号、占 v2 并发槽、流式
+// 三级排序），但不判定 v2 token 预算。用于非流式改走上游流式
+// （nonstream_via_stream）：它打的是同一个 v2 流式面，但 v2 预算只针对
+// 流式请求，非流式不该被预算拒绝、也不该扣预算把流式挤掉。
+func (p *Pool) PickUIDV2NoBudget(uid string, minCredits int64) (*Lease, error) {
+	return p.pickUID(uid, minCredits, true, false)
+}
+
+func (p *Pool) pickUID(uid string, minCredits int64, v2, budget bool) (*Lease, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	now := time.Now()
@@ -501,7 +514,7 @@ func (p *Pool) pickUID(uid string, minCredits int64, v2 bool) (*Lease, error) {
 	if !p.affordLocked(st, minCredits) {
 		return nil, ErrInsufficientCredits
 	}
-	if v2 && p.v2EnabledLocked() && p.v2AvailLocked(uid, now) <= 0 {
+	if budget && p.v2EnabledLocked() && p.v2AvailLocked(uid, now) <= 0 {
 		return nil, ErrV2Budget
 	}
 	// v2 单号并发上限：粘性指向的号已排满 v2 槽位时交回普通选号（号没坏，
@@ -515,7 +528,7 @@ func (p *Pool) pickUID(uid string, minCredits int64, v2 bool) (*Lease, error) {
 		st.V2InFlight++
 	}
 	st.LastUsed = now.Unix()
-	return &Lease{UID: uid, Started: now, pool: p, need: minCredits, v2: v2}, nil
+	return &Lease{UID: uid, Started: now, pool: p, need: minCredits, v2: v2, v2Budget: budget}, nil
 }
 
 // Pick 选一个可用账号并占用一个在途名额。
@@ -526,15 +539,16 @@ func (p *Pool) pickUID(uid string, minCredits int64, v2 bool) (*Lease, error) {
 func (p *Pool) Pick(exclude map[string]bool, minCredits int64) (*Lease, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.pickLocked(exclude, minCredits, false, false, true)
+	return p.pickLocked(exclude, minCredits, false, false, true, false)
 }
 
-// PickV2 与 Pick 相同，但额外按 v2 token 预算过滤：本分钟已打满的号跳过，
-// 溢出到还有预算的号；全池都打满时按 V2BudgetReject 决定拒绝还是软回退。
+// PickV2 与 Pick 相同，但走 v2（流式）面并额外按 v2 token 预算过滤：
+// 本分钟已打满的号跳过，溢出到还有预算的号；全池都打满时按 V2BudgetReject
+// 决定拒绝还是软回退。
 func (p *Pool) PickV2(exclude map[string]bool, minCredits int64) (*Lease, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.pickLocked(exclude, minCredits, false, true, false)
+	return p.pickLocked(exclude, minCredits, false, true, false, true)
 }
 
 // PickWait 与 Pick 相同，但「全部账号在途已满」时最多等 wait 再软回退。
@@ -542,7 +556,7 @@ func (p *Pool) PickV2(exclude map[string]bool, minCredits int64) (*Lease, error)
 // 这段时间不是空转：等的是别的请求结束、把在途名额还回来。
 // ctx 取消立刻返回（客户端断开时不要继续占位）。
 func (p *Pool) PickWait(ctx context.Context, exclude map[string]bool, minCredits int64, wait time.Duration) (*Lease, error) {
-	return p.pickWait(ctx, exclude, minCredits, wait, false, true)
+	return p.pickWait(ctx, exclude, minCredits, wait, false, true, false)
 }
 
 // PickWaitV2 与 PickWait 相同，但走 v2 预算过滤。
@@ -550,26 +564,32 @@ func (p *Pool) PickWait(ctx context.Context, exclude map[string]bool, minCredits
 // 预算耗尽（ErrV2Budget）不等待：预算按秒回填，等 2 秒只够补几百 token，
 // 而一次请求就是几万——等待只会让调用方白等再拿到同一个 429。
 func (p *Pool) PickWaitV2(ctx context.Context, exclude map[string]bool, minCredits int64, wait time.Duration) (*Lease, error) {
-	return p.pickWait(ctx, exclude, minCredits, wait, true, false)
+	return p.pickWait(ctx, exclude, minCredits, wait, true, false, true)
+}
+
+// PickWaitV2NoBudget 与 PickWaitV2 相同（v2 流式面、v2 并发上限），但不判定
+// v2 token 预算（见 PickUIDV2NoBudget）。
+func (p *Pool) PickWaitV2NoBudget(ctx context.Context, exclude map[string]bool, minCredits int64, wait time.Duration) (*Lease, error) {
+	return p.pickWait(ctx, exclude, minCredits, wait, true, false, false)
 }
 
 // PickWaitSkipRiskLocked 与 PickWait 相同（不占 v2 预算），但风控冷却中的号
 // 也不参选：生图虽然也是非流式，但打的是 /llm/v2 网关（与流式同一个 v2 面），
 // 没有证据表明它像 v1 非流式 chat 那样豁免 200109，所以不享受放行。
 func (p *Pool) PickWaitSkipRiskLocked(ctx context.Context, exclude map[string]bool, minCredits int64, wait time.Duration) (*Lease, error) {
-	return p.pickWait(ctx, exclude, minCredits, wait, false, false)
+	return p.pickWait(ctx, exclude, minCredits, wait, false, false, false)
 }
 
-func (p *Pool) pickWait(ctx context.Context, exclude map[string]bool, minCredits int64, wait time.Duration, v2, allowRiskLock bool) (*Lease, error) {
+func (p *Pool) pickWait(ctx context.Context, exclude map[string]bool, minCredits int64, wait time.Duration, v2, allowRiskLock, budget bool) (*Lease, error) {
 	if wait <= 0 {
 		p.mu.Lock()
 		defer p.mu.Unlock()
-		return p.pickLocked(exclude, minCredits, false, v2, allowRiskLock)
+		return p.pickLocked(exclude, minCredits, false, v2, allowRiskLock, budget)
 	}
 	deadline := time.Now().Add(wait)
 	for {
 		p.mu.Lock()
-		lease, err := p.pickLocked(exclude, minCredits, true, v2, allowRiskLock)
+		lease, err := p.pickLocked(exclude, minCredits, true, v2, allowRiskLock, budget)
 		p.mu.Unlock()
 		if err == nil {
 			return lease, nil
@@ -581,7 +601,7 @@ func (p *Pool) pickWait(ctx context.Context, exclude map[string]bool, minCredits
 			// 等不到了：按老行为软回退（多排一个），宁可慢也别拒。
 			p.mu.Lock()
 			defer p.mu.Unlock()
-			return p.pickLocked(exclude, minCredits, false, v2, allowRiskLock)
+			return p.pickLocked(exclude, minCredits, false, v2, allowRiskLock, budget)
 		}
 		select {
 		case <-ctx.Done():
@@ -594,9 +614,11 @@ func (p *Pool) pickWait(ctx context.Context, exclude map[string]bool, minCredits
 // pickLocked 是选号的真实实现（调用方持锁）。
 //
 // requireUnder=true 时，所有账号都在途满会返回 ErrNoCapacity，由 PickWait 决定等不等。
-// v2=true 时额外按 v2 token 预算过滤候选（见 budget.go）。
+// v2=true 时走 v2 流式面（流式排序、v2 并发上限、V2InFlight 计数）。
+// budget=true 时额外按 v2 token 预算过滤候选（见 budget.go）；只有客户端流式
+// 请求该为 true，非流式改走上游流式只占 v2 面、不受预算限制。
 // allowRiskLock=true 允许风控冷却中（risk_lock）的号参选（仅 v1 非流式 chat）。
-func (p *Pool) pickLocked(exclude map[string]bool, minCredits int64, requireUnder bool, v2, allowRiskLock bool) (*Lease, error) {
+func (p *Pool) pickLocked(exclude map[string]bool, minCredits int64, requireUnder bool, v2, allowRiskLock, budget bool) (*Lease, error) {
 	now := time.Now()
 	candidates := make([]string, 0, len(p.order))
 	inflight := map[string]int{}
@@ -628,7 +650,7 @@ func (p *Pool) pickLocked(exclude map[string]bool, minCredits int64, requireUnde
 	// v2 预算：本分钟已经打满的号退出候选，流量溢出到还有预算的号。
 	// 预算只影响选号，不罚号、不冷却——它挡的是「这一分钟别再给风控喂流量」。
 	overBudget := false
-	if v2 && p.v2EnabledLocked() {
+	if budget && p.v2EnabledLocked() {
 		eligible := candidates[:0]
 		for _, uid := range candidates {
 			if p.v2AvailLocked(uid, now) > 0 {
@@ -709,7 +731,7 @@ func (p *Pool) pickLocked(exclude map[string]bool, minCredits int64, requireUnde
 		st.V2InFlight++
 	}
 	st.LastUsed = now.Unix()
-	return &Lease{UID: chosen, Started: now, pool: p, need: minCredits, v2: v2, overBudget: overBudget}, nil
+	return &Lease{UID: chosen, Started: now, pool: p, need: minCredits, v2: v2, v2Budget: budget, overBudget: overBudget}, nil
 }
 
 // pickStreamBalanced 流式（v2）选号：按字典序最小

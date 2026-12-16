@@ -73,10 +73,12 @@ func (p *Pool) v2ChargeLocked(uid string, tokens int64, now time.Time) {
 // ChargeV2 记一次 v2 消耗。
 //
 // 两个用法：请求发出后立刻按请求体估算预扣（让并发的选号看得到这次消耗），
-// 拿到上游 usage 后再按「实际 - 估算」回补差额。只对 v2 请求有效（v1 非流式
-// 不在风控面上，扣它只会白白挤掉容量）。
+// 拿到上游 usage 后再按「实际 - 估算」回补差额。只对客户端流式请求生效
+// （l.v2Budget）：v1 非流式不在风控面上；非流式改走上游流式（nonstream_via_stream）
+// 虽打 v2 流式面，但 v2 预算只针对流式，扣它只会让非流式主流量把预算打穿、
+// 连带把流式请求拒掉。
 func (l *Lease) ChargeV2(tokens int64) {
-	if l == nil || l.pool == nil || !l.v2 || tokens == 0 {
+	if l == nil || l.pool == nil || !l.v2Budget || tokens == 0 {
 		return
 	}
 	l.pool.mu.Lock()
