@@ -16,8 +16,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
-	"math/rand"
 	"os"
 	"os/exec"
 	"runtime"
@@ -51,8 +49,10 @@ type Options struct {
 	PageURL string
 	// ScriptURL SDK 地址（空 = 默认 alicdn）。
 	ScriptURL string
-	// Timeout 整次铸造的超时（含启动浏览器）。<=0 时用 90s。
+	// Timeout 整次铸造的超时（含启动浏览器与重试）。<=0 时用 90s。
 	Timeout time.Duration
+	// MaxTries 完整尝试轮数（每轮失败重载页面重来）；<=0 时用 DefaultMintTries。
+	MaxTries int
 }
 
 func (o Options) withDefaults() Options {
@@ -78,8 +78,27 @@ func (o Options) withDefaults() Options {
 // 干扰（也防止多账号同时领取把容器内存打满）。
 var mu sync.Mutex
 
+// DefaultMintTries 是单次 Mint 的默认完整尝试次数：每轮失败会重载页面重新来
+// （首轮风控拒票 / 滑块抖动出手感偏差时，后面几轮往往能过）。与 xhx_login.mjs
+// 的 --max-tries 4 同一思路，每日领取场景定 3 轮以控制总耗时。
+const DefaultMintTries = 3
+
+const (
+	// mintSliderWait 每轮等滑块弹出的上限。
+	mintSliderWait = 15 * time.Second
+	// mintResultWait 拖完滑块后等第二次回调（__done）的上限。失败时 SDK 通常
+	// 1-2 秒内就会重置滑块，不必像旧版那样干等 20 秒才判失败。
+	mintResultWait = 8 * time.Second
+	// mintRetrySettle 每轮失败后重载前的停顿（让上一轮网络请求收尾、风控冷却一点）。
+	mintRetrySettle = 700 * time.Millisecond
+)
+
 // Mint 打开无头浏览器、触发阿里云滑块验证码并拖动通过，返回通过后的
 // captchaVerifyParam（JSON 字符串，原样作为 daily-claim 的 captcha_param 提交）。
+//
+// 「优先用脚本过」：同一页面/同一轨迹最多完整尝试 MaxTries 轮（默认 3）。
+// 每轮失败后重载页面、重新注入、重新拖；全部失败才把最后一次错误交给调用方，
+// 由调度器转成「需手动验证」→ 面板内嵌浏览器人工完成。
 //
 // 返回的字符串很长（约 2.4KB）且只在当前时刻有效，调用方应立即提交领取。
 func Mint(ctx context.Context, opt Options) (string, error) {
@@ -128,6 +147,56 @@ func Mint(ctx context.Context, opt Options) (string, error) {
 	tabCtx, tabCancel := chromedp.NewContext(allocCtx, chromedp.WithLogf(silent), chromedp.WithErrorf(silent))
 	defer tabCancel()
 
+	// 先无动作 Run 一次完成浏览器/target 初始化：chromedp 第一次 Run 的事件循环
+	// 绑定在该 ctx 上，若首轮直接用可取消的子 ctx 做导航，超时取消会把 target
+	// 停掉（remotebrowser 实测踩过：注入脚本失败 context canceled）。
+	if err := chromedp.Run(tabCtx); err != nil {
+		return "", fmt.Errorf("启动无头浏览器失败: %w", err)
+	}
+
+	tries := opt.MaxTries
+	if tries <= 0 {
+		tries = DefaultMintTries
+	}
+	var lastErr error
+	attempted := 0
+	for attempt := 1; attempt <= tries; attempt++ {
+		if err := runCtx.Err(); err != nil {
+			break
+		}
+		attempted = attempt
+		param, mErr := mintOnce(tabCtx, opt)
+		if mErr == nil {
+			return param, nil
+		}
+		lastErr = mErr
+		if attempt < tries {
+			select {
+			case <-runCtx.Done():
+				return "", fmt.Errorf("%w（已尝试 %d 次）", lastErr, attempted)
+			case <-time.After(mintRetrySettle):
+			}
+		}
+	}
+	if attempted == 0 {
+		if err := runCtx.Err(); err != nil {
+			return "", err
+		}
+		return "", errors.New("验证码铸造失败")
+	}
+	if lastErr == nil {
+		lastErr = errors.New("验证码铸造失败")
+	}
+	return "", fmt.Errorf("%w（已尝试 %d 次）", lastErr, attempted)
+}
+
+// mintOnce 完成一轮：打开页面 → 注入容器与 SDK → 点触发按钮逼出滑块 →
+// 用人类轨迹拖过 → 等第二次回调产出 captchaVerifyParam。
+//
+// 每轮都重新 Navigation 而不是在同一页面上重拖：initJS 故意让第一次
+// captchaVerifyCallback 返回失败来逼出滑块；若原地重试时 SDK 再次走无痕验证，
+// 第二次回调会被误当成「滑块通过」的票据。重载后 __calls/__done/__param 归零。
+func mintOnce(tabCtx context.Context, opt Options) (string, error) {
 	if err := chromedp.Run(tabCtx, chromedp.Navigate(opt.PageURL)); err != nil {
 		return "", fmt.Errorf("打开验证码站点失败: %w", err)
 	}
@@ -162,29 +231,28 @@ func Mint(ctx context.Context, opt Options) (string, error) {
 	}
 
 	// 等滑块出现（无痕验证失败后 SDK 会渲染滑块条）。
-	if err := waitFor(tabCtx, `!!document.getElementById('aliyunCaptcha-sliding-slider') && !!document.getElementById('aliyunCaptcha-sliding-body')`, 15*time.Second); err != nil {
-		return "", withPageError(tabCtx, fmt.Errorf("验证码未弹出滑块: %w", err))
+	var geom SliderGeom
+	sliderDeadline := time.Now().Add(mintSliderWait)
+	for {
+		g, ok, err := FindSlider(tabCtx)
+		if err == nil && ok {
+			geom = g
+			break
+		}
+		if time.Now().After(sliderDeadline) {
+			return "", withPageError(tabCtx, errors.New("验证码未弹出滑块（等待超时）"))
+		}
+		select {
+		case <-tabCtx.Done():
+			return "", tabCtx.Err()
+		case <-time.After(200 * time.Millisecond):
+		}
 	}
-	var slider struct {
-		HX   float64 `json:"hx"`
-		HY   float64 `json:"hy"`
-		EndX float64 `json:"endX"`
-		Y    float64 `json:"y"`
-	}
-	if err := chromedp.Run(tabCtx, chromedp.Evaluate(`(() => {
-		const el = document.getElementById('aliyunCaptcha-sliding-slider');
-		const body = document.getElementById('aliyunCaptcha-sliding-body');
-		const r = el.getBoundingClientRect();
-		const b = body.getBoundingClientRect();
-		return {hx: r.x + r.width / 2, hy: r.y + r.height / 2, endX: b.x + b.width - 3, y: b.y + b.height / 2};
-	})()`, &slider)); err != nil {
-		return "", fmt.Errorf("读取滑块位置失败: %w", err)
-	}
-	if err := dragSlider(tabCtx, slider.HX, slider.HY, slider.EndX); err != nil {
+	if err := DragHuman(tabCtx, geom.SX, geom.SY, geom.Dist); err != nil {
 		return "", fmt.Errorf("拖动滑块失败: %w", err)
 	}
 
-	if err := waitFor(tabCtx, `window.__done === true`, 20*time.Second); err != nil {
+	if err := waitFor(tabCtx, `window.__done === true`, mintResultWait); err != nil {
 		return "", withPageError(tabCtx, fmt.Errorf("滑块未通过: %w", err))
 	}
 	var param string
@@ -306,55 +374,6 @@ func mouseClick(ctx context.Context, x, y float64) error {
 		mouseEvent(input.MousePressed, x, y, input.Left, 1, 1),
 		mouseEvent(input.MouseReleased, x, y, input.Left, 0, 1),
 	)
-}
-
-// dragSlider 模拟真人拖滑块：缓入缓出 + 轻微纵向抖动 + 非匀速步进。
-//
-// 轨迹采样密度是关键：只发 30 个点（每步 1 个）时 SDK 会在本地「通过」并回调
-// 第二份票据，但票据的 data 只有 ~700 字节，提交 daily-claim 时被阿里云判
-// captcha_invalid；按 puppeteer steps=2 的密度（每步 2 个中间点 + 入场 5 点，
-// 共约 65 个 mousemove）拿到的 ~1000 字节票据才被服务端接受（2026-12-15 实测）。
-func dragSlider(ctx context.Context, hx, hy, endX float64) error {
-	rng := rand.New(rand.NewSource(time.Now().UnixNano()))
-	// 入场：从按钮附近移向滑块手柄（5 个中间点）。
-	const approach = 5
-	for i := 1; i <= approach; i++ {
-		p := float64(i) / approach
-		x := (hx - 60) + 60*p
-		y := (hy - 20) + 20*p
-		if err := chromedp.Run(ctx, mouseEvent(input.MouseMoved, x, y, input.None, 0, 0)); err != nil {
-			return err
-		}
-	}
-	time.Sleep((120 + time.Duration(rng.Intn(30))) * time.Millisecond)
-	if err := chromedp.Run(ctx, mouseEvent(input.MousePressed, hx, hy, input.Left, 1, 1)); err != nil {
-		return err
-	}
-	time.Sleep((100 + time.Duration(rng.Intn(40))) * time.Millisecond)
-
-	steps := 30
-	lastX, lastY := hx, hy
-	for i := 1; i <= steps; i++ {
-		progress := float64(i) / float64(steps)
-		tx := hx + (endX-hx)*progress
-		ty := hy
-		if i < steps {
-			tx += math.Sin(float64(i)*1.7) * 1.5 * (1 - progress)
-			ty += math.Sin(float64(i)*0.9) * 1.1
-		}
-		for sub := 1; sub <= 2; sub++ {
-			f := float64(sub) / 2
-			x := lastX + (tx-lastX)*f
-			y := lastY + (ty-lastY)*f
-			if err := chromedp.Run(ctx, mouseEvent(input.MouseMoved, x, y, input.None, 1, 0)); err != nil {
-				return err
-			}
-		}
-		lastX, lastY = tx, ty
-		time.Sleep(time.Duration(25+rng.Intn(20)) * time.Millisecond)
-	}
-	time.Sleep((150 + time.Duration(rng.Intn(40))) * time.Millisecond)
-	return chromedp.Run(ctx, mouseEvent(input.MouseReleased, lastX, lastY, input.Left, 0, 1))
 }
 
 // waitFor 轮询页面里的布尔表达式，直到为 true 或超时。

@@ -479,13 +479,31 @@
       </div>
 
       <div class="tab-panel" id="addTab-device" hidden>
-        <p class="hint">点「打开授权页」→ 登录 → 确认授权。浏览器会回跳到
-          <code id="callback-base">—</code>，网关自动换票入池。</p>
-        <p class="hint">回跳后如果页面打不开（例如面板在服务器上、或用手机完成授权），
-          <b>把地址栏那一整条链接复制到「粘贴凭证」里</b>，效果完全一样——那条链接里的 code 就是凭证。</p>
+        <p class="hint"><b>优先自动过滑块</b>：填手机号 + 密码 → 网关先用 IAM 密码登录拿 token（免验证码），
+          再在无头浏览器里打开授权页、点「确认授权」，出现阿里云安全验证就用脚本轨迹自动拖（最多重试 4 次），
+          拿到授权码直接换成桌面端票入池（带 <code>refresh_token</code>，可自动续期）。</p>
+        <div class="grid2">
+          <label class="fld"><span class="lb">手机号</span>
+            <input type="text" id="auto-auth-phone" placeholder="手机号（默认 +86）" inputmode="numeric" autocomplete="username">
+          </label>
+          <label class="fld"><span class="lb">密码</span>
+            <input type="password" id="auto-auth-password" placeholder="账号密码（已设过密码）" autocomplete="current-password">
+          </label>
+        </div>
+        <div class="inline" style="margin-top:8px;flex-wrap:wrap">
+          <button class="primary" id="btn-auto-auth" type="button">自动授权（优先过滑块）</button>
+          <span class="hint" id="auto-auth-status"></span>
+        </div>
+        <p class="hint">自动过不了（滑块被风控拒绝 / 页面要求重新登录）时会自动切到下面的<b>内嵌浏览器</b>，
+          让你在实时画面里手动完成，不会卡住。</p>
+        <p class="hint" style="margin-top:10px">不填密码、直接手动授权：点「内嵌浏览器打开」→ 在面板里登录 → 确认授权
+          （遇到滑块直接拖动完成）。授权页会回跳到 <code id="callback-base">—</code>，网关自动换票入池。</p>
+        <p class="hint">内嵌浏览器跑在网关机器上，不依赖你本机能否访问回跳地址；也可以「新窗口打开」或复制链接。
+          若回跳后页面打不开，<b>把地址栏那一整条链接复制到「粘贴凭证」里</b>效果一样——链接里的 code 就是凭证。</p>
         <p class="hint" id="device-warn" hidden></p>
         <div class="inline" style="margin-top:10px;flex-wrap:wrap">
-          <button class="primary" id="btn-device-start">打开授权页</button>
+          <button id="btn-device-start">内嵌浏览器打开</button>
+          <button id="btn-device-external">新窗口打开</button>
           <button id="btn-device-copy">复制授权链接</button>
           <span class="hint" id="device-status"></span>
         </div>
@@ -599,6 +617,30 @@
       <span class="grow"></span>
       <button id="btn-setpwd-cancel" type="button">取消</button>
       <button class="primary" id="btn-setpwd-save" type="button">保存</button>
+    </footer>
+  </div>
+</div>
+
+<!-- 内嵌浏览器：手动过安全验证 / 浏览器授权（画面由网关侧无头浏览器经 WS 推送） -->
+<div class="veil" id="browserVeil">
+  <div class="dlg" style="width:920px">
+    <header>
+      <h3 id="browserTitle">内嵌浏览器</h3>
+      <div class="hint" id="browserStatus">—</div>
+    </header>
+    <div class="body">
+      <div class="browser-wrap" id="browserWrap">
+        <canvas id="browserCanvas" width="1280" height="800" tabindex="0" aria-label="内嵌浏览器画面"></canvas>
+        <div class="browser-overlay" id="browserOverlay">正在启动无头浏览器…</div>
+      </div>
+      <div class="hint browser-tip">画面来自网关内置的无头浏览器（最长 10 分钟）：鼠标拖动 / 点击 / 滚轮 / 键盘输入（含粘贴）都会送到该浏览器。
+        遇到「请完成安全验证」滑块时，按住滑块拖到最右边即可；通过后网关会自动继续后续操作。若页面右下角出现「点此开始安全验证」按钮，点它会弹出滑块。</div>
+    </div>
+    <footer>
+      <span class="hint" id="browserFooterHint">会话仅本人可见，请勿在验证期间离开本页。</span>
+      <span class="grow"></span>
+      <button id="btnBrowserReload" type="button" title="重新加载远程页面">刷新页面</button>
+      <button class="primary" id="btnBrowserClose" type="button">关闭</button>
     </footer>
   </div>
 </div>

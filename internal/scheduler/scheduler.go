@@ -26,6 +26,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/rsfree/xhx2api/internal/auth"
@@ -44,6 +45,10 @@ var mintCaptchaParam = func(ctx context.Context, browserPath string) (string, er
 	})
 }
 
+// errManualCaptchaBusy 表示验证码浏览器正被手动过验证会话占用：自动铸造不排队
+// 干等（一次手动操作可能几分钟），本轮直接跳过、稍后自动重试。
+var errManualCaptchaBusy = errors.New("验证码浏览器正被手动验证会话占用")
+
 // mintCaptchaPaced 在全局节流闸门下铸造验证码：同一时刻只有一个浏览器实例，
 // 且两次铸造之间至少间隔 DailyClaimMinInterval 秒。
 //
@@ -53,11 +58,21 @@ var mintCaptchaParam = func(ctx context.Context, browserPath string) (string, er
 //
 // 失败也推进 lastMint：验证码侧异常时靠间隔自然退避，而不是空转重试打得更密。
 func (s *Scheduler) mintCaptchaPaced(ctx context.Context) (string, error) {
+	// 先尝试直接拿闸门；拿不到时：手动会话占着就立刻返回（不排队等几分钟），
+	// 自动铸造占着则按原来的方式排队并响应 ctx 取消。
 	select {
 	case s.mintSlot <- struct{}{}:
 		defer func() { <-s.mintSlot }()
-	case <-ctx.Done():
-		return "", ctx.Err()
+	default:
+		if s.manualBusy.Load() {
+			return "", errManualCaptchaBusy
+		}
+		select {
+		case s.mintSlot <- struct{}{}:
+			defer func() { <-s.mintSlot }()
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
 	}
 	cfg := s.Config()
 	if interval := time.Duration(cfg.DailyClaimMinInterval) * time.Second; interval > 0 && !s.lastMint.IsZero() {
@@ -143,6 +158,11 @@ type Scheduler struct {
 	// lastMint 只由持有 mintSlot 的一方读写。
 	mintSlot chan struct{}
 	lastMint time.Time
+	// manualBusy 标记内嵌浏览器手动过验证会话占用着 mintSlot（自动铸造据此
+	// 快速跳过，不干等）；manualNeed 是今天自动领取遇到验证码失败、待手动
+	// 过验证的账号 → 原因（autoMu 保护）。
+	manualBusy atomic.Bool
+	manualNeed map[string]manualNeedEntry
 
 	// 最近一次执行结果（面板展示）。
 	resultMu sync.RWMutex
@@ -163,7 +183,10 @@ type JobResult struct {
 	OK        int       `json:"ok"`
 	Failed    int       `json:"failed"`
 	Skipped   int       `json:"skipped"`
-	Details   []string  `json:"details,omitempty"`
+	// Manual 是 failed 的子集：本次失败属于「遇到安全验证、需在面板内嵌浏览器
+	// 手动完成」，面板据此提示用户过验证（结果仍计入 Failed，直至真正领到）。
+	Manual  int      `json:"manual,omitempty"`
+	Details []string `json:"details,omitempty"`
 }
 
 // New 建调度器。
@@ -175,6 +198,7 @@ func New(p *pool.Pool, up *upstream.Client, cfg Config) *Scheduler {
 		welcomeSettled: map[string]bool{},
 		dailyProgress:  map[string]*dailyClaimProgress{},
 		claimBusy:      map[string]bool{},
+		manualNeed:     map[string]manualNeedEntry{},
 		mintSlot:       make(chan struct{}, 1),
 		results:        map[string]JobResult{},
 		renewBusy:      map[string]bool{},
@@ -341,6 +365,7 @@ type CheckinOutcome struct {
 //	pending    上游今天还没发（新号 / 未到发放时点 / 设备状态没取到）
 //	unbound    没绑可信设备 ⇒ 上游不会发每日积分，去官方客户端登录一次才可能绑上
 //	ineligible 绑了设备却从未发过每日积分（极少见，保留兜底）
+//	manual     自动过验证失败 / 验证码被上游拒，需在面板内嵌浏览器里手动过验证
 //	failed     真的失败了（网络 / 凭证问题）
 func (s *Scheduler) CheckinAccount(ctx context.Context, a *auth.Auth) CheckinOutcome {
 	out := CheckinOutcome{UID: a.UID, Nickname: a.Snapshot().Nickname}
@@ -355,6 +380,7 @@ func (s *Scheduler) CheckinAccount(ctx context.Context, a *auth.Auth) CheckinOut
 	if checked {
 		out.Status = "already"
 		out.Message = "今日每日积分已到账"
+		s.clearManualClaim(a.UID)
 		_ = a.SaveAtomic()
 		return out
 	}
@@ -487,6 +513,7 @@ func (s *Scheduler) tryDailyClaim(ctx context.Context, a *auth.Auth) (CheckinOut
 	if state.Status == "claimed" {
 		a.MarkCheckedIn()
 		_ = a.SaveAtomic()
+		s.clearManualClaim(a.UID)
 		out.Status = "ok"
 		out.Message = "今日每日积分已领取（claim 状态 claimed）"
 		out.Credits = s.refreshCredits(ctx, a)
@@ -500,9 +527,16 @@ func (s *Scheduler) tryDailyClaim(ctx context.Context, a *auth.Auth) (CheckinOut
 	const maxAttempts = 2
 	var lastErr error
 	var lastPoints int64
+	mintFailed := false
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		param, cerr := s.mintCaptchaPaced(ctx)
 		if cerr != nil {
+			if errors.Is(cerr, errManualCaptchaBusy) {
+				out.Status = "pending"
+				out.Message = "验证码正由手动验证会话完成中，稍后自动重试"
+				return out, true
+			}
+			mintFailed = true
 			lastErr = fmt.Errorf("验证码失败：%w", cerr)
 			break
 		}
@@ -516,6 +550,7 @@ func (s *Scheduler) tryDailyClaim(ctx context.Context, a *auth.Auth) (CheckinOut
 		if serr == nil && (status == "claimed" || status == "success" || status == "ok") {
 			a.MarkCheckedIn()
 			_ = a.SaveAtomic()
+			s.clearManualClaim(a.UID)
 			if lastPoints <= 0 {
 				lastPoints = state.Points
 			}
@@ -534,6 +569,26 @@ func (s *Scheduler) tryDailyClaim(ctx context.Context, a *auth.Auth) (CheckinOut
 		lastErr = fmt.Errorf("领取返回未知状态 %q", status)
 		break
 	}
+	// 自动过验证失败（浏览器侧异常）或上游判票据无效：这不是普通失败，而是
+	// 「需要人手动过安全验证」——记下待手动标记，面板给该账号显示「手动验证」
+	// 入口（内嵌浏览器里拖一次滑块，成功后由 ManualDailyClaim 提交）。
+	if (mintFailed && manualCaptchaError(lastErr)) || upstream.IsCaptchaInvalid(lastErr) {
+		note := "自动过验证失败，需手动完成安全验证"
+		if lastErr != nil {
+			note = "自动过验证失败：" + lastErr.Error()
+		}
+		if !mintFailed {
+			note = "上游判定验证码票据无效（captcha_invalid），需手动完成安全验证"
+		}
+		s.noteManualClaim(a.UID, note)
+		out.Status = "manual"
+		if lastErr != nil {
+			out.Message = "每日积分自动领取遇到安全验证，需在内嵌浏览器中手动完成：" + lastErr.Error()
+		} else {
+			out.Message = "每日积分自动领取遇到安全验证，需在内嵌浏览器中手动完成"
+		}
+		return out, true
+	}
 	out.Status = "failed"
 	if lastErr != nil {
 		out.Message = "每日积分自动领取失败：" + lastErr.Error()
@@ -541,6 +596,16 @@ func (s *Scheduler) tryDailyClaim(ctx context.Context, a *auth.Auth) (CheckinOut
 		out.Message = "每日积分自动领取失败：未知错误"
 	}
 	return out, true
+}
+
+// manualCaptchaError 判断验证码失败是否属于「人看着页面也许能过」的类型。
+// 找不到浏览器是配置错误，手动会话同样开不起来，不标成需手动。
+func manualCaptchaError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return !strings.Contains(msg, "找不到 Chrome") && !strings.Contains(msg, "浏览器路径不存在")
 }
 
 // refreshCredits 领取后回读余额（失败返回 0，调用方保留旧值）。
@@ -683,6 +748,10 @@ func (s *Scheduler) ensureDailyClaimToday(ctx context.Context, a *auth.Auth) (Ch
 	if !done {
 		return out, false
 	}
+	if out.Status == "pending" {
+		// 手动验证会话占用验证码浏览器时的临时状态：不算失败次数，下轮重试。
+		return out, true
+	}
 	if out.Status == "ok" {
 		s.autoMu.Lock()
 		if s.dailyProgress == nil {
@@ -774,18 +843,26 @@ func (s *Scheduler) pointsAutoAll(ctx context.Context) JobResult {
 
 				gained := desktop || mobile
 				dailyOK := dailyDone && out.Status == "ok"
-				var errs []string
+				dailyManual := dailyDone && out.Status == "manual"
+				dailyPending := dailyDone && out.Status == "pending"
+				var errs, notes []string
 				if werr != nil {
 					errs = append(errs, "一次性奖励: "+werr.Error())
 				}
-				if dailyDone && out.Status != "ok" {
+				if dailyDone && out.Status != "ok" && !dailyPending {
 					errs = append(errs, "每日 300: "+orDefaultText(out.Message, out.Status))
+				}
+				if dailyPending {
+					notes = append(notes, "每日 300: "+orDefaultText(out.Message, out.Status))
 				}
 
 				mu.Lock()
 				switch {
 				case len(errs) > 0:
 					result.Failed++
+					if dailyManual {
+						result.Manual++
+					}
 				case gained || dailyOK:
 					result.OK++
 				default:
@@ -798,6 +875,7 @@ func (s *Scheduler) pointsAutoAll(ctx context.Context) JobResult {
 				if dailyOK {
 					parts = append(parts, out.Message)
 				}
+				parts = append(parts, notes...)
 				parts = append(parts, errs...)
 				if len(parts) > 0 {
 					who := a.Snapshot().Nickname
@@ -964,6 +1042,11 @@ func (s *Scheduler) checkinAll(ctx context.Context) JobResult {
 					result.Skipped++
 				default:
 					result.Failed++
+					if outcome.Status == "manual" {
+						// manual 仍计入 Failed（今天确实没领到），单独计数供面板
+						// 提示「有 N 个号需手动过验证」。
+						result.Manual++
+					}
 				}
 				result.Details = append(result.Details,
 					fmt.Sprintf("%s(%s): %s — %s", displayName(outcome), uid, outcome.Status, outcome.Message))

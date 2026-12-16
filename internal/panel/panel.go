@@ -22,11 +22,13 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/rsfree/xhx2api/internal/auth"
 	"github.com/rsfree/xhx2api/internal/livecfg"
 	"github.com/rsfree/xhx2api/internal/pool"
+	"github.com/rsfree/xhx2api/internal/remotebrowser"
 	"github.com/rsfree/xhx2api/internal/reqlog"
 	"github.com/rsfree/xhx2api/internal/scheduler"
 	"github.com/rsfree/xhx2api/internal/session"
@@ -81,6 +83,10 @@ type Panel struct {
 	mux    *http.ServeMux
 	logins *loginManager
 	logs   *Ring
+	// remote 是内嵌浏览器单会话（手动过安全验证 / 浏览器授权）。
+	remote *remotebrowser.Manager
+	// autoAuthBusy 保证同一时刻只跑一个自动授权（每次都会起一个无头 Chrome）。
+	autoAuthBusy atomic.Bool
 
 	// smsPending 记住「刚刚发出去的验证码属于哪条通道」。
 	//
@@ -105,7 +111,7 @@ func New(cfg Config) *Panel {
 	if cfg.Logs == nil {
 		cfg.Logs = NewRing(500)
 	}
-	p := &Panel{cfg: cfg, mux: http.NewServeMux(), logins: newLoginManager(), logs: cfg.Logs}
+	p := &Panel{cfg: cfg, mux: http.NewServeMux(), logins: newLoginManager(), logs: cfg.Logs, remote: remotebrowser.NewManager()}
 	p.routes()
 	return p
 }
@@ -161,10 +167,16 @@ func (p *Panel) routes() {
 	p.mux.HandleFunc("POST /panel/api/keepalive_all", p.withAuth(p.keepaliveAll))
 	p.mux.HandleFunc("POST /panel/api/balance_all", p.withAuth(p.balanceAll))
 
+	// 内嵌浏览器：手动过安全验证（每日 300）与浏览器授权；WS 用一次性 ticket 鉴权。
+	p.mux.HandleFunc("POST /panel/api/browser/start", p.withAuth(p.browserStart))
+	p.mux.HandleFunc("GET /panel/api/browser/ws", p.remote.WSHandler())
+	p.mux.HandleFunc("POST /panel/api/browser/stop", p.withAuth(p.browserStop))
+
 	p.mux.HandleFunc("POST /panel/api/login/qr/start", p.withAuth(p.loginQrStart))
 	p.mux.HandleFunc("GET /panel/api/login/qr/poll", p.withAuth(p.loginQrPoll))
 	p.mux.HandleFunc("GET /panel/api/login/qr/png", p.withAuth(p.loginQrPng))
 	p.mux.HandleFunc("POST /panel/api/login/device/start", p.withAuth(p.loginDeviceStart))
+	p.mux.HandleFunc("POST /panel/api/login/device/auto", p.withAuth(p.loginDeviceAuto))
 	p.mux.HandleFunc("GET /panel/api/login/device/poll", p.withAuth(p.loginDevicePoll))
 	p.mux.HandleFunc("POST /panel/api/login/code", p.withAuth(p.loginCode))
 
@@ -318,7 +330,12 @@ func (p *Panel) overview(w http.ResponseWriter, r *http.Request) {
 		payload["scheduler"] = map[string]any{
 			"config":  p.cfg.Scheduler.Config(),
 			"results": p.cfg.Scheduler.Results(),
+			// 今天自动领取遇到安全验证、待用户手动过验证的账号（uid → 原因）。
+			"manual_claim": p.cfg.Scheduler.ManualClaimPending(),
 		}
+	}
+	if info := p.remote.Active(); info != nil {
+		payload["browser"] = info
 	}
 	if p.cfg.SessionStats != nil {
 		payload["session"] = p.cfg.SessionStats()

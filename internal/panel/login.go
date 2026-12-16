@@ -120,6 +120,13 @@ func (m *loginManager) takeCredential(id string) {
 	delete(m.sessions, id)
 }
 
+// drop 删除指定会话（自动授权已走完时清理，不留残留）。
+func (m *loginManager) drop(id string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.sessions, id)
+}
+
 // StartDevice 开一个浏览器环回授权会话。
 func (m *loginManager) StartDevice(client *upstream.Client, callbackBase, appName string) (id, authURL string, err error) {
 	device, err := upstream.NewDeviceLogin(client, callbackBase, appName)

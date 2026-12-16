@@ -306,7 +306,7 @@ function go(v) {
   if (v === 'models') { loadModels(); loadModelRedirects(); }
   if (v === 'usage') loadUsage();
   if (v === 'errors') loadErrors();
-  if (v === 'points') loadPoints();
+  if (v === 'points') { loadPoints(); loadOverview(true); }
   if (v === 'config') loadConfig();
   if (v === 'logs') { loadOverview(true, true); loadLogs(); loadRequests(); }
   if (v === 'accounts') loadOverview(true);
@@ -406,6 +406,14 @@ function saveAccView() {
   } catch (e) {}
 }
 
+/* 每日 300 的待手动过验证账号表（overview.scheduler.manual_claim，uid → 原因）。
+   有标记的行在签到列显示「需手动验证」并给出「过验证」按钮（内嵌浏览器）。 */
+function manualClaims() {
+  const sc = overviewData && overviewData.scheduler;
+  const m = sc && sc.manual_claim;
+  return (m && typeof m === 'object') ? m : {};
+}
+
 /* 行签名：只收「变了就必须重画这一行」的字段，绝不含秒级倒计时。
    两处倒计时按分钟桶入签名，避免每轮全表重建又把「剩余 5分30秒」冻住。 */
 function accRowSig(s, maxCred) {
@@ -416,6 +424,7 @@ function accRowSig(s, maxCred) {
   return [
     s.uid, s.nickname, s.credits, pct,
     s.checked_in === todayStr() ? 1 : 0, s.device_bound || '', s.has_refresh ? 1 : 0,
+    manualClaims()[s.uid] || '',
     s.disabled ? 1 : 0, s.paused ? 1 : 0, c.kind, c.bucket,
     s.cooldown_note || '', s.last_error || '', s.in_flight || 0,
     total, s.success || 0, errOf(s), s.avg_latency_ms || 0, rate,
@@ -440,11 +449,14 @@ function accRowHtml(s, maxCred) {
   const noteHtml = noteText ? '<div class="hint">' + esc(noteText) + '</div>'
     : errText ? '<div class="hint" title="' + esc(errText) + '">' + esc(String(errText).slice(0, 48)) + '</div>' : '';
   const signed = s.checked_in === todayStr();
+  const manualNote = manualClaims()[s.uid] || '';
   const checkin = signed
     ? '<span class="tag ok">已签</span>'
-    : s.device_bound === 'unbound'
-      ? '<span class="tag warn" title="上游只给已绑定可信设备的账号发每日积分；需在官方客户端登录一次完成绑定，或在账号行点「补绑设备」">未绑设备</span>'
-      : '<span class="tag mute">未签</span>';
+    : manualNote
+      ? '<span class="tag warn" title="' + esc(manualNote) + '">需手动验证</span>'
+      : s.device_bound === 'unbound'
+        ? '<span class="tag warn" title="上游只给已绑定可信设备的账号发每日积分；需在官方客户端登录一次完成绑定，或在账号行点「补绑设备」">未绑设备</span>'
+        : '<span class="tag mute">未签</span>';
   const pct = Math.min(100, Math.round((Number(s.credits) || 0) / maxCred * 100));
   const total = Number(s.total) || 0;
   const okN = Number(s.success) || 0;
@@ -453,6 +465,10 @@ function accRowHtml(s, maxCred) {
   const lat = fmtMs(s.avg_latency_ms);
   const usageTitle = '请求 ' + total + ' 次 · 成功率 ' + rate + ' · 平均延迟 ' + (lat === '—' ? '—' : lat);
   const acts = [];
+  if (manualNote && !signed) {
+    acts.push('<button class="xs primary" data-a="manual-claim" data-u="' + esc(s.uid) +
+      '" title="' + esc(manualNote) + '">过验证</button>');
+  }
   acts.push('<button class="xs ghost" data-a="checkin" data-u="' + esc(s.uid) + '"' +
     (signed ? ' title="今日已签到；点击可重新签到并刷新余额"' : '') + '>' + (signed ? '已签' : '签到') + '</button>');
   acts.push('<button class="xs ghost" data-a="balance" data-u="' + esc(s.uid) + '" title="刷新余额">余额</button>');
@@ -719,12 +735,17 @@ if ($('accBody')) {
       openSetPassword(u, acc && acc.nickname);
       return;
     }
+    if (a === 'manual-claim') { openManualClaim(u); return; }
     b.disabled = true;
     try {
       if (a === 'checkin') {
         const r = await api('accounts/' + encodeURIComponent(u) + '/checkin', { method: 'POST', timeoutMs: 200000 });
         const kind = r.status === 'failed' ? 'err' : (r.status === 'ok' || r.status === 'already') ? 'ok' : 'warn';
         toast('签到：' + (r.status || '?') + ' — ' + (r.message || ''), kind);
+        if (r.status === 'manual') {
+          toast('自动过验证失败，需要你在内嵌浏览器里手动完成安全验证', 'warn');
+          await openManualClaim(u);
+        }
       } else if (a === 'balance') {
         const r = await api('accounts/' + encodeURIComponent(u) + '/balance', { method: 'POST' });
         toast('余额 ' + fmtNum(r.remain) + ' 分（每日 ' + fmtNum(r.daily) + ' / 奖励 ' + fmtNum(r.reward) + '）', 'ok');
@@ -838,6 +859,7 @@ function renderScheduler(sc, sess) {
     if (!r) cell = '<span class="muted">还没跑过</span>';
     else {
       const bits = [(r.ok || 0) + ' 成功', (r.skipped || 0) + ' 跳过', (r.failed || 0) + ' 失败'];
+      if (r.manual) bits.push(r.manual + ' 需手动验证');
       cell = esc(bits.join(' / ')) + (r.ended_at ? ' <span class="muted">· ' + esc(fmtTime(r.ended_at)) + '</span>' : '');
     }
     return '<tr><td>' + esc(name) + '</td><td>' + esc(cfgText) + '</td><td class="num">' + cell + '</td></tr>';
@@ -934,7 +956,9 @@ async function batchAction(btn, path, name, timeoutMs) {
       if (failed) console.warn('补绑失败详情:', list.filter(x => x.error));
     } else {
       const r = await api(path, { method: 'POST', timeoutMs: timeoutMs || API_POST_TIMEOUT_MS });
-      toast('完成：成功 ' + (r.ok || 0) + ' / 跳过 ' + (r.skipped || 0) + ' / 失败 ' + (r.failed || 0), r.failed ? 'warn' : 'ok');
+      const manual = Number(r.manual) || 0;
+      toast('完成：成功 ' + (r.ok || 0) + ' / 跳过 ' + (r.skipped || 0) + ' / 失败 ' + (r.failed || 0) +
+        (manual ? '（其中 ' + manual + ' 个需手动过验证）' : ''), r.failed ? 'warn' : 'ok');
     }
     await loadOverview(true);
   } catch (e) {
@@ -1897,6 +1921,7 @@ function renderPoints() {
     const today = todayStr();
     const dailyOK = !!(daily.claimed && (a.daily > 0 || String(daily.last_at || '').slice(0, 10) === today));
     const dc = a.daily_claim;
+    const manualNote = manualClaims()[row.uid] || '';
     let dailyTag;
     if (dc && dc.enabled) {
       dailyTag = dc.status === 'claimed' ? '<span class="tag ok">已领取</span>'
@@ -1904,6 +1929,10 @@ function renderPoints() {
         : '<span class="tag mute">' + esc(dc.status || '未知') + '</span>';
     } else {
       dailyTag = dailyOK ? '<span class="tag ok">已到账</span>' : '<span class="tag warn">未到账</span>';
+    }
+    if (manualNote && !dailyOK && (!dc || dc.status !== 'claimed')) {
+      dailyTag += ' <button class="xs primary" type="button" data-manual-claim="' + esc(row.uid) +
+        '" title="' + esc(manualNote) + '">手动过验证</button>';
     }
     const expire = a.expire ? new Date(a.expire * 1000).toLocaleString('zh-CN') : '不过期';
     const canClaim = !desktopDone || !mobileDone;
@@ -1938,6 +1967,8 @@ if ($('ptsBody')) $('ptsBody').addEventListener('click', async ev => {
     }
     return;
   }
+  const mbtn = ev.target.closest('[data-manual-claim]');
+  if (mbtn) { openManualClaim(mbtn.getAttribute('data-manual-claim')); return; }
   const btn = ev.target.closest('[data-claim]');
   if (!btn) return;
   const uid = btn.dataset.claim;
@@ -2297,12 +2328,18 @@ function openAdd() {
   // 密码只活在这一次提交里：重开或关闭都不留在 DOM 里
   if ($('pwd-password')) $('pwd-password').value = '';
   if ($('pwd-status')) $('pwd-status').textContent = '';
+  if ($('auto-auth-password')) $('auto-auth-password').value = '';
+  if ($('auto-auth-status')) $('auto-auth-status').textContent = '';
 }
 function closeAdd() {
   const m = $('addVeil');
   if (m) m.classList.remove('on');
   if ($('pwd-password')) $('pwd-password').value = '';
+  if ($('auto-auth-password')) $('auto-auth-password').value = '';
+  if ($('auto-auth-status')) $('auto-auth-status').textContent = '';
   stopLoginTimers();
+  // 关掉添加账号弹层时，把该流程开的内嵌授权浏览器一并收掉，别留孤儿会话。
+  if (browserState.open && browserState.kind === 'url') closeBrowser(true);
 }
 if ($('btnAdd')) $('btnAdd').onclick = openAdd;
 if ($('btnCloseAdd')) $('btnCloseAdd').onclick = closeAdd;
@@ -2387,7 +2424,54 @@ async function pollQr(id) {
 function stopQrTimer() { if (qrState.timer) { clearInterval(qrState.timer); qrState.timer = null; } }
 if ($('btn-qr-start')) $('btn-qr-start').onclick = startQr;
 
-/* 浏览器授权 */
+/* 自动授权（优先用脚本过滑块）：后端密码登录 → 无头浏览器打开授权页 → 点确认授权
+   → 人类轨迹拖滑块 → 授权码换票入池；自动过不了后端回 {ok:false, manual:true, id, url}，
+   这里自动切到内嵌浏览器让用户手动完成（同一个 DeviceLogin 会话，pollDevice 照常入池）。 */
+if ($('btn-auto-auth')) $('btn-auto-auth').onclick = async e => {
+  const phone = (($('auto-auth-phone') && $('auto-auth-phone').value) || '').trim();
+  const password = (($('auto-auth-password') && $('auto-auth-password').value) || '');
+  const status = $('auto-auth-status');
+  const showStatus = text => { if (status) status.textContent = text || ''; };
+  if (!phone || !password) { showStatus('需要手机号和账号密码'); toast('填手机号和账号密码', 'warn'); return; }
+  const btn = e.currentTarget;
+  const old = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = '自动授权中…';
+  showStatus('密码登录 → 打开授权页 → 自动过安全验证（约 10–40 秒）…');
+  try {
+    const r = await api('login/device/auto', {
+      method: 'POST',
+      body: { phone: phone, password: password },
+      timeoutMs: 200000,
+    });
+    if (r.ok) {
+      showStatus('已入池：' + (r.nickname || r.uid) + (r.has_refresh ? '（含 refresh_token）' : ''));
+      toast('自动授权成功，已入池：' + (r.nickname || r.uid), 'ok');
+      if ($('auto-auth-password')) $('auto-auth-password').value = '';
+      await loadOverview(true);
+      setTimeout(closeAdd, 1200);
+      return;
+    }
+    // 自动过不了 → 转内嵌浏览器人工完成
+    deviceState.id = r.id;
+    deviceState.url = r.url;
+    const reason = r.error || '自动过验证未成功';
+    showStatus('自动未成功：' + reason + '；已转内嵌浏览器手动授权');
+    if ($('device-status')) $('device-status').textContent = '请在内嵌浏览器里登录并确认授权（遇到滑块手动拖过）…';
+    toast('自动过滑块未成功，已切到内嵌浏览器手动完成', 'warn');
+    stopDeviceTimer();
+    deviceState.timer = setInterval(() => pollDevice(r.id), 2000);
+    await openBrowser({ kind: 'url', url: r.url, title: '浏览器授权 · 商汤小浣熊' });
+  } catch (err) {
+    showStatus(err.message || '自动授权失败');
+    if (!/密钥无效/.test(err.message || '')) toast(err.message || '自动授权失败', 'err');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = old;
+  }
+};
+/* 浏览器授权：优先用面板内嵌浏览器（服务器侧 Chrome 能直接访问回调地址，
+   用户也能在画面里亲手过滑块/登录）；外部新窗口保留作兜底。 */
 if ($('btn-device-start')) $('btn-device-start').onclick = async () => {
   const status = $('device-status');
   if (status) status.textContent = '正在创建会话…';
@@ -2395,12 +2479,18 @@ if ($('btn-device-start')) $('btn-device-start').onclick = async () => {
     const r = await api('login/device/start', { method: 'POST' });
     deviceState.id = r.id;
     deviceState.url = r.url;
-    const win = window.open(r.url, '_blank', 'noopener');
-    if (status) status.textContent = win ? '已打开授权页，等待完成…' : '弹窗被拦截，请点「复制授权链接」手动打开';
+    if (status) status.textContent = '已在内嵌浏览器打开授权页，登录并确认授权后自动入池…';
     deviceState.timer = setInterval(() => pollDevice(r.id), 2000);
+    await openBrowser({ kind: 'url', url: r.url, title: '浏览器授权 · 商汤小浣熊' });
   } catch (e) {
     if (status) status.textContent = e.message;
   }
+};
+if ($('btn-device-external')) $('btn-device-external').onclick = () => {
+  const url = deviceState.url;
+  if (!url) { toast('先点「内嵌浏览器打开」生成授权链接', 'warn'); return; }
+  const win = window.open(url, '_blank', 'noopener');
+  if (!win) toast('弹窗被拦截，请点「复制授权链接」手动打开', 'warn');
 };
 if ($('btn-device-copy')) $('btn-device-copy').onclick = async () => {
   const url = deviceState.url;
@@ -2421,6 +2511,7 @@ async function pollDevice(id) {
       if (status) status.textContent = '已入池：' + (r.nickname || r.uid);
       toast('授权登录成功', 'ok');
       await loadOverview(true);
+      if (browserState.open && browserState.kind === 'url') closeBrowser(true);
       setTimeout(closeAdd, 1200);
     } else if (status) {
       status.textContent = r.status || '';
@@ -2747,6 +2838,320 @@ if ($('btn-setpwd-save')) $('btn-setpwd-save').onclick = async e => {
   }
 };
 
+/* ── 内嵌浏览器（手动过安全验证 / 浏览器授权）──────────────────────
+ * 画面：/panel/api/browser/ws?ticket=… 二进制 JPEG 帧 → <canvas>
+ * 输入：Pointer / Wheel / Keyboard / Paste → JSON 命令（mouse/wheel/text/key/reload/stop）
+ * 坐标：canvas 显示尺寸按 meta.width/height 等比映射到远程 1280×800 视口 */
+const browserState = {
+  open: false, ws: null, sessionId: '', kind: '', uid: '', title: '',
+  meta: { width: 1280, height: 800 },
+  decoding: false, pendingFrame: null,
+  dragDown: false, pendingMove: null, moveRaf: 0,
+  closingByResult: false,
+};
+
+function browserOverlay(text, isErr) {
+  const ov = $('browserOverlay');
+  if (!ov) return;
+  if (!text) { ov.hidden = true; return; }
+  ov.hidden = false;
+  ov.textContent = text;
+  ov.classList.toggle('err', !!isErr);
+}
+function browserStatus(text) {
+  const el = $('browserStatus');
+  if (el) el.textContent = text || '—';
+}
+function browserSend(obj) {
+  const ws = browserState.ws;
+  if (!ws || ws.readyState !== 1) return false;
+  try { ws.send(JSON.stringify(obj)); return true; } catch (e) { return false; }
+}
+function browserMetaWH() {
+  const m = browserState.meta || {};
+  return { w: Number(m.width) || 1280, h: Number(m.height) || 800 };
+}
+function browserPoint(ev) {
+  const cv = $('browserCanvas');
+  const rect = cv.getBoundingClientRect();
+  const { w, h } = browserMetaWH();
+  const x = (ev.clientX - rect.left) * (w / (rect.width || 1));
+  const y = (ev.clientY - rect.top) * (h / (rect.height || 1));
+  return {
+    x: Math.round(Math.max(0, Math.min(w, x)) * 10) / 10,
+    y: Math.round(Math.max(0, Math.min(h, y)) * 10) / 10,
+  };
+}
+function decodeBrowserFrame(buf) {
+  const st = browserState;
+  if (st.decoding) { st.pendingFrame = buf; return; }
+  st.decoding = true;
+  (async () => {
+    try {
+      const blob = new Blob([buf], { type: 'image/jpeg' });
+      let img;
+      if (window.createImageBitmap) {
+        img = await createImageBitmap(blob);
+      } else {
+        img = await new Promise((resolve, reject) => {
+          const im = new Image();
+          im.onload = () => resolve(im);
+          im.onerror = reject;
+          im.src = URL.createObjectURL(blob);
+        });
+      }
+      const cv = $('browserCanvas');
+      if (cv && st.open) {
+        cv.getContext('2d').drawImage(img, 0, 0, cv.width, cv.height);
+      }
+      if (img && img.close) img.close();
+    } catch (e) {}
+    st.decoding = false;
+    if (st.pendingFrame) {
+      const next = st.pendingFrame;
+      st.pendingFrame = null;
+      decodeBrowserFrame(next);
+    }
+  })();
+}
+function handleBrowserEvent(msg) {
+  const st = browserState;
+  if (!msg || typeof msg !== 'object') return;
+  if (msg.type === 'state') {
+    if (msg.meta && msg.meta.width && msg.meta.height) st.meta = msg.meta;
+    if (msg.state === 'starting') {
+      browserStatus('页面加载中…');
+    } else if (msg.state === 'live') {
+      browserOverlay('');
+      browserStatus(st.kind === 'daily_claim'
+        ? '页面已就绪：请拖动画面里的滑块完成安全验证，通过后自动提交领取'
+        : '页面已就绪：可直接在画面里操作（登录 / 确认授权 / 拖动滑块）');
+      const cv = $('browserCanvas');
+      if (cv) { try { cv.focus({ preventScroll: true }); } catch (e) { cv.focus(); } }
+    } else if (msg.state === 'error') {
+      browserOverlay(msg.message || '会话出错', true);
+      browserStatus('出错');
+    } else if (msg.state === 'closed') {
+      if (!st.closingByResult && st.open) {
+        browserOverlay(msg.message || '会话已结束', false);
+        browserStatus('会话已结束');
+      }
+    }
+  } else if (msg.type === 'notice') {
+    browserStatus(msg.message || '');
+    if (!st.closingByResult) browserOverlay('');
+    if (msg.message) toast(msg.message, 'warn');
+  } else if (msg.type === 'result') {
+    if (msg.ok) {
+      st.closingByResult = true;
+      const text = msg.message || '完成';
+      browserStatus(text);
+      browserOverlay(text, false);
+      toast(text, 'ok');
+      if (st.uid) {
+        loadOverview(true);
+        if (view === 'points') loadPoints(true);
+      }
+      setTimeout(() => { if (st.closingByResult) closeBrowser(true); }, 1500);
+    } else if (msg.retry) {
+      browserStatus(msg.message || '验证码未被接受，正在重新加载页面…');
+      browserOverlay((msg.message || '请重新拖动滑块') + '\n页面即将刷新，请重新拖动滑块', false);
+      setTimeout(() => { if (st.open && !st.closingByResult) browserOverlay(''); }, 1600);
+    } else {
+      browserStatus(msg.message || '操作失败');
+      browserOverlay(msg.message || '操作失败', true);
+      toast(msg.message || '操作失败', 'err');
+    }
+  }
+}
+function connectBrowserWS(wsPath) {
+  const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
+  let ws;
+  try {
+    ws = new WebSocket(proto + location.host + wsPath);
+  } catch (e) {
+    browserOverlay('连接内嵌浏览器失败：' + e.message, true);
+    return;
+  }
+  ws.binaryType = 'arraybuffer';
+  browserState.ws = ws;
+  ws.onopen = () => { if (browserState.open) browserStatus('已连接，等待页面画面…'); };
+  ws.onmessage = ev => {
+    if (ev.data instanceof ArrayBuffer) { decodeBrowserFrame(ev.data); return; }
+    try { handleBrowserEvent(JSON.parse(ev.data)); } catch (e) {}
+  };
+  ws.onerror = () => {
+    if (browserState.open && !browserState.closingByResult) browserStatus('连接异常');
+  };
+  ws.onclose = () => {
+    if (browserState.ws === ws) browserState.ws = null;
+    if (!browserState.open || browserState.closingByResult) return;
+    browserStatus('连接已断开');
+    const ov = $('browserOverlay');
+    if (ov && ov.hidden) browserOverlay('连接已断开，可关闭后重试', true);
+  };
+}
+async function openBrowser(opts) {
+  const veil = $('browserVeil');
+  if (!veil) return;
+  browserState.open = true;
+  browserState.closingByResult = false;
+  browserState.kind = opts.kind || '';
+  browserState.uid = opts.uid || '';
+  browserState.dragDown = false;
+  browserState.pendingMove = null;
+  $('browserTitle').textContent = opts.title || '内嵌浏览器';
+  browserStatus('正在启动无头浏览器…');
+  browserOverlay('正在启动无头浏览器…', false);
+  const cv = $('browserCanvas');
+  if (cv) {
+    const ctx = cv.getContext('2d');
+    ctx.fillStyle = '#0b0d12';
+    ctx.fillRect(0, 0, cv.width, cv.height);
+  }
+  veil.classList.add('on');
+  if (browserState.ws) {
+    try { browserState.ws.onclose = null; browserState.ws.close(); } catch (e) {}
+    browserState.ws = null;
+  }
+  try {
+    const r = await api('browser/start', { method: 'POST', body: opts, timeoutMs: 30000 });
+    if (!browserState.open) return; // 启动期间用户已点关闭
+    browserState.sessionId = r.session_id || '';
+    browserState.kind = r.kind || browserState.kind;
+    browserState.uid = r.uid || browserState.uid;
+    if (r.title) $('browserTitle').textContent = r.title;
+    if (r.meta && r.meta.width && r.meta.height) browserState.meta = r.meta;
+    connectBrowserWS(r.ws || ('/panel/api/browser/ws?ticket=' + encodeURIComponent(r.ticket || '')));
+  } catch (e) {
+    browserOverlay(e.message || '启动失败', true);
+    browserStatus('启动失败');
+    if (!/密钥无效/.test(e.message || '')) toast(e.message || '启动失败', 'err');
+  }
+}
+function openManualClaim(uid) {
+  const acc = ((overviewData && overviewData.accounts) || []).find(x => x.uid === uid);
+  const name = (acc && (acc.nickname || acc.uid)) || uid;
+  return openBrowser({ kind: 'daily_claim', uid: uid, title: '每日积分 · 手动过验证（' + name + '）' });
+}
+function closeBrowser(stopSession) {
+  const st = browserState;
+  const sid = st.sessionId;
+  const wasOpen = st.open;
+  st.open = false;
+  st.closingByResult = false;
+  st.dragDown = false;
+  st.pendingMove = null;
+  if (st.ws) {
+    if (stopSession !== false) { try { st.ws.send(JSON.stringify({ t: 'stop' })); } catch (e) {} }
+    try { st.ws.onclose = null; st.ws.close(); } catch (e) {}
+    st.ws = null;
+  }
+  const veil = $('browserVeil');
+  if (veil) veil.classList.remove('on');
+  browserOverlay('正在启动无头浏览器…', false);
+  browserStatus('—');
+  if (wasOpen && sid && stopSession !== false) {
+    api('browser/stop', { method: 'POST', body: { session_id: sid }, timeoutMs: 8000 }).catch(() => {});
+  }
+}
+const BROWSER_KEY_CODES = {
+  Backspace: 8, Tab: 9, Enter: 13, Shift: 16, Control: 17, Alt: 18, Escape: 27,
+  PageUp: 33, PageDown: 34, End: 35, Home: 36, ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40, Delete: 46,
+};
+function browserKeyCode(ev) {
+  if (ev.keyCode) return ev.keyCode;
+  if (ev.key && ev.key.length === 1) return ev.key.toUpperCase().charCodeAt(0);
+  return BROWSER_KEY_CODES[ev.key] || 0;
+}
+function browserModifiers(ev) {
+  return (ev.altKey ? 1 : 0) | (ev.ctrlKey ? 2 : 0) | (ev.metaKey ? 4 : 0) | (ev.shiftKey ? 8 : 0);
+}
+function bindBrowserInput() {
+  const cv = $('browserCanvas');
+  if (!cv || cv.dataset.bound) return;
+  cv.dataset.bound = '1';
+  const queueMove = (p, buttons) => {
+    const st = browserState;
+    st.pendingMove = { t: 'mouse', type: 'mouseMoved', x: p.x, y: p.y, button: 'none', buttons: buttons };
+    if (!st.moveRaf) {
+      st.moveRaf = requestAnimationFrame(() => {
+        st.moveRaf = 0;
+        const m = st.pendingMove;
+        st.pendingMove = null;
+        if (m) browserSend(m);
+      });
+    }
+  };
+  cv.addEventListener('pointerdown', ev => {
+    if (ev.pointerType === 'mouse' && ev.button !== 0) return;
+    ev.preventDefault();
+    try { cv.focus({ preventScroll: true }); } catch (e) { cv.focus(); }
+    try { cv.setPointerCapture(ev.pointerId); } catch (e) {}
+    const p = browserPoint(ev);
+    browserState.dragDown = true;
+    browserSend({ t: 'mouse', type: 'mousePressed', x: p.x, y: p.y, button: 'left', buttons: 1, clickCount: 1 });
+  });
+  cv.addEventListener('pointermove', ev => {
+    queueMove(browserPoint(ev), browserState.dragDown ? 1 : 0);
+  });
+  const finishDrag = ev => {
+    if (!browserState.dragDown) return;
+    browserState.dragDown = false;
+    const p = browserPoint(ev);
+    browserSend({ t: 'mouse', type: 'mouseMoved', x: p.x, y: p.y, button: 'none', buttons: 1 });
+    browserSend({ t: 'mouse', type: 'mouseReleased', x: p.x, y: p.y, button: 'left', buttons: 0, clickCount: 1 });
+  };
+  cv.addEventListener('pointerup', finishDrag);
+  cv.addEventListener('pointercancel', () => { browserState.dragDown = false; });
+  cv.addEventListener('wheel', ev => {
+    ev.preventDefault();
+    const p = browserPoint(ev);
+    browserSend({ t: 'wheel', x: p.x, y: p.y, deltaX: ev.deltaX || 0, deltaY: ev.deltaY || 0 });
+  }, { passive: false });
+  cv.addEventListener('contextmenu', ev => ev.preventDefault());
+  cv.addEventListener('paste', ev => {
+    const text = (ev.clipboardData && ev.clipboardData.getData('text')) || '';
+    if (text) { ev.preventDefault(); browserSend({ t: 'text', text: text }); }
+  });
+  cv.addEventListener('compositionend', ev => {
+    if (ev.data) browserSend({ t: 'text', text: ev.data });
+  });
+  cv.addEventListener('keydown', ev => {
+    if (!browserState.open) return;
+    if (ev.isComposing || ev.key === 'Process') return;
+    if (ev.key.length === 1 && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
+      ev.preventDefault();
+      browserSend({ t: 'text', text: ev.key });
+      return;
+    }
+    const code = browserKeyCode(ev);
+    if (!code && ev.key.length === 1) return;
+    ev.preventDefault();
+    browserSend({ t: 'key', type: 'keyDown', key: ev.key, code: ev.code || '', keyCode: code, modifiers: browserModifiers(ev) });
+  });
+  cv.addEventListener('keyup', ev => {
+    if (!browserState.open || ev.isComposing || ev.key === 'Process') return;
+    if (ev.key.length === 1 && !ev.ctrlKey && !ev.metaKey && !ev.altKey) return;
+    browserSend({ t: 'key', type: 'keyUp', key: ev.key, code: ev.code || '', keyCode: browserKeyCode(ev), modifiers: browserModifiers(ev) });
+  });
+}
+bindBrowserInput();
+if ($('btnBrowserClose')) $('btnBrowserClose').onclick = () => closeBrowser(true);
+if ($('btnBrowserReload')) $('btnBrowserReload').onclick = () => {
+  if (!browserState.ws) { toast('会话尚未连接', 'warn'); return; }
+  browserSend({ t: 'reload' });
+  browserStatus('正在刷新远程页面…');
+  browserOverlay('正在加载页面…', false);
+  setTimeout(() => {
+    if (!browserState.open || browserState.closingByResult) return;
+    browserOverlay('');
+    browserStatus(browserState.kind === 'daily_claim'
+      ? '页面已刷新：请重新拖动滑块完成安全验证'
+      : '页面已刷新：可直接在画面里操作');
+  }, 1500);
+};
+
 /* ── 顶栏刷新 / 轮询 / 启动 ────────────────────────────────────────── */
 if ($('btnRefresh')) $('btnRefresh').onclick = async () => {
   const btn = $('btnRefresh');
@@ -2769,7 +3174,7 @@ function refreshVisible() {
   else if (view === 'logs') { loadOverview(true, true); loadLogs(true); loadRequests(true); }
   // 积分页自动刷新（60s，一次要逐号查上游，不能跟 5s 账号轮询同频）：
   // 任务 / 邀请列要“实时”，自动领取后的到账也会随下一轮刷新出现。
-  else if (view === 'points' && Date.now() - lastPointsLoad >= 60000) loadPoints(true);
+  else if (view === 'points' && Date.now() - lastPointsLoad >= 60000) { loadOverview(true); loadPoints(true); }
 }
 function start() {
   loadOverview(true);

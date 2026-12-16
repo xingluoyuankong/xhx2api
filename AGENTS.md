@@ -289,21 +289,44 @@ tag 与 `latest`（默认分支）。
 `TestAggregateFinishOnlyResponseIsValid`、`internal/server/bodyfix_test.go` 的
 `TestClampMaxTokens`、`internal/server/e2e_test.go` 的 `TestReasoningBudgetIsNotInflated`。
 
+## 内嵌浏览器与手动过安全验证（2026-12-16）
+
+自动无头浏览器过滑块会遇到风控升级（滑块不弹 / 轨迹不被接受 / 上游判 `captcha_invalid`），
+这时不能再空转重试，也不能直接判死：在面板里内置一个 CDP 远程浏览器，让用户在实时画面里
+亲手拖滑块；「浏览器授权」页也改走同一个内嵌浏览器（可在画面里登录、过滑块，授权回调仍走
+原有 `/auth/callback` → `DeviceLogin`）。设计对齐 login-adapter 的远程浏览器：单会话、
+10 分钟上限、一次性 ticket、断线 90 秒宽限；客户端到网关是 WebSocket（JPEG 二进制帧 +
+JSON 事件/输入命令）。
+
+| 事实 | 结论 | 落点 |
+|---|---|---|
+| 引擎边界（站点无关） | 起始 URL / 页面脚本 / 完成轮询 / 提交回调都以 `remotebrowser.Options` 传入，引擎不认识站点；发送帧的 `ListenTarget` 回调里**绝不能**调 `chromedp.Run`（会死锁），帧只存最新一张、screencast ack 只入队由驱动循环发 | `internal/remotebrowser/{manager,driver,ws}.go` |
+| chromedp 第一次 `Run` 不能带可取消 ctx | 第一次 `chromedp.Run(tabCtx)` 把浏览器/target 的事件循环绑在 ctx 上；若第一次就用 `context.WithTimeout` 子 ctx 导航，超时 cancel 会把 target 停掉（实测现象：`注入页面脚本失败: context canceled`）。必须先无动作 `chromedp.Run(tabCtx)` 初始化，再对导航用子 ctx 限时 | `remotebrowser/driver.go#serve` |
+| 人工滑块 harness | 复用每日领取同一套阿里云验证码 2.0 场景：真实站点页注入 `#capbtn`/`#cap` + SDK + `initAliyunCaptcha`，首次 `captchaVerifyCallback` 固定返回 false 逼出滑块；就绪后用**真实 CDP 鼠标事件**点 `#capbtn`（JS `.click()` 不是可信手势）；用户拖过后的第二次回调把 `captchaVerifyParam` 写进 `window.__param`，PollScript 只回传 `{done,error,data:{param}}`，票据不进日志 | `internal/captcha/harness.go`；实测 `TestCaptchaHarnessLive`（`XHX_CAPTCHA_LIVE=1`，4.8s 弹出 `#aliyunCaptcha-sliding-slider`） |
+| 会话纪律与安全 | 全局单会话（`Manager.active`）；`Key` 标示同一目标（`daily_claim:<uid>` / `url:<url>`），同 Key 活跃会话可 `Reattach` 重新签票（面板刷新后接回），不同 Key 返回 `ErrSessionBusy`；同一会话只允许一个 WS 连接；ticket 60 秒一次性；WS 路由用 ticket 鉴权（不套 api_key 中间件）；`browser/start` 的 `url` 只允许上游站点 host（`allowedBrowserURL`，不把它变成任意 URL 代理） | `Manager`、`panel.browserStart`；测试 `TestTicketOneTimeAndExpiry`、`TestReattachOnlySameKey`、`TestAttachSingleConnectionAndClosed`、`TestWSHandlerProtocol`、`TestBrowserAllowedURLOnlyUpstreamOrigin` |
+| 每日 300 手动闭环 | `tryDailyClaim` 在验证码铸造失败（`manualCaptchaError`，排除找不到 Chrome 的配置错误）或提交命中 `captcha_invalid` 时把结果标 `manual`：`noteManualClaim(uid, reason)` 记进 `manualNeed`（按当天有效，`ManualClaimPending()` → `overview.scheduler.manual_claim`），`CheckinOutcome.Status = "manual"`；批量任务里 `manual` 仍计入 `Failed` 并单独计 `JobResult.Manual`。面板点「过验证 / 手动过验证」→ `POST /panel/api/browser/start {kind:"daily_claim",uid}` → `scheduler.BeginManualClaim` 租约；OnDone 回传 param 调 `scheduler.ManualDailyClaim`（prepare → submit；`captcha_invalid`/`claim_token_invalid` 返回 retry=true 让驱动重载页面再拖一次）；成功写 `MarkCheckedIn`、`dailyProgress done`、清 `manualNeed`、`pool.NoteCheckedIn`、刷新余额。也接受手动打开但今日已领 / 未开启时直接 409 不开浏览器 | `scheduler/manual.go`、`scheduler.go`、`panel/browser.go`；测试 `TestCheckinManualWhenCaptchaMintFails`、`TestCheckinManualWhenCaptchaRejected`、`TestManualDailyClaimSuccess`、`TestManualDailyClaimRetriesOnCaptchaInvalid`、`TestBrowserStartDailyClaimAlreadyClaimed` |
+| 验证码浏览器闸门（防并发/排队） | `BeginManualClaim` 同时占 `beginClaim(uid)`（单号领取锁）与 `mintSlot`（全局唯一验证码浏览器），并置 `manualBusy`；`mintCaptchaPaced` 拿不到闸门且 `manualBusy=true` 时不排队干等，直接返回 `errManualCaptchaBusy`（`tryDailyClaim` 转 `pending`，`ensureDailyClaimToday` 不记失败次数、`pointsAutoAll` 只记明细不计 Failed）；`ManualClaimLease.Release` 幂等，归还闸门并把 `lastMint` 设为当前时间（会话结束后仍遵守最小间隔） | `scheduler.go#mintCaptchaPaced`、`scheduler/manual.go`；测试 `TestManualClaimBlocksAutoMintAndSingleSession` |
+| 面板/前端协议 | `POST /panel/api/browser/start`（`{kind,uid?,url?,title?}` → `session_id/ticket/ws/meta/expires_in`）、`GET /panel/api/browser/ws?ticket=`、`POST /panel/api/browser/stop`；WS 服务端发 `state/live|closed|error`、`notice`、`result` + 二进制 JPEG，客户端发 `mouse/wheel/text/key/reload/back/stop` 命令；前端弹层 `#browserVeil`（`#browserCanvas` 1280×800，坐标按 `meta` 等比映射，pointer 事件+拖拽 `buttons=1`、滚轮、键盘/粘贴/中文 `compositionend`、rAF 合帧）；结果成功自动关闭并刷新 overview/points | `panel.go` 路由、`browser.go`、`index.html`、`app.js` 的 `openBrowser/closeBrowser/openManualClaim/bindBrowserInput` |
+| nginx 必须放行 WS | `deploy/{ai-prod,ips-3}/nginx/xhx2api-proxy.inc` 加 `proxy_set_header Upgrade $http_upgrade; proxy_set_header Connection $http_connection;`（不用 `$connection_upgrade`：依赖 http 块 map，宝塔主配置未必有会让 `nginx -t` 失败）；CSP 的 `connect-src 'self'` 已覆盖同源 ws/wss（实测无头 Chrome 连接成功，无需额外放行域） | 两个 proxy.inc；实测见下 |
+| 面板验证 | `node --check internal/panel/app.js` + 真实无头 Chrome：暗/亮两套 `--surface` 非空、`.box` 背景非透明（暗 `rgb(20,23,31)` / 亮 `rgb(255,255,255)`），六页切换，`openBrowser(url=上游工作台)` 就绪后 canvas 收到非黑帧、WS 可发输入、关闭后无控制台异常 | `go test ./internal/remotebrowser -run 'TestRemoteBrowserLive|TestCaptchaHarnessLive' -v`（`XHX_REMOTE_LIVE=1`/`XHX_CAPTCHA_LIVE=1`） |
+
+## 滑块自动优先：人类轨迹 + 自动授权（2026-12-16）
+
+「优先用脚本过，过不了再走人工」：所有阿里云滑块（每日 300、浏览器授权页）先自动用
+人类化轨迹过，失败才转内嵌浏览器手动完成。轨迹与授权链路吸收自 `xhx_login.mjs`
+（2026-12-16 用户在真实账号上验证通过的脚本），不再保留旧的 30 步等距轨迹。
+
+| 事实 | 结论 | 落点 |
+|---|---|---|
+| 人类轨迹（唯一一份） | 入场两段随机偏移（停 60-140ms / 40-120ms）→ 按下停 40-100ms → 时间驱动拖动（总时长随机 700-1100ms，`easeInOutCubic` 缓入缓出，y 轴 `sin(3πp)` 抖动 0.6-1.8px，p>0.55 中途微停顿 35-75ms，p>0.96 处 50% 概率 -0.5~-1.5px 末段微修正，步间隔 floor(7-14)ms、坐标 1 位小数）→ 停 30-90ms 抬起。点密度约 60-120 个 mousemove（旧版每步 2 点共 ~65 点，但旧版是固定节奏）；太稀会被判 `captcha_invalid`（2026-12-15 实测） | `internal/captcha/slider.go`（`HumanDragSteps` 纯函数可单测 + `DragHuman`）；单测 `TestHumanDragSteps` 守点密度/起终点/y 抖动/easeIn/中途停顿/总时长 |
+| 滑块定位与距离口径 | 手柄 `#aliyunCaptcha-sliding-slider || .aliyunCaptcha-sliding-slider`；轨道按 `text-box → body → wrapper`（id/class 都认）；距离 = 轨道右缘 − 手柄右缘（脚本口径），找不到轨道回退 320px；没有可见滑块返回 ok=false（无痕通过/无需验证） | `captcha.FindSlider`、`captcha.SliderGeom{SX,SY,Dist}`、`captcha.AutoPassSlider` |
+| 每日 300 多轮重试（优先脚本） | `Mint` 一轮失败（等滑块 15s 超时 / 拖后 8s 无第二次回调 / 票据非法）后**重新 Navigate 整页**再来，默认 3 轮（`Options.MaxTries`，`DefaultMintTries=3`，`mintRetrySettle=700ms`）；不能在同一页面重拖：`initJS` 故意让第一次 `captchaVerifyCallback` 返回 false 逼出滑块，原地重试若 SDK 再走无痕验证会把第二次回调误当通过票据。全部失败后返回「（已尝试 N 次）」错误 → 调度器转 `manual`（已有链路）→ 内嵌浏览器人工。真实站点 `TestMintLive` 实测新轨迹 1 轮通过、3.7s、票据 2486 字节（>1500 阈值） | `captcha/aliyun.go#Mint/mintOnce`；`XHX_CAPTCHA_LIVE=1 go test ./internal/captcha -run TestMintLive -v` |
+| 自动授权（authorize 自动优先） | `internal/authbrowser.Run(ctx, Options{AuthorizeURL, Token, Origin, MaxTries=4, Timeout=120s})`：`chromedp` 无头 Chrome（先无动作 `chromedp.Run(tabCtx)` 初始化，避免首 Run 绑可取消 ctx 的坑）→ `network.SetCookie("xhx_token", token).WithURL(origin+"/").WithSecure(https).WithSameSite(Lax)` → 打开 DeviceLogin 的 `/code/authorize?...state&redirect` → 等 `button` 文案含「确认授权」且 enabled（页面含「请先登录」/「登录并继续」直接报需要登录，不傻等）→ JS `btn.click()`（首次 3s 无「正在授权」/滑块/回调再点一次）→ 每 200ms 看 `captcha.FindSlider`，有则 `captcha.DragHuman` 并等 4s 回调，最多 4 次 → `ListenTarget` 收 `network.EventRequestWillBeSent` / `page.EventFrameRequestedNavigation` + 兜底轮询 `chromedp.Location` 用 `upstream.ParseCallbackCode` 抓 code/state。错误文案只带阶段与页面文案，不含 token/code | `internal/authbrowser/authbrowser.go`；真实账号实测（`XHX_AUTH_LIVE_UID`）5.4s 拿 code、state 匹配、滑块 dist=320 一次通过；本地 mock 页真 Chrome 测试 `TestAutoAuthorizeLocalPage`（验 cookie/按钮/滑块/回调）与 `TestAutoAuthorizeNeedLogin` |
+| 面板自动授权接口与人工回退 | `POST /panel/api/login/device/auto` body `{phone, password, nation_code?, uid?}`（uid 可省略手机号密码，取账号池已存 `phone/password/nation`）：`autoAuthorizeLogin`（`up.LoginWithPassword`）→ `StartDevice` 拿同一个 DeviceLogin 会话的 `id/authURL` → `autoAuthorizeRun`。**成功**：`logins.ExchangeCode(code)` 换桌面端票（带 refresh_token）→ 补 `phone/nation/password/password_set_at` → `admitQuiet` 入池 → `logins.drop(id)`，返回 `{ok:true, uid, nickname, has_refresh, expires_at}`。**失败（滑块过不了/需登录/换票失败）**：HTTP **200** 返回 `{ok:false, manual:true, id, url, error}`，保留会话，前端用同一 url 开内嵌浏览器 + `pollDevice(id)` 人工授权入池（原有 `/auth/callback` 回跳 + 换票链路）；`Panel.autoAuthBusy` 保证同一时刻只跑一个自动授权（并发 409）。密码登录失败按 `passwordStatus` 返回 4xx/5xx（不转人工，人工可点「内嵌浏览器打开」自己登录） | `internal/panel/auto_authorize.go`、`panel.go` 路由、`loginManager.drop`；测试 `TestLoginDeviceAutoValidation`/`...FallsBackToManual`/`...Success`/`...ByUIDUsesSavedPassword` |
+| 前端「浏览器授权」tab | 新增手机号+密码表单与「自动授权（优先过滑块）」按钮（`#btn-auto-auth`，`#auto-auth-phone/#auto-auth-password/#auto-auth-status`，`timeoutMs=200000`）：成功 toast + 刷新 overview；`manual:true` 时自动 `openBrowser({kind:'url', url:r.url})` 并启动 `pollDevice`；保留「内嵌浏览器打开 / 新窗口打开 / 复制授权链接」手动路径。`openAdd/closeAdd` 清理自动授权密码输入（密码只活在当次提交） | `internal/panel/index.html`、`app.js` |
+
 ## 数据与隐私
 
 - `auths/`、`data/`、`config.json` 永不入库（`.gitignore` + `.dockerignore`）；
 - 请求归档不含正文；
 - 日志里不打印 token（用 `auth.MaskToken`）。
-
-## 账号表与日志：手机号主标识、付费号区分（2026-12-16）
-
-- 面板账号表与请求记录表的账号列以**手机号**为主标识（昵称重名严重、没有区分度），
-  第二行显示 `昵称 · uid`；`pool.Entry` 暴露 `phone`（`auth.Data.Phone`），
-  `overview` 随快照下发；搜索支持手机号（归一成纯数字，`+852…`/尾号都能命中，`accMatches`/`reqMatch`）。
-- 付费号 vs 普号：`upstream.UserProfile` 解析 `user_info.pro_office_enabled` /
-  `pro_office_expired_time` / `pro_office_reserved`，归一成 `auth.Data.Paid` +
-  `PaidUntil`（`PlanCheckedAt` 记检查时刻），登录 `finishLogin`、导入 `PrepareAccount`、
-  调度器 `profile()` 三处写入；`pool.Entry` 下发 `paid` / `paid_until`。
-  面板账号表显示「付费 / 普号」标签、类型 chips 筛选（付费/普号）、「付费号优先」排序、
-  `sPaid` 统计卡；`mergeExisting` 覆盖导入时沿用旧 `paid` 字段。
-  测试 `TestUserProfileParsesPaidPlan`、`TestSaveLoadPreservesPaidPlan`、`TestListExposesPhoneAndPaid`。

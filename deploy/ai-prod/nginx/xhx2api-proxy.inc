@@ -5,8 +5,11 @@ proxy_set_header Host              $host;
 proxy_set_header X-Real-IP         $remote_addr;
 proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
 proxy_set_header X-Forwarded-Proto $scheme;
-# ⚠️ 不设 Upgrade/$connection_upgrade：SSE 是普通 HTTP 长连接，**不需要** WebSocket 升级；
-#    而 $connection_upgrade 需在 http 块 map 定义，宝塔主配置未必有 ⇒ 会让 nginx -t 失败。
+# 面板内嵌浏览器（/panel/api/browser/ws）要 WebSocket 升级：透传 Upgrade/Connection。
+# 不用 $connection_upgrade（它需在 http 块 map 定义，宝塔主配置未必有 ⇒ 会让 nginx -t 失败）；
+# $http_connection 在普通 HTTP 请求上只是原样透传客户端连接头，不影响 SSE。
+proxy_set_header Upgrade $http_upgrade;
+proxy_set_header Connection $http_connection;
 
 # 🔴 SSE 流式：/v1/chat/completions 的 stream=true 是长连接事件流。
 #    一旦开缓冲，nginx 会攒够才吐 ⇒ 客户端表现为「一直等、最后一次性吐完」。
