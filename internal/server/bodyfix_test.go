@@ -266,3 +266,128 @@ func jsonEqual(a, b []byte) bool {
 	}
 	return reflect.DeepEqual(x, y)
 }
+
+// TestFixToolCallHistory 覆盖 2026-12-16 线上 sn-minimax-m4（MiniMax 2013）
+// 工具调用历史校验的几类报错：id 对不上 / 为空 / 重复 / 顺序不对 / 缺一侧。
+//
+// 修复只动 id，不碰 content 与 arguments；数量对不上（一侧被截断）时不猜，
+// 返回 changed=false 让调用方停止重试。
+func TestFixToolCallHistory(t *testing.T) {
+	const (
+		msgInvalid   = `upstream client (http 400): {"error":{"message":"litellm.BadRequestError: OpenAIException - invalid params, tool call id is invalid (2013)\n\nLiteLLM: model group 'sn-minimax-m4' failed with the error above"}}`
+		msgEmpty     = `upstream client (http 400): {"error":{"message":"litellm.BadRequestError: OpenAIException - invalid params, tool call id is empty (2013)"}}`
+		msgNotFound  = `upstream client (http 400): {"error":{"message":"litellm.BadRequestError: OpenAIException - invalid params, tool result's tool id(abc123) not found (2013)"}}`
+		msgDuplicate = `upstream client (http 400): {"error":{"message":"litellm.BadRequestError: OpenAIException - invalid params, duplicate tool_call id: c1 (2013)"}}`
+		msgUnrelated = `upstream client (http 400): {"error":{"message":"Parameter 'top_p'=1.0 is not supported for kimi-k3 model."}}`
+	)
+	cases := []struct {
+		name, body, msg, want string
+		changed               bool
+	}{
+		{
+			"id 对不上：tool 消息改成调用方 id",
+			`{"model":"m","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":null,"tool_calls":[{"id":"abc","type":"function","function":{"name":"f","arguments":"{}"}}]},{"role":"tool","tool_call_id":"abd","content":"ok"}]}`,
+			msgInvalid,
+			`{"model":"m","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":null,"tool_calls":[{"id":"abc","type":"function","function":{"name":"f","arguments":"{}"}}]},{"role":"tool","tool_call_id":"abc","content":"ok"}]}`,
+			true,
+		},
+		{
+			"tool_call_id 为空：补成调用方 id",
+			`{"messages":[{"role":"assistant","content":null,"tool_calls":[{"id":"abc","type":"function","function":{"name":"f","arguments":"{}"}}]},{"role":"tool","tool_call_id":"","content":"ok"}]}`,
+			msgInvalid,
+			`{"messages":[{"role":"assistant","content":null,"tool_calls":[{"id":"abc","type":"function","function":{"name":"f","arguments":"{}"}}]},{"role":"tool","tool_call_id":"abc","content":"ok"}]}`,
+			true,
+		},
+		{
+			"tool 消息缺 tool_call_id 字段：补上",
+			`{"messages":[{"role":"assistant","content":null,"tool_calls":[{"id":"abc","type":"function","function":{"name":"f","arguments":"{}"}}]},{"role":"tool","content":"ok"}]}`,
+			msgEmpty,
+			`{"messages":[{"role":"assistant","content":null,"tool_calls":[{"id":"abc","type":"function","function":{"name":"f","arguments":"{}"}}]},{"role":"tool","tool_call_id":"abc","content":"ok"}]}`,
+			true,
+		},
+		{
+			"assistant 缺 id：沿用同位置 tool 消息的 id",
+			`{"messages":[{"role":"assistant","content":null,"tool_calls":[{"type":"function","function":{"name":"f","arguments":"{}"}}]},{"role":"tool","tool_call_id":"abc123","content":"ok"}]}`,
+			msgNotFound,
+			`{"messages":[{"role":"assistant","content":null,"tool_calls":[{"id":"abc123","type":"function","function":{"name":"f","arguments":"{}"}}]},{"role":"tool","tool_call_id":"abc123","content":"ok"}]}`,
+			true,
+		},
+		{
+			"同一消息里 id 重复：后一个换占位 id，结果跟着改",
+			`{"messages":[{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"a","arguments":"{}"}},{"id":"c1","type":"function","function":{"name":"b","arguments":"{}"}}]},{"role":"tool","tool_call_id":"c1","content":"1"},{"role":"tool","tool_call_id":"c1","content":"2"}]}`,
+			msgDuplicate,
+			`{"messages":[{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"a","arguments":"{}"}},{"id":"call_xhx_1","type":"function","function":{"name":"b","arguments":"{}"}}]},{"role":"tool","tool_call_id":"c1","content":"1"},{"role":"tool","tool_call_id":"call_xhx_1","content":"2"}]}`,
+			true,
+		},
+		{
+			"两个 id 对得上但结果顺序反了：按调用顺序重排",
+			`{"messages":[{"role":"assistant","content":null,"tool_calls":[{"id":"a","type":"function","function":{"name":"fa","arguments":"{}"}},{"id":"b","type":"function","function":{"name":"fb","arguments":"{}"}}]},{"role":"tool","tool_call_id":"b","content":"B"},{"role":"tool","tool_call_id":"a","content":"A"}]}`,
+			`invalid params, tool call result does not follow tool call (2013)`,
+			`{"messages":[{"role":"assistant","content":null,"tool_calls":[{"id":"a","type":"function","function":{"name":"fa","arguments":"{}"}},{"id":"b","type":"function","function":{"name":"fb","arguments":"{}"}}]},{"role":"tool","tool_call_id":"a","content":"A"},{"role":"tool","tool_call_id":"b","content":"B"}]}`,
+			true,
+		},
+		{
+			"两侧 id 完全对不上但数量相等：按顺序对齐",
+			`{"messages":[{"role":"assistant","content":null,"tool_calls":[{"id":"a","type":"function","function":{"name":"fa","arguments":"{}"}},{"id":"b","type":"function","function":{"name":"fb","arguments":"{}"}}]},{"role":"tool","tool_call_id":"x","content":"X"},{"role":"tool","tool_call_id":"y","content":"Y"}]}`,
+			msgInvalid,
+			`{"messages":[{"role":"assistant","content":null,"tool_calls":[{"id":"a","type":"function","function":{"name":"fa","arguments":"{}"}},{"id":"b","type":"function","function":{"name":"fb","arguments":"{}"}}]},{"role":"tool","tool_call_id":"a","content":"X"},{"role":"tool","tool_call_id":"b","content":"Y"}]}`,
+			true,
+		},
+		{
+			"数量对不上不猜（2 个调用只有 1 个结果）",
+			`{"messages":[{"role":"assistant","content":null,"tool_calls":[{"id":"a","type":"function","function":{"name":"fa","arguments":"{}"}},{"id":"b","type":"function","function":{"name":"fb","arguments":"{}"}}]},{"role":"tool","tool_call_id":"x","content":"X"}]}`,
+			msgInvalid,
+			``,
+			false,
+		},
+		{
+			"数量对不上不猜（1 个调用 2 个结果）",
+			`{"messages":[{"role":"assistant","content":null,"tool_calls":[{"id":"a","type":"function","function":{"name":"fa","arguments":"{}"}}]},{"role":"tool","tool_call_id":"a","content":"A"},{"role":"tool","tool_call_id":"b","content":"B"}]}`,
+			msgNotFound,
+			``,
+			false,
+		},
+		{
+			"没有回结果的 tool_call 不凭空修",
+			`{"messages":[{"role":"assistant","content":null,"tool_calls":[{"id":"a","type":"function","function":{"name":"fa","arguments":"{}"}}]},{"role":"user","content":"next"}]}`,
+			`invalid params, tool call result does not follow tool call (2013)`,
+			``,
+			false,
+		},
+		{
+			"无关报错不动",
+			`{"messages":[{"role":"assistant","content":null,"tool_calls":[{"id":"a","type":"function","function":{"name":"fa","arguments":"{}"}}]},{"role":"tool","tool_call_id":"b","content":"B"}]}`,
+			msgUnrelated,
+			``,
+			false,
+		},
+		{
+			"非法 body 不动",
+			`not json`,
+			msgInvalid,
+			``,
+			false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out, changed := fixToolCallHistory([]byte(tc.body), tc.msg)
+			if changed != tc.changed {
+				t.Fatalf("changed = %v, want %v（输出 %s）", changed, tc.changed, out)
+			}
+			if !changed {
+				if string(out) != tc.body {
+					t.Fatalf("未改动时应原样返回，got %s", out)
+				}
+				return
+			}
+			if !jsonEqual(out, []byte(tc.want)) {
+				t.Fatalf("输出 = %s, want 等价于 %s", out, tc.want)
+			}
+			// 幂等：修过的 body 再进一次应当不再改动，避免修不干净反复重试。
+			if again, changed2 := fixToolCallHistory(out, tc.msg); changed2 {
+				t.Fatalf("修复结果应当幂等，二次输入仍改动：%s", again)
+			}
+		})
+	}
+}

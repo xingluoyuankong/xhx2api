@@ -236,6 +236,300 @@ func fixSamplingParamFromError(body []byte, msg string) ([]byte, bool) {
 	return out, true
 }
 
+// toolCallErrorSignals 是上游判定「工具调用历史不一致」的固定短语。
+//
+// 2026-12-16 线上实测（sn-minimax-m4 / MiniMax 2013，经 LiteLLM 包装）：
+//
+//	invalid params, tool call id is invalid (2013)                assistant.tool_calls[].id 与对应 tool.tool_call_id 不一致
+//	invalid params, tool call id is empty (2013)                  tool 消息的 tool_call_id 缺失/为空
+//	invalid params, tool result's tool id(X) not found (2013)     assistant 的 tool_call 缺 id 或只剩孤立的 tool 消息
+//	invalid params, duplicate tool_call id: c1 (2013)             同一 assistant 消息里 tool_calls id 重复
+//	invalid params, tool call result does not follow tool call (2013)
+//	invalid params, tool call and result not match (2013)
+//
+// 与采样参数约束同策：只在 kind=client 的 400 拒绝路径上修 body 重试，
+// 同号重试、不罚号；其它 400 不归这里管。
+var toolCallErrorSignals = []string{
+	"tool call id is invalid",
+	"tool call id is empty",
+	"tool result's tool id",
+	"duplicate tool_call id",
+	"duplicate tool call id",
+	"tool call result does not follow tool call",
+	"tool call and result not match",
+}
+
+func toolCallRepairSignal(lower string) bool {
+	for _, s := range toolCallErrorSignals {
+		if strings.Contains(lower, s) {
+			return true
+		}
+	}
+	return false
+}
+
+// fixToolCallHistory 按上游 2013 文案统一 messages 里的工具调用 id，返回是否改动。
+//
+// 为什么（2026-12-16 线上）：sn-minimax-m4 对工具调用历史做严格一致性校验，
+// 客户端拼历史时常见的三类瑕疵都会换来 400「invalid params, tool call id ...」：
+// 同一 assistant 消息里 tool_calls id 重复（duplicate tool_call id: c1）、
+// assistant 的 id 与后续 tool 消息的 tool_call_id 对不上（tool call id is
+// invalid）、或一侧漏写 id（tool call id is empty / tool id() not found）。
+// OpenAI 的契约本来就要求 id 成对且唯一，修齐之后上游就接受，不需要换号。
+//
+// 修复规则（只改 id，不动 content / arguments；没有改动就返回 changed=false，
+// 调用方据此不再重试，避免同一份报文反复撞 400）：
+//  1. assistant 的每个 tool_call 必须有非空且本消息内唯一的 id：缺失/为空时优先
+//     沿用同位置 tool 消息的 tool_call_id（客户端通常只漏写一侧），重复或仍为空
+//     则生成确定性的 call_xhx_<n> 占位 id；
+//  2. 紧跟其后的连续 tool 消息：先按 id 精确配对；剩余项在「数量相等」时按顺序
+//     一一配对（数量不等说明一边被截断/丢弃，乱配会把结果接到错的调用上，不猜）；
+//     配对上了就把 tool_call_id 改成对应调用的 id；
+//  3. 每个 tool 都在且顺序与 tool_calls 不一致时，把这段 tool 消息按调用顺序重排
+//     （MiniMax 要求结果紧跟对应调用，按 id 交换位置不会改变语义）。
+func fixToolCallHistory(body []byte, msg string) ([]byte, bool) {
+	if !toolCallRepairSignal(strings.ToLower(msg)) {
+		return body, false
+	}
+	var payload map[string]json.RawMessage
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return body, false
+	}
+	var messages []json.RawMessage
+	if err := json.Unmarshal(payload["messages"], &messages); err != nil || len(messages) == 0 {
+		return body, false
+	}
+	changed := false
+	syntheticSeq := 0
+	for i := 0; i < len(messages); i++ {
+		var fields map[string]json.RawMessage
+		if json.Unmarshal(messages[i], &fields) != nil {
+			continue
+		}
+		var role string
+		if json.Unmarshal(fields["role"], &role) != nil || role != "assistant" {
+			continue
+		}
+		var rawCalls []json.RawMessage
+		if json.Unmarshal(fields["tool_calls"], &rawCalls) != nil || len(rawCalls) == 0 {
+			continue
+		}
+		// 只有紧跟在 assistant 后面的连续 tool 消息才属于这一轮；中间夹着
+		// user/system 的结构不是 id 对齐能修的，交给上游报 does not follow。
+		toolIdx := make([]int, 0, len(rawCalls))
+		for j := i + 1; j < len(messages); j++ {
+			var tf map[string]json.RawMessage
+			if json.Unmarshal(messages[j], &tf) != nil {
+				break
+			}
+			var r string
+			if json.Unmarshal(tf["role"], &r) != nil || r != "tool" {
+				break
+			}
+			toolIdx = append(toolIdx, j)
+		}
+		if len(toolIdx) == 0 {
+			// 没有回结果的 tool_call：不能凭空造工具结果，交给上游报错。
+			continue
+		}
+		calls := make([]map[string]json.RawMessage, len(rawCalls))
+		callIDs := make([]string, len(rawCalls))
+		for k, rc := range rawCalls {
+			if json.Unmarshal(rc, &calls[k]) != nil || calls[k] == nil {
+				calls[k] = nil
+				continue
+			}
+			var id string
+			if json.Unmarshal(calls[k]["id"], &id) == nil {
+				callIDs[k] = id
+			}
+		}
+		tools := make([]map[string]json.RawMessage, len(toolIdx))
+		toolIDs := make([]string, len(toolIdx))
+		for k, idx := range toolIdx {
+			if json.Unmarshal(messages[idx], &tools[k]) != nil || tools[k] == nil {
+				tools[k] = nil
+				continue
+			}
+			var id string
+			if json.Unmarshal(tools[k]["tool_call_id"], &id) == nil {
+				toolIDs[k] = id
+			}
+		}
+		// 合法 id 先登记，生成的占位 id 不能和已有 id 撞车。
+		reserved := map[string]bool{}
+		for _, id := range callIDs {
+			if id != "" {
+				reserved[id] = true
+			}
+		}
+		used := map[string]bool{}
+		callsChanged := false
+		for k := range calls {
+			if calls[k] == nil {
+				continue
+			}
+			id := callIDs[k]
+			if id == "" || used[id] {
+				if k < len(toolIDs) && toolIDs[k] != "" && !used[toolIDs[k]] {
+					id = toolIDs[k]
+				} else {
+					for {
+						syntheticSeq++
+						cand := "call_xhx_" + strconv.Itoa(syntheticSeq)
+						if !used[cand] && !reserved[cand] {
+							id = cand
+							break
+						}
+					}
+				}
+			}
+			if id != callIDs[k] {
+				raw, _ := json.Marshal(id)
+				calls[k]["id"] = raw
+				callIDs[k] = id
+				callsChanged = true
+			}
+			used[id] = true
+		}
+		// 先把能按 id 精确配上的配对，剩下的看数量是否相等再按顺序配。
+		assigned := make([]int, len(tools))
+		for t := range assigned {
+			assigned[t] = -1
+		}
+		callHasTool := make([]bool, len(calls))
+		for t := range tools {
+			if tools[t] == nil || toolIDs[t] == "" {
+				continue
+			}
+			for k := range calls {
+				if calls[k] != nil && !callHasTool[k] && callIDs[k] == toolIDs[t] {
+					assigned[t] = k
+					callHasTool[k] = true
+					break
+				}
+			}
+		}
+		var remTools, remCalls []int
+		for t := range tools {
+			if assigned[t] < 0 {
+				remTools = append(remTools, t)
+			}
+		}
+		for k := range calls {
+			if calls[k] != nil && !callHasTool[k] && callIDs[k] != "" {
+				remCalls = append(remCalls, k)
+			}
+		}
+		if len(remTools) > 0 && len(remTools) == len(remCalls) {
+			for n := range remTools {
+				assigned[remTools[n]] = remCalls[n]
+				callHasTool[remCalls[n]] = true
+			}
+		}
+		// 逐条 tool 消息重写 tool_call_id（不改动时保留原字节）。
+		toolRaw := make([]json.RawMessage, len(tools))
+		for t := range tools {
+			k := assigned[t]
+			if k < 0 || tools[t] == nil {
+				toolRaw[t] = messages[toolIdx[t]]
+				continue
+			}
+			if toolIDs[t] == callIDs[k] {
+				toolRaw[t] = messages[toolIdx[t]]
+				continue
+			}
+			raw, _ := json.Marshal(callIDs[k])
+			tools[t]["tool_call_id"] = raw
+			b, err := json.Marshal(tools[t])
+			if err != nil {
+				toolRaw[t] = messages[toolIdx[t]]
+				continue
+			}
+			toolRaw[t] = b
+			changed = true
+		}
+		if callsChanged {
+			rebuilt := make([]json.RawMessage, len(calls))
+			for k := range calls {
+				if calls[k] == nil {
+					rebuilt[k] = rawCalls[k]
+					continue
+				}
+				b, err := json.Marshal(calls[k])
+				if err != nil {
+					rebuilt[k] = rawCalls[k]
+					continue
+				}
+				rebuilt[k] = b
+			}
+			encoded, err := json.Marshal(rebuilt)
+			if err == nil {
+				fields["tool_calls"] = encoded
+				if mb, err := json.Marshal(fields); err == nil {
+					messages[i] = mb
+					changed = true
+				}
+			}
+		}
+		// 全部配对且顺序与 tool_calls 不一致时，按调用顺序重排这段 tool 消息。
+		allAssigned := len(tools) > 0
+		for _, k := range assigned {
+			if k < 0 {
+				allAssigned = false
+				break
+			}
+		}
+		if allAssigned {
+			order := make([]int, 0, len(tools))
+			for k := range calls {
+				for t := range tools {
+					if assigned[t] == k {
+						order = append(order, t)
+						break
+					}
+				}
+			}
+			needReorder := false
+			if len(order) == len(tools) {
+				for pos := range order {
+					if order[pos] != pos {
+						needReorder = true
+						break
+					}
+				}
+			}
+			if needReorder {
+				reordered := make([]json.RawMessage, len(tools))
+				for pos, origT := range order {
+					reordered[pos] = toolRaw[origT]
+				}
+				for pos := range toolIdx {
+					messages[toolIdx[pos]] = reordered[pos]
+				}
+				changed = true
+				continue
+			}
+		}
+		for t := range toolIdx {
+			messages[toolIdx[t]] = toolRaw[t]
+		}
+	}
+	if !changed {
+		return body, false
+	}
+	encodedMsgs, err := json.Marshal(messages)
+	if err != nil {
+		return body, false
+	}
+	payload["messages"] = encodedMsgs
+	out, err := json.Marshal(payload)
+	if err != nil {
+		return body, false
+	}
+	return out, true
+}
+
 // outboundMaxTokens 取修正后出站体里的输出额度（三种字段名取最小正数，0 = 未设置）。
 //
 // 给「空流是不是客户端额度太小造成的」当判据：max_tokens 严格透传后，

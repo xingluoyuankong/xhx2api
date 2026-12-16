@@ -1096,6 +1096,22 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 					continue
 				}
 			}
+			// 工具调用历史不一致（MiniMax 2013：id 重复/对不上/缺失）：把
+			// assistant.tool_calls[].id 与 tool.tool_call_id 按报错对齐后重试，
+			// 同采样参数：不罚号、不消耗换号预算，changed=false 时收敛。
+			if kind == "client" && bodyFixes < maxBodyFixRetries {
+				if fixed, changed := fixToolCallHistory(body, msg); changed {
+					body = fixed
+					bodyFixes++
+					attempt--
+					lease.ReleaseSuccess(latency)
+					if tr != nil {
+						tr.rotations++
+					}
+					log.Printf("INFO: [chat] uid=%s model=%s 工具调用 id 不一致，按报错对齐后重试", a.UID, model)
+					continue
+				}
+			}
 			// 登录态失效先试着续期，续上了就**不罚号**：401 往往只是 token 恰好
 			// 过期，账号本身完全正常。先罚 2 分钟冷却再去续期，会让这个号在
 			// 冷却窗口内不可用（实测踩过：单号部署直接 503）。

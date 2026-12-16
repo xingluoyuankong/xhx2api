@@ -3963,6 +3963,100 @@ func TestChatFixesSamplingParamsSequentially(t *testing.T) {
 	}
 }
 
+// TestChatRepairsToolCallIDsAndRetries 守「工具调用历史 id 不一致时对齐后重试」。
+//
+// 2026-12-16 线上（sn-minimax-m4 / MiniMax 2013）：assistant.tool_calls[].id 与
+// 后续 tool.tool_call_id 对不上，上游直接 400 invalid params, tool call id is
+// invalid；与采样参数同策：模型侧校验、与账号无关，不罚号也不消耗换号预算，
+// 对齐 id 同号重试一次即可。
+func TestChatRepairsToolCallIDsAndRetries(t *testing.T) {
+	var mu sync.Mutex
+	var bodies []map[string]any
+	env := setupEnv(t, func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var obj map[string]any
+		_ = json.Unmarshal(raw, &obj)
+		mu.Lock()
+		bodies = append(bodies, obj)
+		first := len(bodies) == 1
+		mu.Unlock()
+		if first {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"message":"litellm.BadRequestError: OpenAIException - invalid params, tool call id is invalid (2013)","type":"bad_request_error"}}`))
+			return
+		}
+		sseChat("raccoon-8c4485", "ok")(w, r)
+	}, "1001")
+
+	resp := env.post(t, "/v1/chat/completions", map[string]any{
+		"model": "raccoon-8c4485", "stream": true,
+		"messages": []any{
+			map[string]any{"role": "assistant", "content": nil, "tool_calls": []any{
+				map[string]any{"id": "abc", "type": "function", "function": map[string]any{"name": "f", "arguments": "{}"}},
+			}},
+			map[string]any{"role": "tool", "tool_call_id": "abd", "content": "ok"},
+		},
+	})
+	if resp.StatusCode != 200 {
+		raw, _ := io.ReadAll(resp.Body)
+		t.Fatalf("对齐 tool_call_id 后应当成功，HTTP %d: %s", resp.StatusCode, raw)
+	}
+	_ = readSSE(t, resp)
+	if n := env.chatHits.Load(); n != 2 {
+		t.Fatalf("应重试一次（上游命中 2 次），实际 %d", n)
+	}
+	mu.Lock()
+	second := bodies[1]
+	mu.Unlock()
+	msgs, _ := second["messages"].([]any)
+	if len(msgs) != 2 {
+		t.Fatalf("messages 数量变了: %v", second["messages"])
+	}
+	tool, _ := msgs[1].(map[string]any)
+	if got, _ := tool["tool_call_id"].(string); got != "abc" {
+		t.Fatalf("重试 body 的 tool_call_id = %q, want abc", got)
+	}
+	for _, e := range env.pool.List() {
+		if e.Fail != 0 || e.FailCount != 0 || e.CooldownUntil != 0 {
+			t.Fatalf("工具调用 id 校验失败不该记到账号头上: %+v", e)
+		}
+	}
+}
+
+// TestChatStopsRetryingUnrepairableToolCallIDs 守「修不了就停」。
+//
+// 两个 tool_call 只回了一个 tool 结果属于历史被截断，数量对不上时不能瞎配，
+// 修不动就原样失败：只打一次上游、不进入重试死循环。
+func TestChatStopsRetryingUnrepairableToolCallIDs(t *testing.T) {
+	env := setupEnv(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error":{"message":"litellm.BadRequestError: OpenAIException - invalid params, tool call id is invalid (2013)","type":"bad_request_error"}}`))
+	}, "1001")
+
+	resp := env.post(t, "/v1/chat/completions", map[string]any{
+		"model": "raccoon-8c4485", "stream": true,
+		"messages": []any{
+			map[string]any{"role": "assistant", "content": nil, "tool_calls": []any{
+				map[string]any{"id": "a", "type": "function", "function": map[string]any{"name": "fa", "arguments": "{}"}},
+				map[string]any{"id": "b", "type": "function", "function": map[string]any{"name": "fb", "arguments": "{}"}},
+			}},
+			map[string]any{"role": "tool", "tool_call_id": "x", "content": "X"},
+		},
+	})
+	if resp.StatusCode != http.StatusBadRequest {
+		raw, _ := io.ReadAll(resp.Body)
+		t.Fatalf("修不了的历史应原样 400，HTTP %d: %s", resp.StatusCode, raw)
+	}
+	if n := env.chatHits.Load(); n != 1 {
+		t.Fatalf("修不动不应重试（上游命中 1 次），实际 %d", n)
+	}
+	for _, e := range env.pool.List() {
+		if e.Fail != 0 || e.FailCount != 0 || e.CooldownUntil != 0 {
+			t.Fatalf("工具调用 id 校验失败不该记到账号头上: %+v", e)
+		}
+	}
+}
+
 // TestChatLiftsNonPositiveMaxTokens 守「负数/0 在出站前就修掉」。
 //
 // max_tokens 原样透传给上游：不抬到 2048、不给没传的请求发明额度。
