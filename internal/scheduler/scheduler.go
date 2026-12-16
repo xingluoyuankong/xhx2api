@@ -45,9 +45,13 @@ var mintCaptchaParam = func(ctx context.Context, browserPath string) (string, er
 	})
 }
 
-// errManualCaptchaBusy 表示验证码浏览器正被手动过验证会话占用：自动铸造不排队
-// 干等（一次手动操作可能几分钟），本轮直接跳过、稍后自动重试。
+// errManualCaptchaBusy 表示验证码浏览器正被手动过验证会话占用（或手动请求正在
+// 抢占闸门）：自动铸造不排队干等（一次手动操作可能几分钟），本轮直接跳过、
+// 稍后自动重试。
 var errManualCaptchaBusy = errors.New("验证码浏览器正被手动验证会话占用")
+
+// ErrManualSessionBusy 表示已经有另一个手动验证会话占着验证码浏览器。
+var ErrManualSessionBusy = errors.New("另一个手动验证会话正在进行中，请先关闭它后再试")
 
 // mintCaptchaPaced 在全局节流闸门下铸造验证码：同一时刻只有一个浏览器实例，
 // 且两次铸造之间至少间隔 DailyClaimMinInterval 秒。
@@ -56,39 +60,85 @@ var errManualCaptchaBusy = errors.New("验证码浏览器正被手动验证会�
 // 批量补领会一窝蜂开浏览器），风控会让 SDK 不再弹滑块或判票据无效；全局串行
 // + 间隔把整轮领取摊平到后台，也不让多个 Chrome 同时抢网关的 CPU / 内存。
 //
+// 手动优先：用户在面板点了「手动过验证」时，BeginManualClaim 会把 manualBusy
+// 置位并取消正在跑的自动铸造（mintCancel），本函数在排队/拿到闸门后都要复查
+// manualBusy——自动任务立刻让路返回 errManualCaptchaBusy，不跟用户抢浏览器。
+//
 // 失败也推进 lastMint：验证码侧异常时靠间隔自然退避，而不是空转重试打得更密。
 func (s *Scheduler) mintCaptchaPaced(ctx context.Context) (string, error) {
-	// 先尝试直接拿闸门；拿不到时：手动会话占着就立刻返回（不排队等几分钟），
-	// 自动铸造占着则按原来的方式排队并响应 ctx 取消。
-	select {
-	case s.mintSlot <- struct{}{}:
-		defer func() { <-s.mintSlot }()
-	default:
+	// 拿闸门：拿不到就每 50ms 复查（手动优先）并响应 ctx 取消，不无限阻塞在
+	// channel send 上（否则 manualBusy 置位后已排队的自动任务会抢走刚释放的闸门）。
+	ticker := time.NewTicker(50 * time.Millisecond)
+	defer ticker.Stop()
+	acquired := false
+	for !acquired {
 		if s.manualBusy.Load() {
 			return "", errManualCaptchaBusy
 		}
 		select {
 		case s.mintSlot <- struct{}{}:
-			defer func() { <-s.mintSlot }()
+			acquired = true
 		case <-ctx.Done():
 			return "", ctx.Err()
+		case <-ticker.C:
 		}
 	}
+	defer func() { <-s.mintSlot }()
+	// 拿到后再复议一次：手动请求可能恰好在上面的 select 落点前刚刚置位。
+	if s.manualBusy.Load() {
+		return "", errManualCaptchaBusy
+	}
+
+	// 铸造期间可被手动请求取消：BeginManualClaim 调 cancelAutoMint 让在途的
+	// 自动浏览器立刻退出（用户动作优先于后台任务）。
+	mintCtx, cancel := context.WithCancel(ctx)
+	s.setMintCancel(cancel)
+	defer func() {
+		s.setMintCancel(nil)
+		cancel()
+	}()
+
 	cfg := s.Config()
 	if interval := time.Duration(cfg.DailyClaimMinInterval) * time.Second; interval > 0 && !s.lastMint.IsZero() {
 		if wait := interval - time.Since(s.lastMint); wait > 0 {
 			timer := time.NewTimer(wait)
 			select {
-			case <-ctx.Done():
+			case <-mintCtx.Done():
 				timer.Stop()
-				return "", ctx.Err()
+				if ctx.Err() != nil {
+					return "", ctx.Err()
+				}
+				return "", errManualCaptchaBusy
 			case <-timer.C:
 			}
 		}
 	}
-	param, err := mintCaptchaParam(ctx, cfg.BrowserPath)
+	param, err := mintCaptchaParam(mintCtx, cfg.BrowserPath)
 	s.lastMint = time.Now()
+	if err != nil && mintCtx.Err() != nil {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		return "", errManualCaptchaBusy
+	}
 	return param, err
+}
+
+// setMintCancel 登记/清理当前自动铸造的取消函数（供手动请求抢占）。
+func (s *Scheduler) setMintCancel(cancel context.CancelFunc) {
+	s.mintCancelMu.Lock()
+	s.mintCancel = cancel
+	s.mintCancelMu.Unlock()
+}
+
+// cancelAutoMint 取消正在进行的自动验证码铸造（没有在跑则无操作）。
+func (s *Scheduler) cancelAutoMint() {
+	s.mintCancelMu.Lock()
+	cancel := s.mintCancel
+	s.mintCancelMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 }
 
 // Config 是调度参数（面板可热改）。
@@ -158,9 +208,13 @@ type Scheduler struct {
 	// lastMint 只由持有 mintSlot 的一方读写。
 	mintSlot chan struct{}
 	lastMint time.Time
-	// manualBusy 标记内嵌浏览器手动过验证会话占用着 mintSlot（自动铸造据此
-	// 快速跳过，不干等）；manualNeed 是今天自动领取遇到验证码失败、待手动
-	// 过验证的账号 → 原因（autoMu 保护）。
+	// mintCancelMu 保护 mintCancel：当前自动铸造（含节流等待）的取消函数。
+	// 手动过验证请求进来时先取消它，让自动浏览器尽快让出闸门。
+	mintCancelMu sync.Mutex
+	mintCancel   context.CancelFunc
+	// manualBusy 标记内嵌浏览器手动过验证会话占用（或正在抢占）mintSlot（自动
+	// 铸造据此快速跳过，不干等）；manualNeed 是今天自动领取遇到验证码失败、
+	// 待手动过验证的账号 → 原因（autoMu 保护）。
 	manualBusy atomic.Bool
 	manualNeed map[string]manualNeedEntry
 

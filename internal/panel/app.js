@@ -3002,7 +3002,7 @@ async function openBrowser(opts) {
   browserState.pendingMove = null;
   $('browserTitle').textContent = opts.title || '内嵌浏览器';
   browserStatus('正在启动无头浏览器…');
-  browserOverlay('正在启动无头浏览器…', false);
+  browserOverlay('正在启动无头浏览器…（如后台自动领取正占用会先中断它，最多等约 25 秒）', false);
   const cv = $('browserCanvas');
   if (cv) {
     const ctx = cv.getContext('2d');
@@ -3015,7 +3015,7 @@ async function openBrowser(opts) {
     browserState.ws = null;
   }
   try {
-    const r = await api('browser/start', { method: 'POST', body: opts, timeoutMs: 30000 });
+    const r = await api('browser/start', { method: 'POST', body: opts, timeoutMs: 45000 });
     if (!browserState.open) return; // 启动期间用户已点关闭
     browserState.sessionId = r.session_id || '';
     browserState.kind = r.kind || browserState.kind;

@@ -191,7 +191,15 @@ func (p *Panel) browserStartDailyClaim(w http.ResponseWriter, r *http.Request, u
 		writeErr(w, http.StatusServiceUnavailable, err.Error())
 		return
 	}
-	lease, err := p.cfg.Scheduler.BeginManualClaim(uid)
+	// 用户点了另一个账号的「过验证」：先停掉上一个账号还开着的内嵌浏览器
+	// （单会话引擎只允许一个），它的租约会在 OnClose 里归还，再抢占闸门。
+	if info := p.remote.Active(); info != nil && info.Kind == "daily_claim" && info.UID != uid {
+		p.remote.Stop(info.ID)
+	}
+	// 手动优先：调度器会取消正在跑的自动验证码铸造并等闸门释放，最多等 25 秒。
+	waitCtx, waitCancel := context.WithTimeout(r.Context(), 25*time.Second)
+	lease, err := p.cfg.Scheduler.BeginManualClaim(waitCtx, uid)
+	waitCancel()
 	if err != nil {
 		writeErr(w, http.StatusConflict, err.Error())
 		return

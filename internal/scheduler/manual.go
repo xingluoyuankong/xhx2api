@@ -9,6 +9,10 @@
 // 并发纪律：
 //   - 全局只有一个验证码浏览器（mintSlot，容量 1）：手动会话整个生命周期
 //     都占着它，自动铸造见 manualBusy 直接跳过本轮，不排队干等；
+//   - **手动优先于自动**：自动铸造可能在「节流等待 + 最多 3 轮重试」里长时间占着
+//     闸门（实测部署后启动即跑 pointsAutoAll，118 个号连续要票，用户点「过验证」
+//     直接撞「验证码浏览器正忙」）。BeginManualClaim 会置 manualBusy、取消在途的
+//     自动铸造（cancelAutoMint），再限时等闸门释放，而不是立刻报忙；
 //   - 同一账号同时只能有一个领取动作（beginClaim）；
 //   - 会话关闭时通过 ManualClaimLease.Release 归还闸门，并按最小间隔推迟
 //     下一次自动铸造（同一出口短时间连续要票会触发验证码风控）。
@@ -83,7 +87,15 @@ func (l *ManualClaimLease) UID() string { return l.uid }
 func (l *ManualClaimLease) Account() *auth.Auth { return l.a }
 
 // BeginManualClaim 为账号的手动过验证会话占住验证码浏览器闸门与单号领取锁。
-func (s *Scheduler) BeginManualClaim(uid string) (*ManualClaimLease, error) {
+//
+// ctx 控制「等自动铸造让出闸门」的时长（面板传 ~25s；正常取消后 Chrome 在
+// 1-3 秒内退出）。流程：
+//  1. 拿单号锁（同账号不能并发领取）；
+//  2. CAS 抢 manualBusy（已有另一个手动会话则立即返回 ErrManualSessionBusy）；
+//  3. 取消在途自动铸造，轮询等 mintSlot 释放（自动铸造在排队/占位检查
+//     manualBusy 后会让路）；
+//  4. 超时/取消则回滚 manualBusy 与单号锁，返回可读错误。
+func (s *Scheduler) BeginManualClaim(ctx context.Context, uid string) (*ManualClaimLease, error) {
 	a := s.pool.AuthByUID(uid)
 	if a == nil {
 		return nil, fmt.Errorf("账号 %s 不存在", uid)
@@ -91,13 +103,26 @@ func (s *Scheduler) BeginManualClaim(uid string) (*ManualClaimLease, error) {
 	if !s.beginClaim(uid) {
 		return nil, errors.New("该账号已有领取任务在进行中，请稍后再试")
 	}
-	select {
-	case s.mintSlot <- struct{}{}:
-	default:
+	if !s.manualBusy.CompareAndSwap(false, true) {
 		s.endClaim(uid)
-		return nil, errors.New("验证码浏览器正忙（自动领取或另一个手动会话进行中），请稍后再试")
+		return nil, ErrManualSessionBusy
 	}
-	s.manualBusy.Store(true)
+	// 用户动作优先：让在途的自动铸造（含节流等待中的）立刻退出。
+	s.cancelAutoMint()
+	ticker := time.NewTicker(50 * time.Millisecond)
+	defer ticker.Stop()
+	acquired := false
+	for !acquired {
+		select {
+		case s.mintSlot <- struct{}{}:
+			acquired = true
+		case <-ctx.Done():
+			s.manualBusy.Store(false)
+			s.endClaim(uid)
+			return nil, errors.New("自动领取正在收尾，请稍后再试")
+		case <-ticker.C:
+		}
+	}
 	return &ManualClaimLease{s: s, a: a, uid: uid}, nil
 }
 
@@ -108,6 +133,8 @@ func (l *ManualClaimLease) Release() {
 	}
 	l.once.Do(func() {
 		l.s.lastMint = time.Now()
+		// 先清 manualBusy 再还闸门：刚被唤醒的自动铸造拿到闸门后复议时才不会
+		// 误判成「手动会话仍占用」而白白放弃一次机会。
 		l.s.manualBusy.Store(false)
 		<-l.s.mintSlot
 		l.s.endClaim(l.uid)

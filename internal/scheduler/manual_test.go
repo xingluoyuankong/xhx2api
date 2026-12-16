@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -104,7 +105,7 @@ func TestManualDailyClaimSuccess(t *testing.T) {
 	s.Configure(func(c *Config) { c.DailyClaimEnabled = true; c.DailyClaimMinInterval = 0 })
 	s.noteManualClaim("8201", "自动过验证失败")
 
-	lease, err := s.BeginManualClaim("8201")
+	lease, err := s.BeginManualClaim(context.Background(), "8201")
 	if err != nil {
 		t.Fatalf("BeginManualClaim: %v", err)
 	}
@@ -138,7 +139,7 @@ func TestManualDailyClaimSuccess(t *testing.T) {
 	// 归还租约后闸门应可再次占用（幂等 Release 不多还信号量）。
 	lease.Release()
 	lease.Release()
-	lease2, err := s.BeginManualClaim("8201")
+	lease2, err := s.BeginManualClaim(context.Background(), "8201")
 	if err != nil {
 		t.Fatalf("Release 后应能再次占用闸门: %v", err)
 	}
@@ -179,7 +180,7 @@ func TestManualDailyClaimRetriesOnCaptchaInvalid(t *testing.T) {
 	up := testUpstream(t, srv.URL)
 
 	s, _ := schedulerFor(t, up, "8202")
-	lease, err := s.BeginManualClaim("8202")
+	lease, err := s.BeginManualClaim(context.Background(), "8202")
 	if err != nil {
 		t.Fatalf("BeginManualClaim: %v", err)
 	}
@@ -209,15 +210,15 @@ func TestManualClaimBlocksAutoMintAndSingleSession(t *testing.T) {
 	s, _ := schedulerFor(t, up, "8301", "8302")
 	s.Configure(func(c *Config) { c.DailyClaimMinInterval = 0 })
 
-	lease, err := s.BeginManualClaim("8301")
+	lease, err := s.BeginManualClaim(context.Background(), "8301")
 	if err != nil {
 		t.Fatalf("BeginManualClaim: %v", err)
 	}
-	if _, err := s.BeginManualClaim("8301"); err == nil {
+	if _, err := s.BeginManualClaim(context.Background(), "8301"); err == nil {
 		t.Fatal("同一账号不能同时开两个领取动作")
 	}
-	if _, err := s.BeginManualClaim("8302"); err == nil {
-		t.Fatal("全局只允许一个验证码浏览器")
+	if _, err := s.BeginManualClaim(context.Background(), "8302"); err != ErrManualSessionBusy {
+		t.Fatalf("另一个账号的手动会话应返回 ErrManualSessionBusy，得到 %v", err)
 	}
 	begin := time.Now()
 	if _, err := s.mintCaptchaPaced(context.Background()); err != errManualCaptchaBusy {
@@ -241,3 +242,188 @@ func TestManualClaimBlocksAutoMintAndSingleSession(t *testing.T) {
 type errFake string
 
 func (e errFake) Error() string { return string(e) }
+
+// TestManualClaimPreemptsAutoMint 守「手动优先」：自动验证码铸造正在跑（节流等待
+// 或浏览器过滑块，可能持续几十秒）时点「手动过验证」不应该直接报忙，而要取消
+// 在途自动铸造、等闸门释放后拿到租约——这正是线上 22:41 的报错场景
+// （部署后 pointsAutoAll 启动即跑，用户点过验证撞「验证码浏览器正忙」）。
+func TestManualClaimPreemptsAutoMint(t *testing.T) {
+	oldMint := mintCaptchaParam
+	var once sync.Once
+	started := make(chan struct{})
+	mintCaptchaParam = func(ctx context.Context, browserPath string) (string, error) {
+		once.Do(func() { close(started) })
+		<-ctx.Done()
+		return "", ctx.Err()
+	}
+	defer func() { mintCaptchaParam = oldMint }()
+
+	s, _ := schedulerFor(t, upstream.New(), "8401", "8402")
+	s.Configure(func(c *Config) { c.DailyClaimMinInterval = 0 })
+
+	autoDone := make(chan error, 1)
+	go func() {
+		_, err := s.mintCaptchaPaced(context.Background())
+		autoDone <- err
+	}()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("自动铸造未启动")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	begin := time.Now()
+	lease, err := s.BeginManualClaim(ctx, "8401")
+	if err != nil {
+		t.Fatalf("手动请求应抢占自动铸造拿到闸门，实得: %v", err)
+	}
+	if waited := time.Since(begin); waited > 3*time.Second {
+		t.Fatalf("抢占耗时过长: %v", waited)
+	}
+	select {
+	case err := <-autoDone:
+		if err == nil {
+			t.Fatal("被抢占的自动铸造应返回错误")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("自动铸造未被取消退出")
+	}
+	// 手动持有期间自动铸造仍然快速让路。
+	if _, err := s.mintCaptchaPaced(context.Background()); err != errManualCaptchaBusy {
+		t.Fatalf("手动持有期间自动铸造应返回 errManualCaptchaBusy，实得 %v", err)
+	}
+	lease.Release()
+}
+
+// TestManualClaimPreemptsPacingWait 守节流等待也能被打断：自动铸造刚完成一次、
+// 正在 DailyClaimMinInterval 的长等待里占着闸门，此时手动请求应立刻中断等待并
+// 拿到闸门，而不是等完 30 秒或直接报忙。
+func TestManualClaimPreemptsPacingWait(t *testing.T) {
+	oldMint := mintCaptchaParam
+	var calls atomic.Int64
+	var mu sync.Mutex
+	starts := []time.Time{}
+	mintCaptchaParam = func(ctx context.Context, browserPath string) (string, error) {
+		calls.Add(1)
+		mu.Lock()
+		starts = append(starts, time.Now())
+		mu.Unlock()
+		return `{"sceneId":"1pkmy0x3","certifyId":"quick"}`, nil
+	}
+	defer func() { mintCaptchaParam = oldMint }()
+
+	s, _ := schedulerFor(t, upstream.New(), "8501")
+	s.Configure(func(c *Config) { c.DailyClaimMinInterval = 30 })
+	if _, err := s.mintCaptchaPaced(context.Background()); err != nil {
+		t.Fatalf("首轮铸造: %v", err)
+	}
+	// 首轮已结束，lastMint 刚写入：下一次自动铸造会卡在 30 秒节流等待里。
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	begin := time.Now()
+	lease, err := s.BeginManualClaim(ctx, "8501")
+	if err != nil {
+		t.Fatalf("节流等待期间手动请求应抢占成功: %v", err)
+	}
+	if waited := time.Since(begin); waited > 3*time.Second {
+		t.Fatalf("节流等待不应拖慢手动抢占，耗时 %v", waited)
+	}
+	lease.Release()
+	if calls.Load() != 1 {
+		t.Fatalf("抢占不应再触发额外的自动铸造，实得 %d 次", calls.Load())
+	}
+}
+
+// TestManualClaimWaiterBeatsQueuedAuto 守排队公平性：多个自动铸造排队等闸门时，
+// 手动请求置位 manualBusy 后，被唤醒的自动等待者不能把刚释放的闸门抢走——
+// 它们必须复查 manualBusy 并让路，手动请求最终拿到租约。
+func TestManualClaimWaiterBeatsQueuedAuto(t *testing.T) {
+	oldMint := mintCaptchaParam
+	started := make(chan struct{})
+	var once sync.Once
+	mintCaptchaParam = func(ctx context.Context, browserPath string) (string, error) {
+		once.Do(func() { close(started) })
+		<-ctx.Done()
+		return "", ctx.Err()
+	}
+	defer func() { mintCaptchaParam = oldMint }()
+
+	s, _ := schedulerFor(t, upstream.New(), "8601", "8602", "8603")
+	s.Configure(func(c *Config) { c.DailyClaimMinInterval = 0 })
+
+	// 第一个自动铸造占住闸门并阻塞。
+	first := make(chan error, 1)
+	go func() { _, err := s.mintCaptchaPaced(context.Background()); first <- err }()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("首个自动铸造未启动")
+	}
+	// 第二个自动铸造排队等闸门。
+	second := make(chan error, 1)
+	go func() { _, err := s.mintCaptchaPaced(context.Background()); second <- err }()
+	time.Sleep(120 * time.Millisecond) // 让它进入等待循环
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	lease, err := s.BeginManualClaim(ctx, "8601")
+	if err != nil {
+		t.Fatalf("手动请求应拿到闸门: %v", err)
+	}
+	select {
+	case err := <-first:
+		if err == nil {
+			t.Fatal("首个自动铸造应被取消")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("首个自动铸造未退出")
+	}
+	select {
+	case err := <-second:
+		if err != errManualCaptchaBusy {
+			t.Fatalf("排队的自动铸造应让路返回 errManualCaptchaBusy，得到 %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("排队的自动铸造未让路")
+	}
+	lease.Release()
+}
+
+// TestManualClaimWaitTimesOutCleanly：等闸门超时/取消时必须回滚 manualBusy 与
+// 单号锁，不能把闸门永久占死。
+func TestManualClaimWaitTimesOutCleanly(t *testing.T) {
+	oldMint := mintCaptchaParam
+	started := make(chan struct{})
+	var once sync.Once
+	mintCaptchaParam = func(ctx context.Context, browserPath string) (string, error) {
+		once.Do(func() { close(started) })
+		<-ctx.Done()
+		return "", ctx.Err()
+	}
+	defer func() { mintCaptchaParam = oldMint }()
+
+	s, _ := schedulerFor(t, upstream.New(), "8701")
+	s.Configure(func(c *Config) { c.DailyClaimMinInterval = 0 })
+	autoDone := make(chan error, 1)
+	go func() { _, err := s.mintCaptchaPaced(context.Background()); autoDone <- err }()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("自动铸造未启动")
+	}
+	// 给一个已经取消的 ctx：BeginManualClaim 取消自动铸造后来不及等闸门就超时。
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := s.BeginManualClaim(ctx, "8701"); err == nil {
+		t.Fatal("已取消的 ctx 应返回错误")
+	}
+	// 等自动铸造真正退出后，manualBusy 已回滚、单号锁已释放，可以重新申请。
+	<-autoDone
+	lease, err := s.BeginManualClaim(context.Background(), "8701")
+	if err != nil {
+		t.Fatalf("超时回滚后应能重新申请手动会话: %v", err)
+	}
+	lease.Release()
+}
