@@ -344,6 +344,16 @@ JSON 事件/输入命令）。
 | 面板自动授权接口与人工回退 | `POST /panel/api/login/device/auto` body `{phone, password, nation_code?, uid?}`（uid 可省略手机号密码，取账号池已存 `phone/password/nation`）：`autoAuthorizeLogin`（`up.LoginWithPassword`）→ `StartDevice` 拿同一个 DeviceLogin 会话的 `id/authURL` → `autoAuthorizeRun`。**成功**：`logins.ExchangeCode(code)` 换桌面端票（带 refresh_token）→ 补 `phone/nation/password/password_set_at` → `admitQuiet` 入池 → `logins.drop(id)`，返回 `{ok:true, uid, nickname, has_refresh, expires_at}`。**失败（滑块过不了/需登录/换票失败）**：HTTP **200** 返回 `{ok:false, manual:true, id, url, error}`，保留会话，前端用同一 url 开内嵌浏览器 + `pollDevice(id)` 人工授权入池（原有 `/auth/callback` 回跳 + 换票链路）；`Panel.autoAuthBusy` 保证同一时刻只跑一个自动授权（并发 409）。密码登录失败按 `passwordStatus` 返回 4xx/5xx（不转人工，人工可点「内嵌浏览器打开」自己登录） | `internal/panel/auto_authorize.go`、`panel.go` 路由、`loginManager.drop`；测试 `TestLoginDeviceAutoValidation`/`...FallsBackToManual`/`...Success`/`...ByUIDUsesSavedPassword` |
 | 前端「浏览器授权」tab | 新增手机号+密码表单与「自动授权（优先过滑块）」按钮（`#btn-auto-auth`，`#auto-auth-phone/#auto-auth-password/#auto-auth-status`，`timeoutMs=200000`）：成功 toast + 刷新 overview；`manual:true` 时自动 `openBrowser({kind:'url', url:r.url})` 并启动 `pollDevice`；保留「内嵌浏览器打开 / 新窗口打开 / 复制授权链接」手动路径。`openAdd/closeAdd` 清理自动授权密码输入（密码只活在当次提交） | `internal/panel/index.html`、`app.js` |
 
+### 内嵌浏览器视口对齐与手动验证反馈（2026-12-16 线上修复）
+
+线上实测 8248636（RaccoonElizabeth）点「过验证」拖了没反应，根因不是用户操作：
+
+- **视口/坐标错位（核心 bug）**：无头 Chrome 的真实 `innerHeight` 比 `WindowSize` 声明值小一截（容器 Chromium：`--window-size=1280,800` → viewport `1280×661`；1280×900 → 761）。旧版 Session meta 恒报 `1280×800` 且 screencast 的帧是真实视口尺寸 → 前端把 1280×661 的帧拉伸画到 1280×800 的 canvas，再把鼠标按 800 反算 y 发给 CDP：滑块手柄（y≈315）会被偏到 y+66px，落到 40px 手柄之外；点击会落在遮罩层把弹窗关掉，`__done` 永远 false → 「操作过了没反应」。复现证据：按映射坐标拖 → `done:false, calls:1`；按真实坐标拖 → `done:true, calls:2, paramLen:2162`。
+  修：`driver.serve` 启动与导航后读 `window.innerWidth/innerHeight` 写入 `Session.meta`（`metaValue()` 下发到 state 事件与 `SessionInfo.Meta`），StartScreencast 去掉 `MaxWidth/MaxHeight` 保持原始帧像素；`app.js` 的 `browserSyncCanvasSize()` 在每次 state 事件按 meta 同步 `canvas.width/height`，`browserPoint` 按同一 meta 反算。live 测试断言 meta == `window.innerWidth/innerHeight` == JPEG 帧像素尺寸且 Height < DefaultHeight。
+- **手动验证状态反馈**：`HarnessPollScript` 返回 `notice`（等待组件响应 / 滑块已弹出：请按住最右侧滑块手柄拖到轨道最右边 / 验证未完成请点「弹出验证码」或「刷新页面」），driver 仅在 notice 变化时推 `notice` 事件；`OnDone` 调用前推「验证通过，正在提交领取…」。弹层 footer 新增 `#btnBrowserTrigger`「弹出验证码」（仅 daily_claim 显示），发 `{"t":"click"}` 命令由 driver 用真实鼠标事件点 `opt.ClickSelector`，滑块关了/没弹可一键重新弹出。`browser-tip` 文案写明状态栏各阶段含义。
+- **防无痕票据误判**：harness 的 `captchaVerifyCallback` 只有 `window.__sliderSeen`（120ms 轮询见过可见滑块）之后才接受；首次及重复点击触发按钮（click 监听重置 `__sliderSeen`）的无痕回调一律 `captchaResult:false` 继续逼滑块（此前重复点按钮会被 `__calls===1` 逻辑误当通过，提交上游判 `captcha_invalid` 又重载页面）。
+- **Mint 自动侧同款修复**：`initJS` 后 `waitFor window.__inst === true`（8s）再点 `#capbtn`（`initAliyunCaptcha` 异步建实例/绑按钮监听，旧版固定 sleep 600ms 在慢环境可能点早 → 滑块不弹，线上 5 个号 3 轮都「未弹出滑块」的疑因之一）；点击 3 秒仍无滑块且没回调时再点一次；回调改 `__sliderSeen` 判定（同 harness）。`TestMintLive` 新轨迹 1 轮通过 3.9s / 2574 字节。
+
 ## 数据与隐私
 
 - `auths/`、`data/`、`config.json` 永不入库（`.gitignore` + `.dockerignore`）；

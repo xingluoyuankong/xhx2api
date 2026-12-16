@@ -103,21 +103,39 @@ func (s *Session) serve(runCtx context.Context) error {
 	if err := chromedp.Run(tabCtx); err != nil {
 		return s.wrapCtxErr(runCtx, fmt.Errorf("启动无头浏览器失败: %w", err))
 	}
+	// 读真实视口：无头 Chrome 的 innerHeight 比 --window-size 小（实测
+	// 1280×800 窗口 → innerHeight 661；1280×900 → 761）。前端按这个尺寸把
+	// 帧 1:1 画到 canvas 并反算鼠标坐标，才能和 Input.dispatchMouseEvent 对齐。
+	s.readViewport(tabCtx)
 
 	if err := s.navigateAndPrepare(runCtx, tabCtx); err != nil {
 		return err
 	}
+	s.readViewport(tabCtx)
 	// JPEG 质量 55 + 隔帧 2：登录页不是视频，WAN 下带宽约 5Mbps，足够看清滑块。
+	// 不设 MaxWidth/MaxHeight：让帧保持视口原始像素尺寸，与 meta/鼠标坐标同一口径。
 	if err := chromedp.Run(tabCtx, page.StartScreencast().
 		WithFormat(page.ScreencastFormatJpeg).
 		WithQuality(55).
-		WithMaxWidth(DefaultWidth).
-		WithMaxHeight(DefaultHeight).
 		WithEveryNthFrame(2)); err != nil {
 		return s.wrapCtxErr(runCtx, fmt.Errorf("启动画面推送失败: %w", err))
 	}
 	s.markLive()
 	return s.loop(runCtx, tabCtx)
+}
+
+// readViewport 把页面真实视口（window.innerWidth/innerHeight）写进会话 meta。
+func (s *Session) readViewport(tabCtx context.Context) {
+	var vp struct {
+		W int `json:"w"`
+		H int `json:"h"`
+	}
+	if err := chromedp.Run(tabCtx, chromedp.Evaluate(`({w: window.innerWidth, h: window.innerHeight})`, &vp)); err != nil {
+		return
+	}
+	if vp.W > 0 && vp.H > 0 {
+		s.setMeta(Viewport{Width: vp.W, Height: vp.H})
+	}
 }
 
 // navigateAndPrepare 打开起始页并完成脚本注入 → 等就绪 → 点触发按钮。
@@ -215,9 +233,10 @@ func clickSelector(tabCtx context.Context, selector string) error {
 }
 
 type pollResult struct {
-	Done  bool            `json:"done"`
-	Error string          `json:"error"`
-	Data  json.RawMessage `json:"data"`
+	Done   bool            `json:"done"`
+	Error  string          `json:"error"`
+	Notice string          `json:"notice"`
+	Data   json.RawMessage `json:"data"`
 }
 
 func (s *Session) loop(runCtx, tabCtx context.Context) error {
@@ -262,16 +281,24 @@ func (s *Session) loop(runCtx, tabCtx context.Context) error {
 			}
 			continue
 		}
-		if res.Error != "" && res.Error != lastNotice {
-			lastNotice = res.Error
-			s.notice("页面提示：" + res.Error)
+		// 阶段提示（例如「滑块已弹出」「验证未完成，请重新弹出」）：只在变化时推给
+		// 前端，避免 400ms 轮询刷屏；页面报错优先显示。
+		notice := strings.TrimSpace(res.Notice)
+		if res.Error != "" {
+			notice = "页面提示：" + res.Error
 		}
-		if res.Error == "" {
-			lastNotice = ""
+		if notice != lastNotice {
+			lastNotice = notice
+			if notice != "" {
+				s.notice(notice)
+			}
 		}
 		if !res.Done || s.opt.OnDone == nil {
 			continue
 		}
+		// 回调（prepare→submit）要走一两秒网络请求，先给前端一个明确反馈，
+		// 让用户知道滑块已经过了、正在提交。
+		s.notice("验证通过，正在提交领取…")
 		payload, retry := s.opt.OnDone(runCtx, res.Data)
 		ev := map[string]any{"type": "result"}
 		for k, v := range payload {
@@ -370,6 +397,12 @@ func (s *Session) applyCommand(runCtx, tabCtx context.Context, c InputCommand) e
 			return err
 		}
 		return s.afterLoad(runCtx, tabCtx)
+	case "click":
+		// 前端「弹出验证码」按钮：用真实鼠标事件点页面配置的触发按钮（#capbtn）。
+		if s.opt.ClickSelector == "" {
+			return nil
+		}
+		return s.wrapCmdErr(runCtx, clickSelector(tabCtx, s.opt.ClickSelector))
 	case "back":
 		return s.wrapCmdErr(runCtx, chromedp.Run(tabCtx, chromedp.Evaluate(`history.back(); true`, nil)))
 	case "stop":

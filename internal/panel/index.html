@@ -634,11 +634,13 @@
         <div class="browser-overlay" id="browserOverlay">正在启动无头浏览器…</div>
       </div>
       <div class="hint browser-tip">画面来自网关内置的无头浏览器（最长 10 分钟）：鼠标拖动 / 点击 / 滚轮 / 键盘输入（含粘贴）都会送到该浏览器。
-        遇到「请完成安全验证」滑块时，按住滑块拖到最右边即可；通过后网关会自动继续后续操作。若页面右下角出现「点此开始安全验证」按钮，点它会弹出滑块。</div>
+        上方状态栏会依次提示「等待验证码组件响应」→「滑块已弹出：请按住最右侧的滑块手柄，拖到轨道最右边」→「验证通过，正在提交领取…」→「每日积分领取成功」。拖完没反应时看状态栏提示：
+        若提示「验证未完成」，点下方「弹出验证码」或「刷新页面」重新来一次（滑块关闭/失效后不会自己再弹）。</div>
     </div>
     <footer>
       <span class="hint" id="browserFooterHint">会话仅本人可见，请勿在验证期间离开本页。</span>
       <span class="grow"></span>
+      <button id="btnBrowserTrigger" type="button" hidden title="点击页面右下角的「点此开始安全验证」按钮，把滑块弹出来">弹出验证码</button>
       <button id="btnBrowserReload" type="button" title="重新加载远程页面">刷新页面</button>
       <button class="primary" id="btnBrowserClose" type="button">关闭</button>
     </footer>

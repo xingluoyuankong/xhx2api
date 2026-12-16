@@ -2871,6 +2871,22 @@ function browserMetaWH() {
   const m = browserState.meta || {};
   return { w: Number(m.width) || 1280, h: Number(m.height) || 800 };
 }
+/* 画布的像素尺寸必须等于远程浏览器真实视口（meta）。否则帧会被拉伸，鼠标
+   坐标按声明尺寸反算就会偏移（真机实测：视口 1280×661 被当成 1280×800 时，
+   滑块处 y 偏 66px，正好点在手柄外面 → 拖不动、看着像没反应）。 */
+function browserSyncCanvasSize() {
+  const cv = $('browserCanvas');
+  if (!cv) return;
+  const { w, h } = browserMetaWH();
+  if (cv.width === w && cv.height === h) return;
+  cv.width = w;
+  cv.height = h;
+  try {
+    const ctx = cv.getContext('2d');
+    ctx.fillStyle = '#0b0d12';
+    ctx.fillRect(0, 0, w, h);
+  } catch (e) {}
+}
 function browserPoint(ev) {
   const cv = $('browserCanvas');
   const rect = cv.getBoundingClientRect();
@@ -2902,6 +2918,7 @@ function decodeBrowserFrame(buf) {
       }
       const cv = $('browserCanvas');
       if (cv && st.open) {
+        browserSyncCanvasSize();
         cv.getContext('2d').drawImage(img, 0, 0, cv.width, cv.height);
       }
       if (img && img.close) img.close();
@@ -2918,7 +2935,10 @@ function handleBrowserEvent(msg) {
   const st = browserState;
   if (!msg || typeof msg !== 'object') return;
   if (msg.type === 'state') {
-    if (msg.meta && msg.meta.width && msg.meta.height) st.meta = msg.meta;
+    if (msg.meta && msg.meta.width && msg.meta.height) {
+      st.meta = msg.meta;
+      browserSyncCanvasSize();
+    }
     if (msg.state === 'starting') {
       browserStatus('页面加载中…');
     } else if (msg.state === 'live') {
@@ -3003,6 +3023,8 @@ async function openBrowser(opts) {
   $('browserTitle').textContent = opts.title || '内嵌浏览器';
   browserStatus('正在启动无头浏览器…');
   browserOverlay('正在启动无头浏览器…（如后台自动领取正占用会先中断它，最多等约 25 秒）', false);
+  const trigBtn = $('btnBrowserTrigger');
+  if (trigBtn) trigBtn.hidden = (opts.kind !== 'daily_claim');
   const cv = $('browserCanvas');
   if (cv) {
     const ctx = cv.getContext('2d');
@@ -3137,6 +3159,11 @@ function bindBrowserInput() {
   });
 }
 bindBrowserInput();
+if ($('btnBrowserTrigger')) $('btnBrowserTrigger').onclick = () => {
+  if (!browserState.ws) { toast('会话尚未连接', 'warn'); return; }
+  browserSend({ t: 'click' });
+  browserStatus('已请求重新弹出验证码…');
+};
 if ($('btnBrowserClose')) $('btnBrowserClose').onclick = () => closeBrowser(true);
 if ($('btnBrowserReload')) $('btnBrowserReload').onclick = () => {
   if (!browserState.ws) { toast('会话尚未连接', 'warn'); return; }

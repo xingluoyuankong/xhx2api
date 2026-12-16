@@ -149,6 +149,13 @@ type Session struct {
 	frameMu sync.Mutex
 	frame   []byte
 
+	// metaMu 保护真实视口尺寸：默认按 1280×800 声明，驱动启动后以页面
+	// window.innerWidth/innerHeight 覆盖（无头 Chrome 的窗口高度含浏览器边框，
+	// 实际视口比 WindowSize 小 ~140px；不校正的话前端把画面拉伸并反算出偏移的
+	// 鼠标 y 坐标，点不中 40px 高的滑块手柄——线上 2026-12-16 实测偏移 66px）。
+	metaMu sync.Mutex
+	meta   Viewport
+
 	notify   chan struct{}
 	cmds     chan InputCommand
 	acks     chan int64
@@ -303,6 +310,26 @@ func newSessionID() string {
 
 func defaultMeta() Viewport { return Viewport{Width: DefaultWidth, Height: DefaultHeight} }
 
+// metaValue 返回当前视口尺寸（驱动拿到真实值前退回默认值）。
+func (s *Session) metaValue() Viewport {
+	s.metaMu.Lock()
+	defer s.metaMu.Unlock()
+	if s.meta.Width > 0 && s.meta.Height > 0 {
+		return s.meta
+	}
+	return defaultMeta()
+}
+
+// setMeta 记录驱动从页面读到的真实视口尺寸。
+func (s *Session) setMeta(vp Viewport) {
+	if vp.Width <= 0 || vp.Height <= 0 {
+		return
+	}
+	s.metaMu.Lock()
+	s.meta = vp
+	s.metaMu.Unlock()
+}
+
 func (s *Session) alive() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -317,7 +344,7 @@ func (s *Session) info() *SessionInfo {
 	defer s.mu.Unlock()
 	return &SessionInfo{
 		ID: s.id, Kind: s.opt.Kind, Title: s.opt.Title, UID: s.opt.UID,
-		State: s.state, Meta: defaultMeta(),
+		State: s.state, Meta: s.metaValue(),
 		CreatedAt: s.createdAt, ExpiresAt: s.createdAt.Add(s.timeout),
 	}
 }
@@ -349,7 +376,7 @@ func (s *Session) emit(ev map[string]any) {
 }
 
 func (s *Session) seedState(state, msg string) {
-	ev := map[string]any{"type": "state", "state": state, "meta": defaultMeta()}
+	ev := map[string]any{"type": "state", "state": state, "meta": s.metaValue()}
 	if msg != "" {
 		ev["message"] = msg
 	}
@@ -370,7 +397,7 @@ func (s *Session) finish(state, msg string) {
 	s.finished = true
 	s.state = state
 	s.errMsg = msg
-	ev := map[string]any{"type": "state", "state": state, "meta": defaultMeta()}
+	ev := map[string]any{"type": "state", "state": state, "meta": s.metaValue()}
 	if msg != "" {
 		ev["message"] = msg
 	}
@@ -387,7 +414,7 @@ func (s *Session) markLive() {
 		return
 	}
 	s.state = "live"
-	raw, _ := json.Marshal(map[string]any{"type": "state", "state": "live", "meta": defaultMeta()})
+	raw, _ := json.Marshal(map[string]any{"type": "state", "state": "live", "meta": s.metaValue()})
 	s.events = append(s.events, raw)
 	s.mu.Unlock()
 	s.signal()
@@ -406,7 +433,7 @@ func (s *Session) tryAttach() error {
 	s.attached = true
 	s.lastDetach = time.Time{}
 	// 新连接可能错过了之前的 state 事件：补发一条当前状态。
-	ev := map[string]any{"type": "state", "state": s.state, "meta": defaultMeta()}
+	ev := map[string]any{"type": "state", "state": s.state, "meta": s.metaValue()}
 	if s.errMsg != "" {
 		ev["message"] = s.errMsg
 	}

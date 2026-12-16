@@ -1,9 +1,11 @@
 package remotebrowser
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"image/jpeg"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -60,7 +62,7 @@ document.addEventListener('mouseup', () => { window.__down = false; });
 		ClickSelector: "#inp",
 		PollScript: `(() => {
 			const ok = window.__typed === 'ok' && window.__drag >= 350;
-			return {done: ok, error: '', data: ok ? {typed: window.__typed, drag: window.__drag} : null};
+			return {done: ok, error: '', data: ok ? {typed: window.__typed, drag: window.__drag, vw: window.innerWidth, vh: window.innerHeight} : null};
 		})()`,
 		OnDone: func(ctx context.Context, data json.RawMessage) (map[string]any, bool) {
 			gotData.Store(string(data))
@@ -108,6 +110,26 @@ document.addEventListener('mouseup', () => { window.__down = false; });
 	if len(frame) < 2 || frame[0] != 0xff || frame[1] != 0xd8 {
 		t.Fatalf("帧不像 JPEG: len=%d", len(frame))
 	}
+	// 视口/帧/坐标必须同一口径：meta 记录真实 window.innerWidth/innerHeight
+	// （不是 WindowSize 声明的 1280×800——无头 Chrome 的 innerHeight 会小 ~140px，
+	// 面板按 800 反算会偏移 66px 点不中滑块），帧像素尺寸也必须等于 meta。
+	liveInfo := m.Active()
+	if liveInfo == nil {
+		t.Fatal("live 后 Active() 为空")
+	}
+	cfg, derr := jpeg.DecodeConfig(bytes.NewReader(frame))
+	if derr != nil {
+		t.Fatalf("解析帧尺寸失败: %v", derr)
+	}
+	if liveInfo.Meta.Width <= 0 || liveInfo.Meta.Height <= 0 {
+		t.Fatalf("meta 尺寸非法: %+v", liveInfo.Meta)
+	}
+	if cfg.Width != liveInfo.Meta.Width || cfg.Height != liveInfo.Meta.Height {
+		t.Fatalf("帧尺寸 %dx%d 与 meta %dx%d 不一致（前端坐标映射会错位）", cfg.Width, cfg.Height, liveInfo.Meta.Width, liveInfo.Meta.Height)
+	}
+	if liveInfo.Meta.Height >= DefaultHeight {
+		t.Fatalf("meta.Height=%d 应小于默认声明 %d（无头窗口含浏览器边框，真实视口更矮）", liveInfo.Meta.Height, DefaultHeight)
+	}
 	// 输入文字（#inp 已被 ClickSelector 点中聚焦）。
 	sess.cmds <- InputCommand{T: "text", Text: "ok"}
 	// 拖动滑块：按下 → 多步移动 → 松开。
@@ -131,6 +153,17 @@ document.addEventListener('mouseup', () => { window.__down = false; });
 	if !strings.Contains(data, `"typed":"ok"`) || !strings.Contains(data, `"drag":360`) {
 		t.Fatalf("OnDone 数据不对: %s", data)
 	}
+	var pageVP struct {
+		VW int `json:"vw"`
+		VH int `json:"vh"`
+	}
+	if jerr := json.Unmarshal([]byte(data), &pageVP); jerr != nil {
+		t.Fatalf("解析 OnDone 数据: %v", jerr)
+	}
+	if pageVP.VW != liveInfo.Meta.Width || pageVP.VH != liveInfo.Meta.Height {
+		t.Fatalf("页面视口 %dx%d 与 meta %dx%d 不一致", pageVP.VW, pageVP.VH, liveInfo.Meta.Width, liveInfo.Meta.Height)
+	}
+	t.Logf("meta=%dx%d frame=%dx%d", liveInfo.Meta.Width, liveInfo.Meta.Height, cfg.Width, cfg.Height)
 	// 事件队列里应有 result（finish 的 closed 事件可能已被写协程消费不到，这里不强求）。
 	foundResult := false
 	for _, ev := range sess.popEvents() {

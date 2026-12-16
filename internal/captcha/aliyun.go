@@ -212,26 +212,40 @@ func mintOnce(tabCtx context.Context, opt Options) (string, error) {
 	if err := chromedp.Run(tabCtx, chromedp.Evaluate(initJS(opt.SceneID), nil)); err != nil {
 		return "", fmt.Errorf("初始化验证码失败: %w", err)
 	}
-	time.Sleep(600 * time.Millisecond)
+	// 等 SDK 实例就绪（getInstance 回调）再点击：initAliyunCaptcha 内部要异步建
+	// 实例并给 #capbtn 绑 click 监听，固定 sleep 600ms 在慢环境/冷启动时可能早于
+	// 绑定，点击丢失 → 滑块永远不弹（线上 2026-12-16 多次「未弹出滑块」的疑因）。
+	if err := waitFor(tabCtx, `window.__inst === true`, 8*time.Second); err != nil {
+		return "", withPageError(tabCtx, fmt.Errorf("验证码 SDK 未初始化完成: %w", err))
+	}
 
 	// 点击触发按钮：SDK 会先走一次无痕验证并回调 captchaVerifyCallback，
-	// 我们第一次固定返回失败把它逼到滑块。
-	var btn struct {
-		X float64 `json:"x"`
-		Y float64 `json:"y"`
+	// initJS 对「滑块没弹出过」的回调一律回 false，把它逼到滑块。
+	clickBtn := func() error {
+		var btn struct {
+			X float64 `json:"x"`
+			Y float64 `json:"y"`
+		}
+		if err := chromedp.Run(tabCtx, chromedp.Evaluate(`(() => {
+			const r = document.getElementById('capbtn').getBoundingClientRect();
+			return {x: r.x + r.width / 2, y: r.y + r.height / 2};
+		})()`, &btn)); err != nil {
+			return fmt.Errorf("定位验证码按钮失败: %w", err)
+		}
+		if err := mouseClick(tabCtx, btn.X, btn.Y); err != nil {
+			return fmt.Errorf("点击验证码按钮失败: %w", err)
+		}
+		return nil
 	}
-	if err := chromedp.Run(tabCtx, chromedp.Evaluate(`(() => {
-		const r = document.getElementById('capbtn').getBoundingClientRect();
-		return {x: r.x + r.width / 2, y: r.y + r.height / 2};
-	})()`, &btn)); err != nil {
-		return "", fmt.Errorf("定位验证码按钮失败: %w", err)
-	}
-	if err := mouseClick(tabCtx, btn.X, btn.Y); err != nil {
-		return "", fmt.Errorf("点击验证码按钮失败: %w", err)
+	if err := clickBtn(); err != nil {
+		return "", err
 	}
 
-	// 等滑块出现（无痕验证失败后 SDK 会渲染滑块条）。
+	// 等滑块出现（无痕验证失败后 SDK 会渲染滑块条）。点击 3 秒仍无滑块且还没
+	// 收到过回调时再点一次（首次点击丢失的兜底）。
 	var geom SliderGeom
+	clicks := 1
+	lastClick := time.Now()
 	sliderDeadline := time.Now().Add(mintSliderWait)
 	for {
 		g, ok, err := FindSlider(tabCtx)
@@ -241,6 +255,12 @@ func mintOnce(tabCtx context.Context, opt Options) (string, error) {
 		}
 		if time.Now().After(sliderDeadline) {
 			return "", withPageError(tabCtx, errors.New("验证码未弹出滑块（等待超时）"))
+		}
+		if clicks < 2 && time.Since(lastClick) >= 3*time.Second {
+			if cerr := clickBtn(); cerr == nil {
+				clicks++
+				lastClick = time.Now()
+			}
 		}
 		select {
 		case <-tabCtx.Done():
@@ -303,6 +323,7 @@ func setupJS(prefix string) string {
 	return fmt.Sprintf(`(() => {
 		window.__calls = 0; window.__param = ''; window.__done = false;
 		window.__err = ''; window.__sdkReady = false; window.__sdkLoading = false;
+		window.__inst = false; window.__sliderSeen = false;
 		for (const id of ['capbtn', 'cap']) { const el = document.getElementById(id); if (el) el.remove(); }
 		const btn = document.createElement('button');
 		btn.id = 'capbtn'; btn.textContent = 'claim';
@@ -312,6 +333,10 @@ func setupJS(prefix string) string {
 		host.id = 'cap'; host.style.cssText = 'position:fixed;left:220px;top:350px;z-index:2147483647';
 		document.body.appendChild(host);
 		window.AliyunCaptchaConfig = {region: 'cn', prefix: %s};
+		setInterval(() => {
+			const el = document.getElementById('aliyunCaptcha-sliding-slider') || document.querySelector('.aliyunCaptcha-sliding-slider');
+			if (el) { const r = el.getBoundingClientRect(); if (r.width > 0 && r.height > 0) window.__sliderSeen = true; }
+		}, 120);
 		return true;
 	})()`, prefixJSON)
 }
@@ -340,9 +365,10 @@ func initJS(sceneID string) string {
 				getInstance(instance) { window.__inst = !!instance; },
 				captchaVerifyCallback(param) {
 					window.__calls++;
-					// 第一次无痕验证票据上游必拒（1000201 captcha_invalid）；
-					// 这里直接回 false 让 SDK 弹滑块。通过后第二次回调的票据才有效。
-					if (window.__calls === 1) {
+					// 无痕验证票据上游必拒（1000201 captcha_invalid）：只要滑块还没
+					// 出现过（含再次点击触发的新一轮无痕验证），一律回 false 逼出滑块；
+					// 滑块拖过后的回调才是通过的票据。
+					if (!window.__sliderSeen) {
 						return Promise.resolve({captchaResult: false, bizResult: false});
 					}
 					window.__param = param;
