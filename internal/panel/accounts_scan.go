@@ -7,7 +7,8 @@
 //     所以前端要真跑一次控件（见 index.html 的 sms 页），后端只负责加密与转发。
 //  3. 手机号 + 密码登录（免验证码）：走 IAM /auth/login/password/phone；
 //     以及给已有号「设密码」（PUT /account/password/set），让接码号以后
-//     也能用密码重登。密码只透传给上游，不落盘、不写日志。
+//     也能用密码重登。密码会随账号文件（0600）落盘——设密/改密会让旧票
+//     立即失效，密码没存住账号就失联；日志里不写密码。
 package panel
 
 import (
@@ -274,10 +275,61 @@ func (p *Panel) smsLogin(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// normalizeCredentialPhone 把面板输入的区号+手机号归一成账号文件里的存储形态：
+// 大陆号（86）存 11 位数字、境外号存 "+区号+号码"（如 +852…），与历史文件一致。
+func normalizeCredentialPhone(nation, phone string) (storePhone, storeNation string) {
+	n := strings.TrimPrefix(strings.TrimSpace(nation), "+")
+	if n == "" {
+		n = "86"
+	}
+	p := strings.NewReplacer(" ", "", "-", "", "\t", "").Replace(strings.TrimSpace(phone))
+	p = strings.TrimPrefix(p, "+")
+	if n == "86" {
+		if len(p) > 11 && strings.HasPrefix(p, "86") {
+			p = p[2:]
+		}
+		return p, n
+	}
+	if !strings.HasPrefix(p, n) {
+		p = n + p
+	}
+	return "+" + p, n
+}
+
+// credentialLoginParts 把存储形态的手机号拆成密码登录要的 (区号, 本地号)。
+func credentialLoginParts(phone, nation string) (string, string, bool) {
+	p := strings.TrimSpace(phone)
+	if p == "" {
+		return "", "", false
+	}
+	n := strings.TrimPrefix(strings.TrimSpace(nation), "+")
+	if strings.HasPrefix(p, "+") {
+		digits := strings.TrimPrefix(p, "+")
+		if n == "" {
+			// 老文件只有 phone 没有 nation：按已知区号前缀认（目前只有 852）。
+			for _, cc := range []string{"852", "853", "886"} {
+				if strings.HasPrefix(digits, cc) {
+					return cc, digits[len(cc):], true
+				}
+			}
+			return "", "", false
+		}
+		if strings.HasPrefix(digits, n) {
+			return n, digits[len(n):], true
+		}
+		return n, digits, true
+	}
+	if n == "" {
+		n = "86"
+	}
+	return n, p, true
+}
+
 // passwordLogin 用手机号 + 密码登录并入池（免验证码）。
 //
 // 与短信登录的后半段完全共用（confirm / user_info / 绑设备），只是换票不需要
-// 阿里云验证码；已设过密码的号可以完全免接码重登。密码只透传给上游。
+// 阿里云验证码；已设过密码的号可以完全免接码重登。手机号/区号/密码随账号
+// 落盘：IAM 票 30 天后过期、无 refresh_token 的号只能靠它重登。
 func (p *Panel) passwordLogin(w http.ResponseWriter, r *http.Request) {
 	var payload struct {
 		Phone      string `json:"phone"`
@@ -295,6 +347,9 @@ func (p *Panel) passwordLogin(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, passwordStatus(err), err.Error())
 		return
 	}
+	account.Phone, account.Nation = normalizeCredentialPhone(payload.NationCode, payload.Phone)
+	account.Password = payload.Password
+	account.PasswordSetAt = time.Now().Format(time.RFC3339)
 	updated := p.cfg.Pool.AuthByUID(account.UID) != nil
 	if err := p.admitQuiet(account); err != nil {
 		writeErr(w, http.StatusInternalServerError, "入池失败: "+err.Error())
@@ -331,16 +386,41 @@ func (p *Panel) accountSetPassword(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
 	defer cancel()
+	// 先把新密码落盘、再调上游：设密成功后该号**所有旧票立即失效**，若密码
+	// 只留在内存里而上游已经改掉，这个号就永久失联（2026-12-16 实测丢过 1 个）。
+	// 上游拒绝时回滚，不把没生效的密码留在文件里。
+	prevPassword, prevSetAt := a.Password, a.PasswordSetAt
+	now := time.Now().Format(time.RFC3339)
+	a.SetLoginPassword(payload.Password, now)
+	if err := a.SaveAtomic(); err != nil {
+		a.SetLoginPassword(prevPassword, prevSetAt)
+		writeErr(w, http.StatusInternalServerError, "密码落盘失败: "+err.Error())
+		return
+	}
 	if err := p.cfg.Upstream.SetPassword(ctx, a, payload.Password); err != nil {
+		a.SetLoginPassword(prevPassword, prevSetAt)
+		_ = a.SaveAtomic()
 		writeErr(w, passwordStatus(err), err.Error())
 		return
+	}
+	// 旧票已失效：有手机号就立刻用新密码重登换新票，避免下一次选号吃
+	// 401 session_dead。重登失败不算设密失败——密码已在上游生效且已落盘。
+	relogged := false
+	if nation, local, ok := credentialLoginParts(a.Phone, a.Nation); ok {
+		if fresh, lerr := p.cfg.Upstream.LoginWithPassword(ctx, nation, local, payload.Password); lerr == nil {
+			fresh.Phone, fresh.Nation = a.Phone, nation
+			fresh.Password, fresh.PasswordSetAt = payload.Password, now
+			if aerr := p.admitQuiet(fresh); aerr == nil {
+				relogged = true
+			}
+		}
 	}
 	if p.cfg.Logs != nil {
 		p.cfg.Logs.Add("已设置登录密码：" + a.Nickname + "（" + a.UID + "）")
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "relogged": relogged})
 }
 
 // passwordStatus 把密码登录 / 设置密码类错误映射成 HTTP 状态码。

@@ -711,6 +711,18 @@ func mergeExisting(account *auth.Auth, existing *auth.Auth) {
 	if account.DeviceCheckedAt == "" {
 		account.DeviceCheckedAt = snap.DeviceCheckedAt
 	}
+	// 登录凭据同理：新的 Auth 对象（导入/重登/续期）不带手机号与密码，
+	// 不沿用的话一次整份保存就把它们抹掉——账号到期后再也登不回来。
+	if account.Phone == "" {
+		account.Phone = snap.Phone
+	}
+	if account.Nation == "" {
+		account.Nation = snap.Nation
+	}
+	if account.Password == "" {
+		account.Password = snap.Password
+		account.PasswordSetAt = snap.PasswordSetAt
+	}
 }
 
 // claimWelcome 新号入池就领一次性奖励（桌面端登录 + 移动端登录），并立即

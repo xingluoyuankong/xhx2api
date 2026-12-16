@@ -59,6 +59,17 @@ type Data struct {
 	Email        string `json:"email,omitempty"`
 	AccessToken  string `json:"access_token"`
 	RefreshToken string `json:"refresh_token,omitempty"`
+	// Phone / Nation / Password 是手机号+密码重登所需的登录凭据。
+	//
+	// 为什么要持久化密码：设密码/改密码会让旧 access_token 立即失效（实测），
+	// 而密码登录是接码号、无 refresh_token 的号在票过期后**唯一**的续命路径；
+	// 密码只留在内存里、上游却已改掉，账号就直接失联（2026-12-16 实测丢过 1 个号）。
+	// 文件权限 0600，与 access_token 同级保管。Nation 是区号（86/852…），
+	// 大陆号 Phone 存纯数字、境外号存 +区号+号码（与历史文件一致）。
+	Phone         string `json:"phone,omitempty"`
+	Nation        string `json:"nation,omitempty"`
+	Password      string `json:"password,omitempty"`
+	PasswordSetAt string `json:"password_set_at,omitempty"`
 	// ExpiresAt 是 access_token 到期时刻（Unix 毫秒）；0 = 未知。
 	// 未知时不主动刷新，等上游 401 再刷（少打一次没必要的续期请求）。
 	ExpiresAt int64 `json:"expires_at,omitempty"`
@@ -235,6 +246,14 @@ func (a *Auth) SetCredit(credit int64) {
 	defer a.mu.Unlock()
 	a.Credit = credit
 	a.CreditAt = time.Now().Format(time.RFC3339)
+}
+
+// SetLoginPassword 记录登录密码与设置时刻（是否落盘由调用方负责）。
+func (a *Auth) SetLoginPassword(password, setAt string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.Password = password
+	a.PasswordSetAt = setAt
 }
 
 // MarkCheckedIn 记下「今天已确认领到每日积分」（东八区日期）。
@@ -480,6 +499,12 @@ func buildAuth(payload map[string]any) (*Auth, error) {
 		// 上游会把「同一账号不断声明新设备」当成异常。
 		ClientDeviceID: text(payload, "client_device_id"),
 		DeviceBoundAt:  text(payload, "device_bound_at"),
+		// 登录凭据（手机号/区号/密码）必须还原：否则重启加载或任何一次整份
+		// 重写（面板导入/续期落盘）都会把密码抹掉，账号到期后无法密码重登。
+		Phone:         text(payload, "phone"),
+		Nation:        text(payload, "nation"),
+		Password:      text(payload, "password"),
+		PasswordSetAt: text(payload, "password_set_at"),
 	}}
 	if a.ExpiresAt == 0 {
 		a.ExpiresAt = JWTExpiry(access)

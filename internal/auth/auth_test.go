@@ -237,3 +237,41 @@ func TestLoadDirSkipsBrokenFile(t *testing.T) {
 		t.Fatalf("好账号应当仍被加载，got %d", len(auths))
 	}
 }
+
+// TestSaveLoadPreservesLoginPassword 守「密码等登录凭据随账号文件往返」。
+//
+// 设密/改密会让旧 access_token 立即失效，密码是接码号/无 refresh_token 的号
+// 到期后唯一的续命路径；若 Save 把 phone/password 洗掉，账号就永久失联
+// （2026-12-16 实测丢过 1 个号）。
+func TestSaveLoadPreservesLoginPassword(t *testing.T) {
+	dir := t.TempDir()
+	a := &Auth{Data: Data{UID: "8248809", AccessToken: "t",
+		Phone: "+85293765534", Nation: "852", Password: "Str0ng!Passw0rd#X", PasswordSetAt: "2026-12-16T13:02:10+08:00"}}
+	if err := a.Save(dir); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := LoadDir(dir)
+	if err != nil || len(loaded) != 1 {
+		t.Fatalf("LoadDir: %v (%d)", err, len(loaded))
+	}
+	got := loaded[0].Snapshot()
+	if got.Phone != "+85293765534" || got.Nation != "852" || got.Password != "Str0ng!Passw0rd#X" || got.PasswordSetAt == "" {
+		t.Fatalf("登录凭据没保留: %+v", got)
+	}
+
+	// 从外部 JSON（导入/粘贴）解析时同样要认这些字段。
+	parsed, err := Parse([]byte(`{"uid":"8552278","access_token":"eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJwdS0xIn0.sig","phone":"16500658404","nation":"86","password":"Qiuweiming520","password_set_at":"2026-12-16T12:58:31+08:00"}`))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	pd := parsed.Snapshot()
+	if pd.Phone != "16500658404" || pd.Nation != "86" || pd.Password != "Qiuweiming520" {
+		t.Fatalf("Parse 丢了登录凭据: %+v", pd)
+	}
+
+	// SetLoginPassword 带锁写入，Snapshot 能读到。
+	a.SetLoginPassword("N3w!Passw0rd#Y", "2026-12-16T14:00:00+08:00")
+	if s := a.Snapshot(); s.Password != "N3w!Passw0rd#Y" || s.PasswordSetAt != "2026-12-16T14:00:00+08:00" {
+		t.Fatalf("SetLoginPassword 未生效: %+v", s)
+	}
+}

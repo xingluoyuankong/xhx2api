@@ -426,7 +426,9 @@ func (c *Client) LoginWithPassword(ctx context.Context, nationCode, phone, passw
 // SetPassword 用现有 IAM 票给账号首次设置登录密码。
 //
 // 设过密码的号之后可用 LoginWithPassword 免验证码重登（IAM 票 30 天到期也不必
-// 再接码）。密码只加密后发给上游，不落盘、不写日志。
+// 再接码）。注意：设密/改密成功后该号**所有旧票立即失效**，而密码登录是它之后
+// 唯一的续命路径——调用方必须先把密码落盘（auth.SetLoginPassword + SaveAtomic）
+// 再调这里，成功后立刻用新密码重登换票，否则账号会失联。密码不写日志。
 // 上游口径（xiaohuanxiong.com/account 账号页）：
 // PUT /api/iam/v1/account/password/set {password: 密文}，Bearer 票鉴权。
 func (c *Client) SetPassword(ctx context.Context, a *auth.Auth, password string) error {
