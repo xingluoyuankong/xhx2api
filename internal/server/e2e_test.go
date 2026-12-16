@@ -3989,6 +3989,57 @@ func TestMinOutputTokensHotReload(t *testing.T) {
 	}
 }
 
+// TestSmallMaxTokensEmptyStreamNotBlamedOnAccount 守「额度太小导致的空流不算账号失败」。
+//
+// min_output_tokens=-1 严格透传客户端 max_tokens 后，思考型模型收到很小的额度
+// （2026-12-16 线上实测 raccoon-090dd3 mt=16/300）会一帧不吐直接 [DONE]。若不
+// 区分，空流会按 server 失败换号重试 3 个账号、各记一次失败甚至触发熔断——而
+// 问题在客户端把额度设小了。改为回 400 reasoning_exhausted，不换号、不罚号。
+func TestSmallMaxTokensEmptyStreamNotBlamedOnAccount(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		name := "non-stream"
+		if stream {
+			name = "stream"
+		}
+		t.Run(name, func(t *testing.T) {
+			var calls atomic.Int64
+			env := setupEnv(t, func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.WriteHeader(200)
+				fmt.Fprint(w, "data: [DONE]\n\n")
+			}, "1001", "1002", "1003")
+
+			snap := env.handler.cfg.Live.Load()
+			snap.MinOutputTokens = -1 // 面板把下限设成「不抬升」，严格透传客户端值
+			env.handler.cfg.Live.Store(snap)
+
+			resp := env.post(t, "/v1/chat/completions", map[string]any{
+				"model": "raccoon-8c4485", "max_tokens": 16, "stream": stream,
+				"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+			})
+			if resp.StatusCode != 400 {
+				raw, _ := io.ReadAll(resp.Body)
+				t.Fatalf("额度过小导致的空流应回 400 reasoning_exhausted，实际 HTTP %d: %s", resp.StatusCode, raw)
+			}
+			obj := readJSON(t, resp)
+			e, _ := obj["error"].(map[string]any)
+			if e["code"] != "reasoning_exhausted" {
+				t.Fatalf("error.code = %v, want reasoning_exhausted（%v）", e["code"], obj)
+			}
+			if n := calls.Load(); n != 1 {
+				t.Fatalf("额度不足不该换号重试（上游应只收到 1 次），实际 %d", n)
+			}
+			for _, acc := range env.pool.List() {
+				if acc.Fail != 0 || acc.FailCount != 0 || acc.CooldownUntil != 0 || acc.BreakerUntil != 0 {
+					t.Fatalf("额度不足不该记到账号头上: fail=%d fail_count=%d cooldown=%d breaker=%d",
+						acc.Fail, acc.FailCount, acc.CooldownUntil, acc.BreakerUntil)
+				}
+			}
+		})
+	}
+}
+
 // TestClientErrorNotCountedAgainstAccount 守账号口径：client/none 不进账号统计。
 //
 // 否则下游传错一次参数，账号页成功率就掉一截，连着几次还会触发降权

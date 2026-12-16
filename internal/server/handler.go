@@ -966,6 +966,11 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	body = upstream.PrepareBody(body)
+	// 输出额度被客户端压到安全下限以下（server.min_output_tokens 设为负数
+	// 严格透传后才可能出现）：思考型模型会直接吐空流。空流要按「预算不足」
+	// 回 400，不能当账号/上游故障去换号、罚号（2026-12-16 实测：mt=16 的
+	// 请求把 3 个无辜账号各打了一次 server 失败，还触发了熔断）。
+	tinyBudget := smallOutputBudget(payload)
 
 	// The old route probe read the normalized object in sorted key order.
 	outboundStream := false
@@ -1055,7 +1060,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				tstream, tstatus, _, terr := h.cfg.Upstream.TaskStream(r.Context(), a, body, req.TurnTitle)
 				if terr == nil {
 					log.Printf("INFO: [chat] uid=%s model=%s v2 流式失败（%s），已回退 task SSE", a.UID, model, kind)
-					h.serveStream(w, r, tstream, clientModel, model, lease, time.Since(callStart), tr)
+					h.serveStream(w, r, tstream, clientModel, model, lease, time.Since(callStart), tr, tinyBudget)
 					return
 				}
 				log.Printf("WARN: [chat] uid=%s model=%s v2 流式失败（%s），task 兜底也失败(http %d): %v", a.UID, model, kind, tstatus, terr)
@@ -1150,7 +1155,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			h.cfg.Session.Bind(sessionKey, a.UID)
 		}
 		if req.Stream {
-			h.serveStream(w, r, stream, clientModel, model, lease, latency, tr)
+			h.serveStream(w, r, stream, clientModel, model, lease, latency, tr, tinyBudget)
 			return
 		}
 		// 非流式：在循环内聚合，让「空流 / 流内错误」也能换号重试——
@@ -1158,6 +1163,18 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		obj, aerr := upstream.Aggregate(stream, clientModel)
 		_ = stream.Close()
 		if aerr != nil {
+			// 客户端把 max_tokens 压到安全下限以下后，思考型模型会一个帧都不吐
+			// （空流）。这是预算不足不是账号/上游故障：不罚号、不换号，按
+			// reasoning_exhausted 回 400 让客户端调大额度。
+			if tinyBudget && errors.Is(aerr, upstream.ErrEmptyStream) {
+				lease.ReleaseSuccess(time.Since(callStart))
+				lastErr = upstream.ErrReasoningExhausted
+				if tr != nil {
+					tr.errKind, tr.errMsg = "reasoning_exhausted", aerr.Error()
+				}
+				log.Printf("INFO: [chat] uid=%s model=%s max_tokens=%d 低于安全下限导致空流，不罚号", a.UID, model, outboundMaxTokens(payload))
+				break
+			}
 			kind := classifyErr(aerr, 0, aerr.Error())
 			lease.Release(&kind, aerr.Error(), time.Since(callStart))
 			lastErr = aerr
@@ -1261,7 +1278,7 @@ func (h *Handler) pickForRequest(ctx context.Context, sessionKey string, exclude
 // 客户端收到两段错乱的内容。所以流内错误统一在流里注入 error 帧 + [DONE] 收尾。
 // 首帧错误（HTTP 200 + {"error":…}）已经在 ChatStream 里被 peek 拦下，不会走到这里。
 func (h *Handler) serveStream(w http.ResponseWriter, r *http.Request, stream io.ReadCloser,
-	clientModel, upstreamModel string, lease *pool.Lease, upstreamLatency time.Duration, tr *requestTrace) {
+	clientModel, upstreamModel string, lease *pool.Lease, upstreamLatency time.Duration, tr *requestTrace, tinyBudget bool) {
 	started := time.Now()
 	defer stream.Close()
 	if tr != nil {
@@ -1276,6 +1293,19 @@ func (h *Handler) serveStream(w http.ResponseWriter, r *http.Request, stream io.
 	}
 	usageMap, err := upstream.StreamWithError(obs, stream, onErr, clientModel)
 	if err != nil {
+		// 同非流式：额度低于安全下限导致的空流是预算不足，不罚号、不换号，
+		// 回 400 reasoning_exhausted 让客户端调大 max_tokens。
+		if tinyBudget && errors.Is(err, upstream.ErrEmptyStream) {
+			lease.ReleaseSuccess(time.Since(started))
+			if tr != nil {
+				tr.errKind, tr.errMsg = "reasoning_exhausted", err.Error()
+			}
+			if !obs.wrote {
+				status, code, msg := errorResponse(upstream.ErrReasoningExhausted, "client", h.cfg.Pool.Counts())
+				writeOpenAIError(w, status, code, msg)
+			}
+			return
+		}
 		kind := classifyErr(err, 0, err.Error())
 		lease.Release(&kind, err.Error(), time.Since(started))
 		if tr != nil {

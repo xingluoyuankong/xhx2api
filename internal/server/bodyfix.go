@@ -320,6 +320,37 @@ func applyDefaultThinkingLevel(body []byte, maxLevel string) []byte {
 	return raw
 }
 
+// outboundMaxTokens 取修正后出站体里的输出额度（三种字段名取最小正数，0 = 未设置）。
+//
+// 给「空流是不是客户端额度太小造成的」当判据：server.min_output_tokens 设为负数
+// 严格透传后，思考型模型遇到很小的额度会直接吐空流（2026-12-16 线上实测：
+// raccoon-090dd3 mt=16/300 零帧返回）。
+func outboundMaxTokens(payload map[string]json.RawMessage) int {
+	min := 0
+	for _, key := range []string{"max_tokens", "max_completion_tokens", "max_output_tokens"} {
+		raw := payload[key]
+		if len(raw) == 0 || (raw[0] != '-' && (raw[0] < '0' || raw[0] > '9')) {
+			continue
+		}
+		var n float64
+		if json.Unmarshal(raw, &n) != nil || n <= 0 {
+			continue
+		}
+		v := int(n)
+		if min == 0 || v < min {
+			min = v
+		}
+	}
+	return min
+}
+
+// smallOutputBudget 报告出站额度是否低于默认安全下限（2048）。
+// 低于它时空流按「预算不足」处理，不当作账号/上游故障去换号、罚号。
+func smallOutputBudget(payload map[string]json.RawMessage) bool {
+	mt := outboundMaxTokens(payload)
+	return mt > 0 && mt < defaultMinOutputTokens
+}
+
 // prepareChatBody 在同一份 RawMessage 映射上完成出站修正，保留大型字段的原始字节。
 func prepareChatBody(body []byte, payload map[string]json.RawMessage, changed bool, model string, minTokens int, thinkingMax string, opts prompt.Options) ([]byte, error) {
 	var originalModel string
