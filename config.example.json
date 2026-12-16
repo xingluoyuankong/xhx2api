@@ -95,8 +95,7 @@
     "request_client_info": true
   },
   "server": {
-    "read_timeout": "300s",
-    "min_output_tokens": 2048
+    "read_timeout": "300s"
   },
   "panel": {
     "title": "小浣熊网关"

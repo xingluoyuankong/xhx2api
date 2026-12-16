@@ -164,6 +164,27 @@ func TestAggregateEmptyStream(t *testing.T) {
 	}
 }
 
+// TestAggregateFinishOnlyResponseIsValid 守 max_tokens=1 这类「思考吃光额度」
+// 的合法响应：上游回空正文 + finish_reason=length + usage（completion_tokens=1），
+// 没有 content/reasoning 增量，但它是完整响应，不是空流错误。
+func TestAggregateFinishOnlyResponseIsValid(t *testing.T) {
+	stream := `data: {"id":"c1","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{"content":""},"finish_reason":"length"}]}` + "\n\n" +
+		`data: {"id":"c1","object":"chat.completion.chunk","created":1,"model":"m","choices":[],"usage":{"prompt_tokens":12,"completion_tokens":1,"total_tokens":13,"completion_tokens_details":{"reasoning_tokens":1}}}` + "\n\n" +
+		"data: [DONE]\n\n"
+	obj, err := Aggregate(strings.NewReader(stream), "m")
+	if err != nil {
+		t.Fatalf("带 finish_reason 的空正文响应不该报错: %v", err)
+	}
+	choice := obj["choices"].([]any)[0].(map[string]any)
+	if choice["finish_reason"] != "length" {
+		t.Fatalf("finish_reason = %v", choice["finish_reason"])
+	}
+	usage := obj["usage"].(map[string]any)
+	if usage["completion_tokens"].(float64) != 1 {
+		t.Fatalf("usage = %v", usage)
+	}
+}
+
 func TestParseCatalog(t *testing.T) {
 	body := []byte(`{"code":0,"data":{"categories":[
 	  {"type":"对话","models":[

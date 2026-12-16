@@ -31,10 +31,10 @@ type ModelInfo struct {
 	MaxOutput     int64  `json:"max_output_tokens"`
 	Reasoning     bool   `json:"reasoning"`
 	VL            bool   `json:"vision"`
-	// ThinkingSupported / ThinkingMaxLevel 来自上游目录 params.raccoon_thinking：
-	// 客户端没带 raccoon_thinking_level 时，网关按它补「最高档」默认值
-	// （最高档 value 通常是 level_5=Max）。目录没声明 supported 的模型绝不注入
-	// 该字段——上游对未知字段的校验各模型宽严不一（raccoon-* 严格），宁可不动。
+	// ThinkingSupported / ThinkingMaxLevel 来自上游目录 params.raccoon_thinking
+	//（能力声明；最高档 value 通常是 level_5=Max）。2026-12-16 起网关不再默认
+	// 注入 raccoon_thinking_level（对齐官网调用方式：官网客户端默认不传，交给
+	// 上游按目录 default_level 决定）；字段保留供目录/面板与后续按需使用。
 	ThinkingSupported bool   `json:"thinking_supported,omitempty"`
 	ThinkingMaxLevel  string `json:"thinking_max_level,omitempty"`
 	Credits           string `json:"credits,omitempty"`
@@ -404,9 +404,8 @@ func tagMatch(tags []string, wanted ...string) bool {
 //
 // 上游每个模型都带这个对象（managed/supported/display_levels/default_level）：
 // 档位值是 level_1…level_5，最高档 label=Max；default_level 有 off 也有 level_1。
-// 网关只用它做一件事：客户端没带思考档位时默认补最高档（见 server.bodyfix
-// 的 applyDefaultThinkingLevel）。supported=false 的模型返回「不支持」，
-// 调用方就不会往请求体里塞这个字段。
+// 网关在请求体里不注入默认档位（客户端显式传才转发），这里只解析目录声明的
+// 能力与最高档，供目录缓存/展示使用。supported=false 的模型返回「不支持」。
 func thinkingSpec(params map[string]any) (supported bool, maxLevel string) {
 	spec, _ := params["raccoon_thinking"].(map[string]any)
 	if spec == nil {

@@ -24,37 +24,13 @@ import (
 // 重试，也才能让「上游契约质量」在面板上可量化。
 var ErrStreamInterrupted = errors.New("上游流缺少 finish_reason（截断）")
 
-// ErrReasoningExhausted 表示输出额度被思考吃光：finish_reason=length、
-// 正文为空、但思考内容非空。
+// ErrReasoningExhausted 表示上游连一帧都没吐（空流）且客户端把输出额度
+// 压得很小：根因是预算被思考吃光，不是账号故障。
 //
-// 实测 sn-sensenova-6-8-flash 对同一句「只回复两个字」的思考量在 90-4000+ token
-// 之间波动，把 max_tokens 抬到 1024 仍会偶尔撞上。这时上游不报错，只回一个
-// 空正文 + length——客户端看到的是「模型坏了」，实际是预算不够。
+// 只用于「上游没有任何响应帧」的场景，不把正常的 finish_reason=length
+// 空正文响应当成错误：max_tokens=1 时上游直接回 finish_reason=length +
+// completion_tokens=1，这是合法响应，网关必须原样交给客户端。
 var ErrReasoningExhausted = errors.New("思考耗尽输出额度，正文为空")
-
-// ReasoningExhausted 判断一次非流式聚结果是否属于「思考吃光额度」。
-func ReasoningExhausted(obj map[string]any) bool {
-	choices, _ := obj["choices"].([]any)
-	if len(choices) == 0 {
-		return false
-	}
-	choice, _ := choices[0].(map[string]any)
-	if choice == nil {
-		return false
-	}
-	if finish, _ := choice["finish_reason"].(string); finish != "length" {
-		return false
-	}
-	msg, _ := choice["message"].(map[string]any)
-	if msg == nil {
-		return false
-	}
-	if c, _ := msg["content"].(string); strings.TrimSpace(c) != "" {
-		return false
-	}
-	r, _ := msg["reasoning_content"].(string)
-	return strings.TrimSpace(r) != ""
-}
 
 // StreamError 是流内业务错误（HTTP 200 但帧里是 error）。
 type StreamError struct {
@@ -454,7 +430,9 @@ func Aggregate(r io.Reader, model string) (map[string]any, error) {
 			return nil, true, (&StreamError{KindValue: event.Class, Status: event.Status, Msg: event.Raw,
 				RetryAfterSecs: event.RetryAfterSecs, ServiceUnavailable: event.ServiceUnavailable}).AsError()
 		case sseDone:
-			if !acc.sawAny {
+			// 有 finish_reason 就是完整响应：max_tokens=1 这类预算耗尽会回
+			// 空正文 + finish_reason=length + usage，不能当成空流报错。
+			if !acc.sawAny && acc.finish == "" {
 				return nil, true, ErrEmptyStream
 			}
 			out, ferr := acc.final()
@@ -483,7 +461,7 @@ func Aggregate(r io.Reader, model string) (map[string]any, error) {
 					return out, nil
 				}
 			}
-			if !acc.sawAny {
+			if !acc.sawAny && acc.finish == "" {
 				return nil, ErrEmptyStream
 			}
 			return acc.final()
@@ -730,13 +708,8 @@ func finishStream(acc *accumulator, send func(map[string]any, string) error, don
 	if len(acc.tools) > 0 {
 		finish = "tool_calls"
 	}
-	// 思考吃光额度：正文一个字都没有，只发了思考。这时代码层面没有 error，
-	// 客户端会收到一个「空的正常回复」。补一帧 error 说清楚，比静默空响好。
-	if finish == "length" && acc.content.Len() == 0 && acc.reasoning.Len() > 0 && len(acc.tools) == 0 {
-		fail("reasoning_exhausted", "invalid_request_error",
-			"思考耗尽输出额度：模型把 max_tokens 全用于思考，正文为空。请提高 max_tokens 后重试")
-		return acc.usage, ErrReasoningExhausted
-	}
+	// 思考吃光额度（finish=length、正文空）按上游原样收尾：不再伪造
+	// reasoning_exhausted 错误帧。客户端和官网直连看到的是同一种响应。
 	if err := send(map[string]any{}, finish); err != nil {
 		return nil, err
 	}

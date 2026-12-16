@@ -10,120 +10,6 @@ import (
 	"github.com/rsfree/xhx2api/internal/prompt"
 )
 
-// TestLiftMaxTokens 覆盖真号实测出来的那组边界（2026-10-26，sn-sensenova-6-8-flash）：
-// max_tokens=512 时思考吃满预算、正文回空，768 起才稳定出正文。
-func TestLiftMaxTokens(t *testing.T) {
-	cases := []struct {
-		name string
-		in   string
-		want float64 // 期望的字段值；0 = 字段不该出现
-	}{
-		{"16 抬到下限", `{"max_tokens":16}`, 1024},
-		{"512 也抬（实测仍不够）", `{"max_tokens":512}`, 1024},
-		{"768 也抬（宁稳勿省）", `{"max_tokens":768}`, 1024},
-		{"给够了不动", `{"max_tokens":4096}`, 4096},
-		{"等于下限不动", `{"max_tokens":1024}`, 1024},
-		{"没给就不发明", `{}`, 0},
-		// 0/负数不是合法额度：上游一律 400（客户端常拿 -1 当「不限」），
-		// 统一抬到下限，别把错甩回客户端。
-		{"0 抬到下限", `{"max_tokens":0}`, 1024},
-		{"负数抬到下限", `{"max_tokens":-1}`, 1024},
-		{"responses 字段名也认", `{"max_output_tokens":16}`, 1024},
-		{"chat 的 max_completion_tokens 也认", `{"max_completion_tokens":16}`, 1024},
-		{"字符串不认（不是数字就不动）", `{"max_tokens":"16"}`, 0},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			out := liftMaxTokens([]byte(tc.in), 1024)
-			var got map[string]any
-			if err := json.Unmarshal(out, &got); err != nil {
-				t.Fatalf("输出不是 JSON: %v", err)
-			}
-			var v float64
-			for _, k := range []string{"max_tokens", "max_completion_tokens", "max_output_tokens"} {
-				if f, ok := got[k].(float64); ok {
-					v = f
-				}
-			}
-			if v != tc.want {
-				t.Fatalf("出站额度 = %v, want %v（输出 %s）", v, tc.want, out)
-			}
-			// 其他字段必须原样保留（不能因为抬额度把 messages 弄丢）。
-			if tc.in == `{"max_tokens":16}` {
-				if _, hasModel := got["model"]; hasModel {
-					t.Fatal("不该凭空加字段")
-				}
-			}
-		})
-	}
-}
-
-func TestLiftMaxTokensDisabled(t *testing.T) {
-	in := `{"max_tokens":16}`
-	if out := liftMaxTokens([]byte(in), 0); string(out) != in {
-		t.Fatalf("floor=0 应当原样返回，got %s", out)
-	}
-}
-
-func TestLiftMaxTokensKeepsInvalidBody(t *testing.T) {
-	in := "not json"
-	if out := liftMaxTokens([]byte(in), 1024); string(out) != in {
-		t.Fatalf("非法 JSON 被改动了: %s", out)
-	}
-}
-
-func TestLiftMaxTokensPreservesOtherFields(t *testing.T) {
-	in := `{"model":"m","max_tokens":16,"messages":[{"role":"user","content":"你好"}],"stream":true}`
-	out := liftMaxTokens([]byte(in), 1024)
-	var got map[string]any
-	if err := json.Unmarshal(out, &got); err != nil {
-		t.Fatal(err)
-	}
-	if got["model"] != "m" || got["stream"] != true {
-		t.Fatalf("其他字段被改坏: %s", out)
-	}
-	msgs, ok := got["messages"].([]any)
-	if !ok || len(msgs) != 1 {
-		t.Fatalf("messages 丢了: %s", out)
-	}
-	if got["max_tokens"].(float64) != 1024 {
-		t.Fatalf("max_tokens 没抬: %v", got["max_tokens"])
-	}
-}
-
-// TestRaiseMaxTokensOnlyRaises 守卫「加额只抬不降」。
-//
-// 重试用例里最容易写错的就是「无条件把 max_tokens 设成 8192」——
-// 客户端本来要 32768，被降成 8192 会直接截断回答。
-func TestRaiseMaxTokensOnlyRaises(t *testing.T) {
-	cases := []struct {
-		name string
-		in   string
-		want string // 期望 max_tokens 的值
-	}{
-		{"小额度抬到 8192", `{"max_tokens":1024}`, "8192"},
-		{"已更大则不动", `{"max_tokens":32768}`, "32768"},
-		{"没给字段就补上", `{"messages":[]}`, "8192"},
-		{"max_output_tokens 也认", `{"max_output_tokens":512}`, "8192"},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			out := raiseMaxTokens([]byte(tc.in), 8192)
-			var obj map[string]any
-			if err := json.Unmarshal(out, &obj); err != nil {
-				t.Fatalf("输出不是 JSON: %s", out)
-			}
-			got := obj["max_tokens"]
-			if got == nil {
-				got = obj["max_output_tokens"]
-			}
-			if fmt.Sprint(got) != tc.want {
-				t.Fatalf("%s → max_tokens=%v，期望 %s", tc.in, got, tc.want)
-			}
-		})
-	}
-}
-
 // TestStripTemperature 守「temperature 一律不外发」。
 //
 // 上游对 sn-kimi-k3 只接受 temperature=1，客户端带 0.7 直接 400；网关不做
@@ -191,10 +77,10 @@ func TestMaxTokensRangeFromError(t *testing.T) {
 	}
 }
 
-// TestClampMaxTokens 守「两端都收、区间内不动」。
+// TestClampMaxTokens 守「两端都收、区间内不动，且不放大」。
 //
-// 负数/0 是客户端当「不限」用的写法，只收上界的话它们会照样 400；收到下限
-// 时补到 defaultMinOutputTokens（给 1 个 token 等于空正文）。
+// 负数/0 是非法额度：按报错区间收到下限（lo=1），不再补到 2048；任何情况
+// 都不发明比客户端要求更大的额度。
 func TestClampMaxTokens(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -204,8 +90,8 @@ func TestClampMaxTokens(t *testing.T) {
 		changed bool
 	}{
 		{"超上限收到上限", `{"max_tokens":200000}`, 1, 131072, "131072", true},
-		{"负数补到下限", `{"max_tokens":-1}`, 1, 131072, "2048", true},
-		{"0 也补到下限", `{"max_tokens":0}`, 1, 131072, "2048", true},
+		{"负数收到下限", `{"max_tokens":-1}`, 1, 131072, "1", true},
+		{"0 也收到下限", `{"max_tokens":0}`, 1, 131072, "1", true},
 		{"等于上限不动", `{"max_tokens":131072}`, 1, 131072, "131072", false},
 		{"区间内不动", `{"max_tokens":4096}`, 1, 131072, "4096", false},
 		{"没字段不动", `{"messages":[]}`, 1, 131072, "0", false},
@@ -235,63 +121,19 @@ func TestClampMaxTokens(t *testing.T) {
 	}
 }
 
-// TestApplyDefaultThinkingLevel 守「默认思考最高档」的注入规则：
-// 没带档位才补最高档；客户端显式带 off/低档要尊重（保留关思考的出口）；
-// 目录没声明支持（maxLevel 为空）不碰字段。
-func TestApplyDefaultThinkingLevel(t *testing.T) {
-	cases := []struct {
-		name     string
-		in       string
-		maxLevel string
-		want     any // nil = 字段不该出现
-	}{
-		{"没带字段补最高档", `{"model":"m","messages":[]}`, "level_5", "level_5"},
-		{"显式 off 尊重客户端", `{"raccoon_thinking_level":"off"}`, "level_5", "off"},
-		{"显式低档尊重客户端", `{"raccoon_thinking_level":"level_1"}`, "level_5", "level_1"},
-		{"空串按未指定处理", `{"raccoon_thinking_level":""}`, "level_5", "level_5"},
-		{"模型不支持时不动", `{"model":"m"}`, "", nil},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			out := applyDefaultThinkingLevel([]byte(tc.in), tc.maxLevel)
-			var got map[string]any
-			if err := json.Unmarshal(out, &got); err != nil {
-				t.Fatalf("输出不是 JSON: %v", err)
-			}
-			v, has := got["raccoon_thinking_level"]
-			if tc.want == nil {
-				if has {
-					t.Fatalf("不该注入 raccoon_thinking_level: %s", out)
-				}
-				return
-			}
-			if !has || v != tc.want {
-				t.Fatalf("raccoon_thinking_level = %v (has=%v), want %v", v, has, tc.want)
-			}
-		})
-	}
-}
-
-func TestApplyDefaultThinkingLevelKeepsInvalidBody(t *testing.T) {
-	in := "not json"
-	if out := applyDefaultThinkingLevel([]byte(in), "level_5"); string(out) != in {
-		t.Fatalf("非法 JSON 被改动了: %s", out)
-	}
-}
-
 func TestPrepareChatBodyMatchesSequentialTransforms(t *testing.T) {
 	messages := `[{"role":"system","content":"old"},{"role":"user","content":"` + strings.Repeat("long context ", 8192) + `"}]`
 	for _, tc := range []struct {
-		name, body, model, thinking string
-		opts                        prompt.Options
-		unchanged                   bool
+		name, body, model string
+		opts              prompt.Options
+		unchanged         bool
 	}{
-		{"all fixes", `{"model":"alias","title":"bill","temperature":0.7,"max_tokens":-1,"max_completion_tokens":0,"max_output_tokens":16,"raccoon_thinking_level":"  ","messages":` + messages + `}`, "upstream", "level_5", prompt.Options{}, false},
-		{"non-numbers", " { \"model\" : \"m\", \"max_tokens\": null, \"max_completion_tokens\": \"16\", \"max_output_tokens\": false, \"raccoon_thinking_level\": \"off\" }\n", "m", "level_5", prompt.Options{}, true},
-		{"custom prompt", `{"model":"alias","messages":` + messages + `,"tools":[{"type":"function"}]}`, "m", "", prompt.Options{Mode: " CUSTOM ", Text: "replacement"}, false},
-		{"custom removes system", `{"model":"m","messages":[{"role":"system","content":"old"}]}`, "m", "", prompt.Options{Mode: "custom"}, false},
-		{"custom leaves null messages", `{"model":"m","messages":null,"input":"fallback"}`, "m", "", prompt.Options{Mode: "custom", Text: "replacement"}, true},
-		{"duplicate fields", `{"model":"m","stream":true,"stream":null,"raccoon_thinking_level":"level_1"}`, "m", "level_5", prompt.Options{}, false},
+		{"all fixes", `{"model":"alias","title":"bill","temperature":0.7,"max_tokens":16,"max_completion_tokens":0,"max_output_tokens":8,"raccoon_thinking_level":"  ","messages":` + messages + `}`, "upstream", prompt.Options{}, false},
+		{"non-numbers", " { \"model\" : \"m\", \"max_tokens\": null, \"max_completion_tokens\": \"16\", \"max_output_tokens\": false, \"raccoon_thinking_level\": \"off\" }\n", "m", prompt.Options{}, true},
+		{"custom prompt", `{"model":"alias","messages":` + messages + `,"tools":[{"type":"function"}]}`, "m", prompt.Options{Mode: " CUSTOM ", Text: "replacement"}, false},
+		{"custom removes system", `{"model":"m","messages":[{"role":"system","content":"old"}]}`, "m", prompt.Options{Mode: "custom"}, false},
+		{"custom leaves null messages", `{"model":"m","messages":null,"input":"fallback"}`, "m", prompt.Options{Mode: "custom", Text: "replacement"}, true},
+		{"duplicate fields", `{"model":"m","stream":true,"stream":null,"raccoon_thinking_level":"level_1"}`, "m", prompt.Options{}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			body := []byte(tc.body)
@@ -299,7 +141,7 @@ func TestPrepareChatBodyMatchesSequentialTransforms(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			got, err := prepareChatBody(body, payload, repeated, tc.model, 1024, tc.thinking, tc.opts)
+			got, err := prepareChatBody(body, payload, repeated, tc.model, tc.opts)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -308,10 +150,16 @@ func TestPrepareChatBodyMatchesSequentialTransforms(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			want = applyDefaultThinkingLevel(liftMaxTokens(stripTemperature(stripTurnTitle(want)), 1024), tc.thinking)
+			want = stripTemperature(stripTurnTitle(want))
 			var gotJSON, wantJSON any
 			if json.Unmarshal(got, &gotJSON) != nil || json.Unmarshal(want, &wantJSON) != nil || !reflect.DeepEqual(gotJSON, wantJSON) {
 				t.Fatal("combined body differs from sequential transforms")
+			}
+			// max_tokens 必须原样保留：不抬下限、不改写。
+			for _, key := range []string{"max_tokens", "max_completion_tokens", "max_output_tokens"} {
+				if string(payload[key]) != string(wantMapValue(want, key)) {
+					t.Fatalf("%s 被改写: got %s want %s", key, payload[key], wantMapValue(want, key))
+				}
 			}
 			if tc.unchanged && string(got) != tc.body {
 				t.Fatal("unchanged body was rewritten")
@@ -321,6 +169,13 @@ func TestPrepareChatBodyMatchesSequentialTransforms(t *testing.T) {
 			}
 		})
 	}
+}
+
+// wantMapValue 取 JSON 对象里某个字段的原始字节（用于断言 max_tokens 未变）。
+func wantMapValue(raw []byte, key string) json.RawMessage {
+	var obj map[string]json.RawMessage
+	_ = json.Unmarshal(raw, &obj)
+	return obj[key]
 }
 
 func TestDecodeChatBodyMatchesProbe(t *testing.T) {
@@ -343,7 +198,7 @@ func TestPrepareChatBodyPreservesLargeInteger(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, err := prepareChatBody(body, payload, repeated, "m", 1024, "level_5", prompt.Options{})
+	got, err := prepareChatBody(body, payload, repeated, "m", prompt.Options{})
 	if err != nil || !strings.Contains(string(got), "9007199254740993") {
 		t.Fatalf("large integer lost: %s, %v", got, err)
 	}

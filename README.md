@@ -317,10 +317,11 @@ wire_api = "responses"
 | `models.hidden` | `[]` | 黑名单：不列出 + 点名拒绝 |
 | `models.include_upstream_hidden` | `true` | `/v1/models` 也列出上游 `visible=false` 的模型。关掉则只列它官网展示的（需重启） |
 | `models.redirect` | `{}` | 模型重定向（请求名 → 上游 id），如 `deepseek-flash → sn-deepseek-v4-1-flash-1017`：上游 id 带 `sn-` 非标准前缀时，客户端用干净名字调用；重定向名会出现在 `/v1/models`。热改生效 |
-| `server.min_output_tokens` | `2048` | 出站 `max_tokens` 下限。思考 token 算在额度里，客户端给 16/512 时正文会回空。**负数 = 关闭抬升**（0 会被当默认值 2048） |
 | `import.client_dirs` | `[]` | 额外扫描的客户端凭证路径（文件或目录）。默认按平台查标准位置；服务器部署留空即可 |
 | `login.callback_base` | 空 = 自动推导 | 浏览器授权完成后的回跳地址。本机留空（自动 `http://127.0.0.1:<端口>`）；线上填 `https://xhx2api.1task.cn` |
 | `logging.request_*` | 归档 7 天 / 100MiB | 请求元数据 JSONL（不含正文） |
+
+旧配置里的 `server.min_output_tokens` 已废弃：启动时忽略并在保存时抹掉。`max_tokens` 对齐官网调用方式——原样透传，不抬下限、不自动加额，输出 token 与请求额度对得上。
 
 环境变量覆盖：`XHX_API_KEY`、`XHX_LISTEN`、`XHX_AUTH_DIR`、`XHX_STATE_FILE`、
 `XHX_DEFAULT_MODEL`、`XHX_UPSTREAM_*`、`XHX_MODELS_HIDDEN`（逗号分隔）。
@@ -475,8 +476,9 @@ wire_api = "responses"
 - **`sn-*` 全是思考型**：一句「收到」也要烧 21-224 个思考 token，`max_tokens` 小会
   直接回空；`raccoon-*` 不思考，16 token 就结束。
 - **思考量波动极大**：同一个 `sn-sensenova-6-8-flash`、同一句话，实测思考长度从
-  90 token 到 4000+ 字都可能。所以网关的下限只是「降低概率」，真正的兜底是
-  **检测到空正文就自动加额重试一次**（见下）。
+  90 token 到 4000+ 字都可能。网关**不改写也不放大** `max_tokens`（对齐官网调用
+  方式）：额度小到被思考吃光时，上游返回空正文 + `finish_reason=length`，网关原样
+  返回，由客户端自行提高 `max_tokens`。
 - **首字最快的是 `sn-glm-5-3`（5.6s）**，最慢的是 `raccoon-19b265`（26.7s）。
   编码代理这种「先等首字」的场景，`sn-glm-5-3` 体验最好，代价是 0.75 倍率 + 思考开销。
 
@@ -784,15 +786,15 @@ go run ./cmd/livecheck -base ... -key ... -all-models
   本机/内网反代写入的头（`X-Real-IP` 优先，其次 `X-Forwarded-For` 末段；头值须为合法 IP），
   直连对端用 TCP 地址——客户端自填的 `X-Forwarded-For` 第一段不可信。
 - **归档不含正文**：请求体里有用户的代码与对话，落盘等于把隐私写进运维目录。
-- **`max_tokens` 有下限（2048）+ 空正文自动加额**：上游把思考 token 算进输出额度。
-  真号实测 `sn-sensenova-6-8-flash`：`max_tokens=16/512` 时思考吃满、正文空且
-  `finish_reason=length`；768 起通常能出正文，但**同一句话的思考量能到 4000+ 字**，
-  1024 仍会偶尔被吃光。所以两层防护：
-  1. 出站下限抬到 2048（额度是上限不是花费，抬了不多扣）；
-  2. 非流式检测到「正文空 + finish=length + 有思考」时，**自动把额度加到 8192 重试一次**；
-     流式没法重试（思考帧已经发出去），在收尾补一帧顶层
-     `{"error":{"message,type,param,code}}`（`code=reasoning_exhausted`），
-     让客户端看到原因而不是一条空消息。
+- **`max_tokens` 原样透传、不放大（对齐官网调用方式）**：上游把思考 token 算进
+  输出额度，额度很小（如 `max_tokens=1`）时上游会回 200 + 空正文 +
+  `finish_reason=length` + `usage.completion_tokens=1`。网关原样返回这个响应
+  （`completion_tokens` 与请求的 `max_tokens` 对得上）：不抬下限、不自动加额到
+  8192 重试、不伪造 `reasoning_exhausted` 错误帧/错误响应，也不注入
+  `raccoon_thinking_level`（官网客户端默认不传，交给上游按模型目录的
+  `default_level` 决定）。只有上游一帧都不吐（连 `finish_reason` 都没有）且
+  额度 < 2048 时，才按 `reasoning_exhausted` 回 400——不罚号、不换号。
+  旧配置 `server.min_output_tokens` 已废弃（启动忽略、保存抹掉）。
 - **错误体不带上游原文**：上游 4xx/5xx 的 message 可能含账号、内部域名、请求 ID，
   公开响应只给固定文案 + 标准 `code`；原文写进网关日志与面板「请求」明细的
   error 字段，排障照旧。上游账号登录态失效对外是 **503**（`account_session_expired`），
@@ -817,12 +819,11 @@ go run ./cmd/livecheck -base ... -key ... -all-models
   `` `frequency_penalty` only 0 is allowed … `` 等）。网关按 400 文案把对应字段改成
   允许值（或对 `is not supported` 删字段）后重试，不换号不罚号；只处理这三个白名单
   参数，修正重试不占用换号次数上限。
-- **`max_tokens` 非法值两端都修**：客户端常拿 `-1` 表示「不限」，上游直接 400
-  （文案有英文 `Range of max_tokens should be [1, 131072]`、中文
-  `max_tokens参数非法：限制数值范围[1,131072]`、以及不带区间的
-  `The request parameter max_tokens is invalid or missing` 三种）。所以负数/0 在
-  出站前就抬到下限（2048）；超出报文区间时，按报文里的 `[lo, hi]` 收一次、**同号
-  重试**，不换号也不罚号。
+- **`max_tokens` 非法值只收进上游报文的合法区间，不放大**：上游 400 会给出
+  `[lo, hi]`（如 `Range of max_tokens should be [1, 131072]` /
+  `max_tokens参数非法：限制数值范围[1,131072]`）。超出上限收到 `hi`；负数/0 收到
+  `lo`（通常是 1，不再抬到 2048）。按报文里的 `[lo, hi]` 收一次、**同号重试**，
+  不换号也不罚号；正常范围内的值原样透传。
 
 ---
 

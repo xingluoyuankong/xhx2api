@@ -385,8 +385,8 @@ func (c *checker) checkChatNonStream() result {
 	reasoning := payload.Choices[0].Message.ReasoningContent
 	if strings.TrimSpace(content) == "" {
 		if strings.TrimSpace(reasoning) != "" {
-			// 思考型模型把 max_tokens 全烧在 reasoning 上。网关有 1024 的下限，
-			// 走到这里说明下限没生效或问题确实很复杂。
+			// 思考型模型把 max_tokens 全烧在 reasoning 上（网关原样透传
+			// max_tokens，不抬下限）。
 			return result{"对话（非流式）", false,
 				fmt.Sprintf("正文为空、思考 %d 字（finish=%s）—— max_tokens 被思考吃光",
 					len([]rune(reasoning)), payload.Choices[0].FinishReason), dur, false}

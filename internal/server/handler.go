@@ -131,10 +131,6 @@ type Config struct {
 	//
 	// 未导出 = 配置与外部包都触达不到；生产永远 nil，走 images_fetch.go 的守卫。
 	imageFetchTransport http.RoundTripper
-	// MinOutputTokens 是启动时的出站 max_tokens 下限（0 = 不抬升；默认 2048）。
-	// 思考 token 算在 max_tokens 里，客户端给 16/512 会被思考吃光、正文回空。
-	// 运行期以 livecfg.Snapshot.MinOutputTokens 为准（面板保存即热生效）。
-	MinOutputTokens int
 }
 
 // Handler 是网关主 handler。
@@ -155,12 +151,6 @@ func NewHandler(cfg Config) *Handler {
 	}
 	if cfg.MaxBodyBytes <= 0 {
 		cfg.MaxBodyBytes = 32 << 20
-	}
-	// 负数 = 显式关闭；0/未设 = 用默认下限。
-	if cfg.MinOutputTokens == 0 {
-		cfg.MinOutputTokens = defaultMinOutputTokens
-	} else if cfg.MinOutputTokens < 0 {
-		cfg.MinOutputTokens = 0
 	}
 	if cfg.DefaultModel == "" {
 		cfg.DefaultModel = upstream.DefaultModel
@@ -955,21 +945,17 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	if clientModel == "" {
 		clientModel = h.defaultModel()
 	}
-	thinkingMax := ""
-	if mi, ok := h.cfg.Upstream.ResolveModel(model); ok && mi.ThinkingSupported {
-		thinkingMax = mi.ThinkingMaxLevel
-	}
-	body, err = prepareChatBody(body, payload, repeated, model, h.minOutputTokens(), thinkingMax,
+	body, err = prepareChatBody(body, payload, repeated, model,
 		prompt.Options{Mode: h.promptMode(), Text: h.promptText()})
 	if err != nil {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", "rewrite model: "+err.Error())
 		return
 	}
 	body = upstream.PrepareBody(body)
-	// 输出额度被客户端压到安全下限以下（server.min_output_tokens 设为负数
-	// 严格透传后才可能出现）：思考型模型会直接吐空流。空流要按「预算不足」
-	// 回 400，不能当账号/上游故障去换号、罚号（2026-12-16 实测：mt=16 的
-	// 请求把 3 个无辜账号各打了一次 server 失败，还触发了熔断）。
+	// max_tokens 严格透传客户端值后，很小的额度会让思考型模型一帧不吐
+	// （空流）。空流要按「预算不足」处理，不能当账号/上游故障去换号、罚号
+	// （2026-12-16 实测：mt=16 的请求把 3 个无辜账号各打了一次 server 失败，
+	// 还触发了熔断）；正常带 finish_reason=length 的空正文响应则原样返回。
 	tinyBudget := smallOutputBudget(payload)
 
 	// The old route probe read the normalized object in sorted key order.
@@ -990,8 +976,6 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var lastErr error
-	// escalated 表示已经为「思考吃光额度」加过一次额度，避免反复重试。
-	escalated := false
 	// clamped 表示已经为「max_tokens 超上限」收过一次，避免同一份 body 反复撞。
 	clamped := false
 	// bodyFixes 记录不消耗换号预算的出站体修正次数。这类修正（额度收进区间、
@@ -1214,33 +1198,8 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// 首帧到达的时间）。不记的话面板该列只对流式有数，两种模式没法比。
 			tr.ttfbMS = time.Since(callStart).Milliseconds()
 		}
-		// 思考吃光额度：正文为空、finish=length。额度是上限不是花费，
-		// 所以自动加到 8192 重试一次——用户要的是答案，不是一句「预算不够」。
-		if upstream.ReasoningExhausted(obj) {
-			if !escalated {
-				escalated = true
-				body = raiseMaxTokens(body, escalatedMaxTokens)
-				lease.ReleaseSuccess(time.Since(callStart))
-				if tr != nil {
-					tr.rotations++
-				}
-				log.Printf("INFO: [chat] uid=%s model=%s 思考耗尽额度，提升到 %d 重试", a.UID, model, escalatedMaxTokens)
-				continue
-			}
-			promptTokens, completionTokens, total := tokenCounts(obj["usage"])
-			cacheHit, cacheMiss := usageCacheCounts(obj["usage"], true)
-			lease.ReleaseSuccess(time.Since(callStart))
-			if tr != nil {
-				tr.prompt, tr.completion, tr.total = promptTokens, completionTokens, total
-				tr.cacheHitTokens, tr.cacheMissTokens = cacheHit, cacheMiss
-				tr.errKind, tr.errMsg = "reasoning_exhausted", "思考耗尽输出额度"
-			}
-			h.recordUsage(tr, model, false, promptTokens, completionTokens, total, time.Since(started))
-			writeOpenAIError(w, http.StatusBadGateway, "reasoning_exhausted",
-				"模型把 max_tokens 全用于思考、正文为空（finish_reason=length）。"+
-					"提高 max_tokens 后重试，或换一个非思考型模型（raccoon-* 系列）")
-			return
-		}
+		// 思考吃光额度（正文为空、finish=length）原样返回：不自动加额重试，
+		// 不把 max_tokens 放大到 8192——输出 token 必须对得上输入 max_tokens。
 		promptTokens, completionTokens, total := tokenCounts(obj["usage"])
 		cacheHit, cacheMiss := usageCacheCounts(obj["usage"], true)
 		lease.ReleaseSuccess(time.Since(callStart))
@@ -1614,24 +1573,6 @@ func (h *Handler) promptText() string {
 		}
 	}
 	return h.cfg.PromptText
-}
-
-// minOutputTokens 取出站 max_tokens 下限（0 = 不抬升）。
-//
-// 热配置里的原始值：正数直接当限，负数 = 不抬升，0 = 未设置回落静态配置
-// （NewHandler 已把静态值规整成 0 或正数）。以前只有静态配置一条路，面板改
-// server.min_output_tokens 保存后不生效也不提示重启，线上被当成「max_tokens
-// 坏了」（2026-12-16）。
-func (h *Handler) minOutputTokens() int {
-	if h.cfg.Live != nil {
-		if v := h.cfg.Live.Load().MinOutputTokens; v != 0 {
-			if v < 0 {
-				return 0
-			}
-			return v
-		}
-	}
-	return h.cfg.MinOutputTokens
 }
 
 // egressIPOf 返回账号当前的出口 IP（只读、不探测）。

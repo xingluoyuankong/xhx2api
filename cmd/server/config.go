@@ -187,10 +187,6 @@ type Config struct {
 		// 路径本就是 token 失效前的最后一道兜底；窗口与调度器保活统一成 6h，
 		// 两处口径才不会互相打脸。
 		RefreshSkewSeconds int `json:"refresh_skew_seconds"`
-		// MinOutputTokens 出站 max_tokens 下限（默认 2048，负数 = 不抬升）。
-		// 上游的思考 token 算在 max_tokens 里：客户端给 16/512 时思考会把预算
-		// 吃光、正文为空（真号实测）。不想改客户端意图的可以设 0 关掉。
-		MinOutputTokens int `json:"min_output_tokens"`
 	} `json:"server"`
 
 	Panel struct {
@@ -498,6 +494,10 @@ var deprecatedConfigKeys = []deprecatedKey{
 		Path: []string{"images", "model"},
 		Why:  "上游生图只有一条通道、model 字段被完全忽略；生图按端点路由，客户端填的 model 只是标签",
 	},
+	{
+		Path: []string{"server", "min_output_tokens"},
+		Why:  "max_tokens 对齐官方调用方式：网关原样透传、不抬下限、不自动加额（输出 token 与请求额度一致）",
+	},
 }
 
 // deprecatedKeyReason 返回某个键被废弃的原因（日志用）。
@@ -769,9 +769,6 @@ func applyDefaults(c *Config) {
 	}
 	if c.Server.RefreshSkewSeconds <= 0 {
 		c.Server.RefreshSkewSeconds = d.Server.RefreshSkewSeconds
-	}
-	if c.Server.MinOutputTokens == 0 {
-		c.Server.MinOutputTokens = 2048
 	}
 	if c.Panel.Title == "" {
 		c.Panel.Title = d.Panel.Title

@@ -1,21 +1,16 @@
 // bodyfix.go 出站请求体的「安全修正」。
 //
-// 目前只有一件事：把过小的输出额度抬到下限。
+// max_tokens 原样透传：不抬下限、不自动加额、不改造上游响应语义。客户端给
+// 多少就是多少，输出 token 与请求里的 max_tokens 对得上——这是「对齐官网
+// 调用方式」的硬要求（2026-12-16）。
 //
-// 为什么必须做（真号实测 2026-10-26，账号 7772869 / sn-sensenova-6-8-flash）：
+// 仍然保留的修正只有两类：
+//  1. 删掉上游不认的字段（title / temperature）；title 改走 Header。
+//  2. 上游 400 报出参数约束时按报文修 body 重试（max_tokens 收进区间、采样
+//     参数改成允许值或删字段），不换号不罚号。
 //
-//	max_tokens=16   → finish_reason=length，content 空，reasoning_tokens=16
-//	max_tokens=512  → finish_reason=length，content 空，reasoning_tokens=512
-//	max_tokens=768  → finish_reason=stop，content "收到"，reasoning_tokens=228
-//	max_tokens=1024 → 同上，reasoning_tokens=206
-//
-// 也就是说**思考 token 算在 max_tokens 里**，客户端给 16/512 这种「只要几个字」
-// 的额度时，思考会把预算吃光、正文为空。客户端看到的现象是「模型坏了」，
-// 实际是预算不够。目录里的 reasoning 标记不可靠（sensenova 标 false 照样烧
-// 200+ 思考 token），所以只能统一抬，不能按模型分档。
-//
-// 边界：没给字段不动（不发明额度）、非数字不动、非法 JSON 原样返回
-// （上游客户端自己会报错，网关不该多一层改动）。
+// 边界：非数字不动、非法 JSON 原样返回（上游客户端自己会报错，网关不该多
+// 一层改动）。
 package server
 
 import (
@@ -27,17 +22,9 @@ import (
 	"github.com/rsfree/xhx2api/internal/prompt"
 )
 
-// defaultMinOutputTokens 是出站 max_tokens 的默认下限。
-//
-// 1024 而不是 512：实测 512 仍会被思考吃光。思考量随问题复杂度波动
-// （简单问题 200-300，复杂问题更多），1024 留了 2-4 倍余量。
-const defaultMinOutputTokens = 2048
-
-// escalatedMaxTokens 是「思考吃光额度」时二次尝试的额度。
-//
-// 实测 sn-sensenova-6-8-flash 的思考量能到 4000+ 字（≈2000+ token），
-// 1024 会被吃光；8192 给了足够余量，而它只是上限、不会凭空多花。
-const escalatedMaxTokens = 8192
+// smallBudgetThreshold 是「额度过小导致空流」的判据阈值（不再用于改写请求）。
+// 低于它且上游一帧都不吐时，按预算不足处理、不罚号不换号。
+const smallBudgetThreshold = 2048
 
 // stripTurnTitle 把请求体里的 title 字段删掉。
 //
@@ -54,80 +41,6 @@ func stripTurnTitle(body []byte) []byte {
 		return body
 	}
 	delete(obj, "title")
-	raw, err := json.Marshal(obj)
-	if err != nil {
-		return body
-	}
-	return raw
-}
-
-// raiseMaxTokens 把输出额度至少设到 target（用于「思考吃光」后的重试）。
-//
-// 只抬不降：客户端本来写了更大的额度就不要动它。
-func raiseMaxTokens(body []byte, target int) []byte {
-	if target <= 0 {
-		return body
-	}
-	var obj map[string]any
-	if err := json.Unmarshal(body, &obj); err != nil {
-		return body
-	}
-	found, changed := false, false
-	for _, key := range []string{"max_tokens", "max_completion_tokens", "max_output_tokens"} {
-		raw, exists := obj[key]
-		if !exists {
-			continue
-		}
-		found = true
-		if cur, ok := asInt64Any(raw); ok && cur >= int64(target) {
-			continue
-		}
-		obj[key] = target
-		changed = true
-	}
-	if !found {
-		obj["max_tokens"] = target
-		changed = true
-	}
-	if !changed {
-		return body
-	}
-	out, err := json.Marshal(obj)
-	if err != nil {
-		return body
-	}
-	return out
-}
-
-// liftMaxTokens 把不合法的输出额度抬到 floor。
-//
-// 三种协议的字段名都认：chat 的 max_tokens / max_completion_tokens、
-// responses 的 max_output_tokens（messages 入口在转换时已折成 max_tokens）。
-//
-// 负数/0 也算「不合法」：客户端常拿 -1 表示「不限」，但上游直接 HTTP 400
-// （2026-11-02 线上实测两种文案：中文「max_tokens参数非法：限制数值范围
-// [1,131072]」、英文「The request parameter max_tokens is invalid or
-// missing」）。按 0 个 token 理解更没意义，统一抬到 floor。
-func liftMaxTokens(body []byte, floor int) []byte {
-	if floor <= 0 {
-		return body
-	}
-	var obj map[string]any
-	if err := json.Unmarshal(body, &obj); err != nil {
-		return body
-	}
-	changed := false
-	for _, key := range []string{"max_tokens", "max_completion_tokens", "max_output_tokens"} {
-		v, ok := obj[key].(float64)
-		if !ok || v >= float64(floor) {
-			continue
-		}
-		obj[key] = float64(floor)
-		changed = true
-	}
-	if !changed {
-		return body
-	}
 	raw, err := json.Marshal(obj)
 	if err != nil {
 		return body
@@ -187,12 +100,11 @@ func maxTokensRangeFromError(msg string) (lo, hi int) {
 	return lo, hi
 }
 
-// clampMaxTokens 把输出额度收进 [lo, hi]。
+// clampMaxTokens 把输出额度收进上游报错给出的 [lo, hi]。
 //
-// 两端都要收：线上两条 400 的原文都是这条报错，客户端填的可能是负数（当
-// 「不限」用）而不是超上限——只收上界的话它们会照样 400 透给客户端。
-// 低于下界时补到 defaultMinOutputTokens：给 1 个 token 对思考型模型等于
-// 只回空正文（见 liftMaxTokens 的实测）。
+// 只在 kind=client 的拒绝路径上按报文修一次：客户端填了超出区间或非法的值
+// 时，收进合法范围，不放大（下限就是报文里的 lo，不再抬到 2048）。负数/0
+// 收到 lo（通常 1），不发明比客户端要求更大的额度。
 //
 // changed=false 表示这条 body 里没有可修的字段，调用方不该重试（否则会拿
 // 同一份 body 再吃一次同样的 400）。
@@ -201,8 +113,8 @@ func clampMaxTokens(body []byte, lo, hi int) (out []byte, changed bool) {
 		return body, false
 	}
 	floor := lo
-	if floor < defaultMinOutputTokens {
-		floor = defaultMinOutputTokens
+	if floor <= 0 {
+		floor = 1
 	}
 	if hi > 0 && floor > hi {
 		floor = hi
@@ -324,41 +236,10 @@ func fixSamplingParamFromError(body []byte, msg string) ([]byte, bool) {
 	return out, true
 }
 
-// applyDefaultThinkingLevel 给没指定思考档位的请求补上游最高档。
-//
-// 上游目录 params.raccoon_thinking 里每个模型都声明了 supported +
-// display_levels（最高档 label=Max，通常是 level_5）和 default_level：
-// sn-deepseek-v4-1-flash-1214/1017 默认 off（不传档位就不思考），多数模型
-// 默认 level_1。上游认的是请求体顶层字段 raccoon_thinking_level（2026-12-15
-// 实测 sn-deepseek-v4-1-flash-1214 传 "level_5" 出 14 个 reasoning_content 帧，
-// 传 raccoon_thinking 无效）。maxLevel 来自目录里该模型的最高档；显式传了
-// raccoon_thinking_level（含 off/低档）的请求尊重客户端取值，方便客户端自行关思考。
-//
-// maxLevel 为空（模型目录未声明支持或未知模型）原样返回；非法 JSON 原样返回
-// 交给上游报参数错。
-func applyDefaultThinkingLevel(body []byte, maxLevel string) []byte {
-	if maxLevel == "" {
-		return body
-	}
-	var obj map[string]any
-	if err := json.Unmarshal(body, &obj); err != nil {
-		return body
-	}
-	if v, ok := obj["raccoon_thinking_level"].(string); ok && strings.TrimSpace(v) != "" {
-		return body
-	}
-	obj["raccoon_thinking_level"] = maxLevel
-	raw, err := json.Marshal(obj)
-	if err != nil {
-		return body
-	}
-	return raw
-}
-
 // outboundMaxTokens 取修正后出站体里的输出额度（三种字段名取最小正数，0 = 未设置）。
 //
-// 给「空流是不是客户端额度太小造成的」当判据：server.min_output_tokens 设为负数
-// 严格透传后，思考型模型遇到很小的额度会直接吐空流（2026-12-16 线上实测：
+// 给「空流是不是客户端额度太小造成的」当判据：max_tokens 严格透传后，
+// 思考型模型遇到很小的额度会直接吐空流（2026-12-16 线上实测：
 // raccoon-090dd3 mt=16/300 零帧返回）。
 func outboundMaxTokens(payload map[string]json.RawMessage) int {
 	min := 0
@@ -379,15 +260,16 @@ func outboundMaxTokens(payload map[string]json.RawMessage) int {
 	return min
 }
 
-// smallOutputBudget 报告出站额度是否低于默认安全下限（2048）。
-// 低于它时空流按「预算不足」处理，不当作账号/上游故障去换号、罚号。
+// smallOutputBudget 报告客户端给的输出额度是否低于安全阈值（2048）。
+// 低于它且上游吐不出任何帧时空流按「预算不足」处理，不当作账号/上游
+// 故障去换号、罚号。它只影响故障归类，不改写出站请求。
 func smallOutputBudget(payload map[string]json.RawMessage) bool {
 	mt := outboundMaxTokens(payload)
-	return mt > 0 && mt < defaultMinOutputTokens
+	return mt > 0 && mt < smallBudgetThreshold
 }
 
 // prepareChatBody 在同一份 RawMessage 映射上完成出站修正，保留大型字段的原始字节。
-func prepareChatBody(body []byte, payload map[string]json.RawMessage, changed bool, model string, minTokens int, thinkingMax string, opts prompt.Options) ([]byte, error) {
+func prepareChatBody(body []byte, payload map[string]json.RawMessage, changed bool, model string, opts prompt.Options) ([]byte, error) {
 	var originalModel string
 	if json.Unmarshal(payload["model"], &originalModel) != nil || originalModel != model {
 		payload["model"], _ = json.Marshal(model)
@@ -400,26 +282,6 @@ func prepareChatBody(body []byte, payload map[string]json.RawMessage, changed bo
 	if _, ok := payload["temperature"]; ok {
 		delete(payload, "temperature")
 		changed = true
-	}
-	if minTokens > 0 {
-		for _, key := range []string{"max_tokens", "max_completion_tokens", "max_output_tokens"} {
-			raw := payload[key]
-			if len(raw) == 0 || (raw[0] != '-' && (raw[0] < '0' || raw[0] > '9')) {
-				continue
-			}
-			var n float64
-			if json.Unmarshal(raw, &n) == nil && n < float64(minTokens) {
-				payload[key] = json.RawMessage(strconv.Itoa(minTokens))
-				changed = true
-			}
-		}
-	}
-	if thinkingMax != "" {
-		var level string
-		if raw, ok := payload["raccoon_thinking_level"]; !ok || json.Unmarshal(raw, &level) != nil || strings.TrimSpace(level) == "" {
-			payload["raccoon_thinking_level"], _ = json.Marshal(thinkingMax)
-			changed = true
-		}
 	}
 	if prompt.Normalize(opts.Mode) == prompt.ModeCustom {
 		changed = applyCustomChatPrompt(payload, opts.Text) || changed

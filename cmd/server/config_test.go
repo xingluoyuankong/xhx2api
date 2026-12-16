@@ -524,6 +524,41 @@ func TestParseConfigAcceptsDeprecatedImagesModel(t *testing.T) {
 	}
 }
 
+// TestParseConfigAcceptsDeprecatedMinOutputTokens 守「删掉 server.min_output_tokens
+// 不会把老配置拦在启动前」，且同段其它键照常解析；面板保存时把死键从磁盘抹掉。
+func TestParseConfigAcceptsDeprecatedMinOutputTokens(t *testing.T) {
+	cfg, err := ParseConfig([]byte(`{"api_key":"sk-x","server":{"read_timeout":"300s","min_output_tokens":-1}}`))
+	if err != nil {
+		t.Fatalf("老配置里的 server.min_output_tokens 不该报错: %v", err)
+	}
+	if cfg.Server.ReadTimeout != "300s" {
+		t.Fatalf("同段其它键应当照常解析，read_timeout = %q", cfg.Server.ReadTimeout)
+	}
+	path := t.TempDir() + "/config.json"
+	old := `{"api_key":"sk-old","server":{"read_timeout":"300s","min_output_tokens":2048}}`
+	if err := os.WriteFile(path, []byte(old), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := SaveConfig(path, []byte(`{"server":{"read_timeout":"300s"}}`)); err != nil {
+		t.Fatalf("SaveConfig: %v", err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatal(err)
+	}
+	server, _ := got["server"].(map[string]any)
+	if server == nil {
+		t.Fatalf("server 段丢了:\n%s", raw)
+	}
+	if _, ok := server["min_output_tokens"]; ok {
+		t.Fatalf("废弃键应当从磁盘上抹掉:\n%s", raw)
+	}
+}
+
 // TestParseConfigKeepsRejectingUnknownKeys 是上面那条的对照：摘废弃键不能把严格
 // 校验一起放开——写错键名（modle）仍然要报错并点出键名。
 func TestParseConfigKeepsRejectingUnknownKeys(t *testing.T) {

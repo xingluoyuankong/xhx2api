@@ -2456,9 +2456,20 @@ func TestChatRejectsImageAlias(t *testing.T) {
 // ---------------------------------------------------------------------------
 // 思考吃光额度（reasoning_exhausted）
 
-// sseReasoningOnly 模拟「只思考、不产出正文、额度耗尽」的上游流。
-func sseReasoningOnly(model string) http.HandlerFunc {
+// sseReasoningBudget 模拟「只思考、不产出正文、额度耗尽」的上游流：
+// finish_reason=length，usage.completion_tokens 精确等于请求的 max_tokens，
+// 对应官网直连在思考吃光额度时的真实形状。
+func sseReasoningBudget(model string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var req struct {
+			MaxTokens int `json:"max_tokens"`
+		}
+		_ = json.Unmarshal(raw, &req)
+		mt := req.MaxTokens
+		if mt <= 0 {
+			mt = 16
+		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.WriteHeader(200)
 		frames := []map[string]any{
@@ -2466,9 +2477,11 @@ func sseReasoningOnly(model string) http.HandlerFunc {
 				"choices": []any{map[string]any{"index": 0,
 					"delta": map[string]any{"reasoning_content": "想了很久很久"}, "finish_reason": nil}}},
 			{"id": "chatcmpl-r", "object": "chat.completion.chunk", "created": 1, "model": model,
-				"choices": []any{map[string]any{"index": 0, "delta": map[string]any{}, "finish_reason": "length"}},
-				"usage": map[string]any{"total_tokens": 2050, "prompt_tokens": 12, "completion_tokens": 2038,
-					"completion_tokens_details": map[string]any{"reasoning_tokens": 2038}}},
+				"choices": []any{map[string]any{"index": 0, "delta": map[string]any{}, "finish_reason": "length"}}},
+			{"id": "chatcmpl-r", "object": "chat.completion.chunk", "created": 1, "model": model,
+				"choices": []any{},
+				"usage": map[string]any{"total_tokens": mt + 12, "prompt_tokens": 12, "completion_tokens": mt,
+					"completion_tokens_details": map[string]any{"reasoning_tokens": mt}}},
 		}
 		for _, f := range frames {
 			raw, _ := json.Marshal(f)
@@ -2478,93 +2491,88 @@ func sseReasoningOnly(model string) http.HandlerFunc {
 	}
 }
 
-// TestChatEscalatesWhenReasoningEatsBudget 守卫「空正文自动加额重试」。
+// TestReasoningBudgetIsNotInflated 守「不放大、输出输入对上」：
 //
-// 实测 sn-sensenova-6-8-flash 的思考量能到 4000+ 字，把 1024 的额度全吃光；
-// 上游不报错，只回空正文 + finish_reason=length。网关必须自己加额重试一次，
-// 否则用户看到的是「模型回了空消息」。
-func TestChatEscalatesWhenReasoningEatsBudget(t *testing.T) {
-	var mu sync.Mutex
-	var seen []int64
-	fake := func(w http.ResponseWriter, r *http.Request) {
-		raw, _ := io.ReadAll(r.Body)
-		var req struct {
-			MaxTokens int64 `json:"max_tokens"`
+// 客户端给 max_tokens=32，上游思考吃光额度回 finish_reason=length、
+// completion_tokens=32。网关必须原样返回这个响应：不把 max_tokens 抬到
+// 8192 重试、不伪造 reasoning_exhausted 错误，输出 token 与请求额度一致。
+func TestReasoningBudgetIsNotInflated(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		name := "non-stream"
+		if stream {
+			name = "stream"
 		}
-		_ = json.Unmarshal(raw, &req)
-		mu.Lock()
-		seen = append(seen, req.MaxTokens)
-		mu.Unlock()
-		if req.MaxTokens < 8192 {
-			sseReasoningOnly("raccoon-8c4485")(w, r)
-			return
-		}
-		sseChat("raccoon-8c4485", "收到")(w, r)
-	}
-	env := setupEnv(t, fake, "1001")
+		t.Run(name, func(t *testing.T) {
+			var mu sync.Mutex
+			var seen []float64
+			env := setupEnv(t, func(w http.ResponseWriter, r *http.Request) {
+				raw, _ := io.ReadAll(r.Body)
+				r.Body = io.NopCloser(bytes.NewReader(raw))
+				var obj map[string]any
+				_ = json.Unmarshal(raw, &obj)
+				if v, ok := obj["max_tokens"].(float64); ok {
+					mu.Lock()
+					seen = append(seen, v)
+					mu.Unlock()
+				}
+				sseReasoningBudget("raccoon-8c4485")(w, r)
+			}, "1001")
 
-	body, _ := json.Marshal(map[string]any{
-		"model":      "raccoon-8c4485",
-		"max_tokens": 32,
-		"messages":   []any{map[string]any{"role": "user", "content": "只回复两个字：收到"}},
-	})
-	resp, err := http.Post(env.gateway.URL+"/v1/chat/completions", "application/json", bytes.NewReader(body))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer resp.Body.Close()
-	raw, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode != 200 {
-		t.Fatalf("HTTP %d: %s", resp.StatusCode, raw)
-	}
-	var out struct {
-		Choices []struct {
-			Message struct {
-				Content string `json:"content"`
-			} `json:"message"`
-		} `json:"choices"`
-	}
-	if err := json.Unmarshal(raw, &out); err != nil {
-		t.Fatal(err)
-	}
-	if len(out.Choices) == 0 || strings.TrimSpace(out.Choices[0].Message.Content) != "收到" {
-		t.Fatalf("重试后应当拿到正文: %s", raw)
-	}
-	mu.Lock()
-	defer mu.Unlock()
-	if len(seen) != 2 {
-		t.Fatalf("应当打两次上游（首次 + 加额重试），实际 %v", seen)
-	}
-	if seen[0] != 2048 {
-		t.Fatalf("首次应当按默认下限 2048，实际 %d", seen[0])
-	}
-	if seen[1] != 8192 {
-		t.Fatalf("重试应当加到 8192，实际 %d", seen[1])
-	}
-}
-
-// TestStreamInjectsErrorWhenReasoningEatsBudget 流式没法重试（已经发过思考帧），
-// 但必须补一帧 error：否则客户端收到一个「空的正常回复」。
-func TestStreamInjectsErrorWhenReasoningEatsBudget(t *testing.T) {
-	env := setupEnv(t, sseReasoningOnly("raccoon-8c4485"), "1001")
-
-	body, _ := json.Marshal(map[string]any{
-		"model":    "raccoon-8c4485",
-		"stream":   true,
-		"messages": []any{map[string]any{"role": "user", "content": "只回复两个字：收到"}},
-	})
-	resp, err := http.Post(env.gateway.URL+"/v1/chat/completions", "application/json", bytes.NewReader(body))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer resp.Body.Close()
-	raw, _ := io.ReadAll(resp.Body)
-	text := string(raw)
-	if !strings.Contains(text, "reasoning_exhausted") {
-		t.Fatalf("流里应当有 reasoning_exhausted 错误帧:\n%s", text)
-	}
-	if !strings.Contains(text, "[DONE]") {
-		t.Fatalf("错误帧之后仍要收尾 [DONE]:\n%s", text)
+			resp := env.post(t, "/v1/chat/completions", map[string]any{
+				"model": "raccoon-8c4485", "max_tokens": 32, "stream": stream,
+				"messages": []any{map[string]any{"role": "user", "content": "只回复两个字：收到"}},
+			})
+			if resp.StatusCode != 200 {
+				raw, _ := io.ReadAll(resp.Body)
+				t.Fatalf("HTTP %d: %s", resp.StatusCode, raw)
+			}
+			if stream {
+				sawFinish := false
+				for _, f := range readSSE(t, resp) {
+					if f[1] == "[DONE]" {
+						continue
+					}
+					var chunk map[string]any
+					if err := json.Unmarshal([]byte(f[1]), &chunk); err != nil {
+						t.Fatalf("坏帧: %s", f[1])
+					}
+					if _, ok := chunk["error"]; ok {
+						t.Fatalf("不该伪造错误帧: %s", f[1])
+					}
+					choices, _ := chunk["choices"].([]any)
+					if len(choices) > 0 {
+						if finish, _ := choices[0].(map[string]any)["finish_reason"].(string); finish == "length" {
+							sawFinish = true
+							usage, _ := chunk["usage"].(map[string]any)
+							if usage == nil || usage["completion_tokens"] != float64(32) {
+								t.Fatalf("finish 帧 usage 应为 completion_tokens=32，得到 %v", chunk["usage"])
+							}
+						}
+					}
+				}
+				if !sawFinish {
+					t.Fatal("流应以 finish_reason=length 正常收尾")
+				}
+			} else {
+				obj := readJSON(t, resp)
+				choices, _ := obj["choices"].([]any)
+				if len(choices) == 0 {
+					t.Fatalf("choices 为空: %v", obj)
+				}
+				if finish, _ := choices[0].(map[string]any)["finish_reason"].(string); finish != "length" {
+					t.Fatalf("finish_reason = %v, want length", choices[0].(map[string]any)["finish_reason"])
+				}
+				usage, _ := obj["usage"].(map[string]any)
+				if usage == nil || usage["completion_tokens"] != float64(32) {
+					t.Fatalf("usage.completion_tokens 应为 32，得到 %v", obj["usage"])
+				}
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if len(seen) != 1 || seen[0] != 32 {
+				t.Fatalf("只该按客户端 max_tokens=32 打一次上游，实际 %v", seen)
+			}
+		})
 	}
 }
 
@@ -3957,106 +3965,71 @@ func TestChatFixesSamplingParamsSequentially(t *testing.T) {
 
 // TestChatLiftsNonPositiveMaxTokens 守「负数/0 在出站前就修掉」。
 //
-// 客户端常拿 -1 表示「不限」，上游直接 400（中文报范围、英文报 invalid or
-// missing——文案没有区间可解析，所以必须在发请求前就抬到下限）。
-func TestChatLiftsNonPositiveMaxTokens(t *testing.T) {
+// max_tokens 原样透传给上游：不抬到 2048、不给没传的请求发明额度。
+// 对齐官网调用方式，输出 token 必须与输入值对上。
+func TestChatPassesMaxTokensThroughUnchanged(t *testing.T) {
 	var mu sync.Mutex
-	var got map[string]any
+	var bodies []map[string]any
 	env := setupEnv(t, func(w http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(r.Body)
 		var obj map[string]any
 		_ = json.Unmarshal(raw, &obj)
 		mu.Lock()
-		got = obj
+		bodies = append(bodies, obj)
 		mu.Unlock()
 		sseChat("raccoon-8c4485", "ok")(w, r)
 	}, "1001")
 
-	resp := env.post(t, "/v1/chat/completions", map[string]any{
-		"model": "raccoon-8c4485", "max_tokens": -1, "stream": true,
-		"messages": []any{map[string]any{"role": "user", "content": "hi"}},
-	})
-	if resp.StatusCode != 200 {
-		t.Fatalf("HTTP %d", resp.StatusCode)
-	}
-	_ = readSSE(t, resp)
-	if n := env.chatHits.Load(); n != 1 {
-		t.Fatalf("不该重试（上游只该收到 1 次），实际 %d", n)
-	}
-	mu.Lock()
-	defer mu.Unlock()
-	// Config.MinOutputTokens 在测试装置里没设，handler 用默认下限 2048。
-	if v, _ := got["max_tokens"].(float64); v != 2048 {
-		t.Fatalf("出站 max_tokens = %v, want 2048", got["max_tokens"])
-	}
-}
-
-// TestMinOutputTokensHotReload 守「面板改 server.min_output_tokens 保存即生效」。
-//
-// 2026-12-16 排查「max_tokens 不生效」：线上把下限设成 -1 后请求仍被抬到 2048——
-// 这项只在装配期注入 handler，applyHotConfig 从未同步，也不在 restart_required
-// 清单里，面板提示保存成功却什么都不变。改成读 livecfg 快照后，保存后下一个请求
-// 就用新值；负数 = 不抬升，正数 = 新下限。
-func TestMinOutputTokensHotReload(t *testing.T) {
-	var mu sync.Mutex
-	var got []float64
-	env := setupEnv(t, func(w http.ResponseWriter, r *http.Request) {
-		raw, _ := io.ReadAll(r.Body)
-		var obj map[string]any
-		_ = json.Unmarshal(raw, &obj)
-		if v, ok := obj["max_tokens"].(float64); ok {
-			mu.Lock()
-			got = append(got, v)
-			mu.Unlock()
-		}
-		sseChat("raccoon-8c4485", "ok")(w, r)
-	}, "1001")
-
-	send := func() float64 {
-		mu.Lock()
-		n := len(got)
-		mu.Unlock()
-		resp := env.post(t, "/v1/chat/completions", map[string]any{
-			"model": "raccoon-8c4485", "max_tokens": 16, "stream": true,
+	for _, mt := range []any{16, 512, -1, nil} {
+		body := map[string]any{
+			"model": "raccoon-8c4485", "stream": true,
 			"messages": []any{map[string]any{"role": "user", "content": "hi"}},
-		})
+		}
+		if mt != nil {
+			body["max_tokens"] = mt
+		}
+		mu.Lock()
+		before := len(bodies)
+		mu.Unlock()
+		resp := env.post(t, "/v1/chat/completions", body)
 		if resp.StatusCode != 200 {
-			t.Fatalf("HTTP %d", resp.StatusCode)
+			t.Fatalf("max_tokens=%v HTTP %d", mt, resp.StatusCode)
 		}
 		_ = readSSE(t, resp)
 		mu.Lock()
-		defer mu.Unlock()
-		if len(got) != n+1 {
-			t.Fatalf("上游应再收到 1 次请求，实际 %d -> %d", n, len(got))
+		got := bodies[len(bodies)-1]
+		mu.Unlock()
+		if len(bodies) != before+1 {
+			t.Fatalf("max_tokens=%v 只该打一次上游，实际 %d -> %d", mt, before, len(bodies))
 		}
-		return got[len(got)-1]
-	}
-
-	if v := send(); v != 2048 {
-		t.Fatalf("默认下限应把 16 抬到 2048，实得 %v", v)
-	}
-	// 模拟面板保存 min_output_tokens=-1（不抬升）：不重建 handler、不重启。
-	snap := env.handler.cfg.Live.Load()
-	snap.MinOutputTokens = -1
-	env.handler.cfg.Live.Store(snap)
-	if v := send(); v != 16 {
-		t.Fatalf("下限设为 -1 后应原样发 16，实得 %v", v)
-	}
-	// 改成 512：抬到 512。
-	snap = env.handler.cfg.Live.Load()
-	snap.MinOutputTokens = 512
-	env.handler.cfg.Live.Store(snap)
-	if v := send(); v != 512 {
-		t.Fatalf("下限 512 时应抬到 512，实得 %v", v)
+		if mt == nil {
+			if _, has := got["max_tokens"]; has {
+				t.Fatalf("没传 max_tokens 不该发明字段: %v", got["max_tokens"])
+			}
+			continue
+		}
+		want := float64(0)
+		switch v := mt.(type) {
+		case int:
+			want = float64(v)
+		case int64:
+			want = float64(v)
+		}
+		if mt == -1 {
+			want = -1
+		}
+		if v, _ := got["max_tokens"].(float64); v != want {
+			t.Fatalf("出站 max_tokens = %v, want %v（不该放大/改写）", got["max_tokens"], want)
+		}
 	}
 }
 
 // TestSmallMaxTokensEmptyStreamNotBlamedOnAccount 守「额度太小导致的空流不算账号失败」。
 //
-// min_output_tokens=-1 严格透传客户端 max_tokens 后，思考型模型收到很小的额度
-// （2026-12-16 线上实测 raccoon-090dd3 mt=16/300）会一帧不吐直接 [DONE]。若不
-// 区分，空流会按 server 失败换号重试 3 个账号、各记一次失败甚至触发熔断——而
-// 问题在客户端把额度设小了。改为回 400 reasoning_exhausted，不换号、不罚号。
+// max_tokens 严格透传后，思考型模型收到很小的额度（2026-12-16 线上实测
+// raccoon-090dd3 mt=16/300）会一帧不吐直接 [DONE]。若不区分，空流会按
+// server 失败换号重试 3 个账号、各记一次失败甚至触发熔断——而问题在客户端
+// 把额度设小了。改为回 400 reasoning_exhausted，不换号、不罚号。
 func TestSmallMaxTokensEmptyStreamNotBlamedOnAccount(t *testing.T) {
 	for _, stream := range []bool{false, true} {
 		name := "non-stream"
@@ -4071,10 +4044,6 @@ func TestSmallMaxTokensEmptyStreamNotBlamedOnAccount(t *testing.T) {
 				w.WriteHeader(200)
 				fmt.Fprint(w, "data: [DONE]\n\n")
 			}, "1001", "1002", "1003")
-
-			snap := env.handler.cfg.Live.Load()
-			snap.MinOutputTokens = -1 // 面板把下限设成「不抬升」，严格透传客户端值
-			env.handler.cfg.Live.Store(snap)
 
 			resp := env.post(t, "/v1/chat/completions", map[string]any{
 				"model": "raccoon-8c4485", "max_tokens": 16, "stream": stream,
@@ -4339,11 +4308,10 @@ func TestGatewayStreamsFirstFrameBeforeUpstreamEnds(t *testing.T) {
 	}
 }
 
-// TestGatewayDefaultsThinkingToMaxLevel 守「默认思考最高档」：
-// 目录声明支持思考管理的模型，客户端不传 raccoon_thinking_level 时，网关出站
-// 补目录里的最高档（level_5=Max）；客户端显式传 off/低档时尊重；目录没声明
-// 支持（或目录外）的模型不塞这个字段。
-func TestGatewayDefaultsThinkingToMaxLevel(t *testing.T) {
+// TestGatewayDoesNotInjectThinkingLevel 守「对齐官网调用方式」：客户端没带
+// raccoon_thinking_level 时网关不注入任何档位（由上游按模型默认值决定）；
+// 客户端显式传的档位原样转发。
+func TestGatewayDoesNotInjectThinkingLevel(t *testing.T) {
 	var mu sync.Mutex
 	var lastBody map[string]any
 	env := setupEnv(t, func(w http.ResponseWriter, r *http.Request) {
@@ -4395,16 +4363,20 @@ func TestGatewayDefaultsThinkingToMaxLevel(t *testing.T) {
 	}
 
 	send("sn-think", nil)
-	if v, ok := levelOfLast(); !ok || v != "level_5" {
-		t.Fatalf("缺省应补最高档 level_5，实际 %v (has=%v)", v, ok)
+	if v, ok := levelOfLast(); ok {
+		t.Fatalf("缺省不该注入 raccoon_thinking_level，实际 %v", v)
 	}
 	send("sn-think", map[string]any{"raccoon_thinking_level": "off"})
 	if v, ok := levelOfLast(); !ok || v != "off" {
 		t.Fatalf("客户端显式 off 应原样转发，实际 %v (has=%v)", v, ok)
 	}
+	send("sn-think", map[string]any{"raccoon_thinking_level": "level_3"})
+	if v, ok := levelOfLast(); !ok || v != "level_3" {
+		t.Fatalf("客户端显式档位应原样转发，实际 %v (has=%v)", v, ok)
+	}
 	send("sn-plain", nil)
 	if _, ok := levelOfLast(); ok {
-		t.Fatal("目录未声明思考支持的模型不该注入 raccoon_thinking_level")
+		t.Fatal("没带档位的请求不该被注入 raccoon_thinking_level")
 	}
 }
 
@@ -4638,21 +4610,111 @@ func TestStreamErrorFrameIsPublicShape(t *testing.T) {
 	}
 }
 
-// TestReasoningExhaustedFrameShape 守「思考耗尽」的收尾帧：以前是把 error 塞进
-// delta 再补 finish_reason=stop，客户端只会看到一条空的正常回复。
-func TestReasoningExhaustedFrameShape(t *testing.T) {
-	env := setupEnv(t, func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/event-stream")
-		w.WriteHeader(200)
-		fmt.Fprint(w, `data: {"id":"c1","object":"chat.completion.chunk","created":1,"model":"raccoon-8c4485","choices":[{"index":0,"delta":{"reasoning_content":"想了很久"},"finish_reason":null}]}`+"\n\n")
-		fmt.Fprint(w, `data: {"id":"c1","object":"chat.completion.chunk","created":1,"model":"raccoon-8c4485","choices":[{"index":0,"delta":{},"finish_reason":"length"}]}`+"\n\n")
-		fmt.Fprint(w, "data: [DONE]\n\n")
-	})
+// TestSmallMaxTokensResponseMatchesRequest 守「输出输入对上」：客户端
+// max_tokens=1 时上游回 200 + 空正文 + finish_reason=length + usage
+// completion_tokens=1（真实上游形状）。网关必须原样回 200（不是 400
+// reasoning_exhausted），completion_tokens 等于客户端请求的 max_tokens。
+func TestSmallMaxTokensResponseMatchesRequest(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		name := "non-stream"
+		if stream {
+			name = "stream"
+		}
+		t.Run(name, func(t *testing.T) {
+			var mu sync.Mutex
+			var seen []float64
+			env := setupEnv(t, func(w http.ResponseWriter, r *http.Request) {
+				raw, _ := io.ReadAll(r.Body)
+				r.Body = io.NopCloser(bytes.NewReader(raw))
+				var req struct {
+					MaxTokens int `json:"max_tokens"`
+				}
+				_ = json.Unmarshal(raw, &req)
+				mu.Lock()
+				seen = append(seen, float64(req.MaxTokens))
+				mu.Unlock()
+				if stream {
+					w.Header().Set("Content-Type", "text/event-stream")
+					w.WriteHeader(200)
+					fmt.Fprint(w, `data: {"id":"c1","object":"chat.completion.chunk","created":1,"model":"raccoon-8c4485","choices":[{"index":0,"delta":{"role":"assistant","content":""}}]}`+"\n\n")
+					fmt.Fprint(w, `data: {"id":"c1","object":"chat.completion.chunk","created":1,"model":"raccoon-8c4485","choices":[{"index":0,"delta":{},"finish_reason":"length"}]}`+"\n\n")
+					fmt.Fprint(w, `data: {"id":"c1","object":"chat.completion.chunk","created":1,"model":"raccoon-8c4485","choices":[],"usage":{"prompt_tokens":12,"completion_tokens":1,"total_tokens":13,"completion_tokens_details":{"reasoning_tokens":1}}}`+"\n\n")
+					fmt.Fprint(w, "data: [DONE]\n\n")
+					return
+				}
+				// 非流式走 v1，上游回普通 JSON（不是 SSE），与线上一致。
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(200)
+				fmt.Fprint(w, `{"id":"c1","object":"chat.completion","created":1,"model":"raccoon-8c4485","choices":[{"index":0,"message":{"role":"assistant","content":""},"finish_reason":"length"}],"usage":{"prompt_tokens":12,"completion_tokens":1,"total_tokens":13,"completion_tokens_details":{"reasoning_tokens":1}}}`)
+			}, "1001")
+
+			resp := env.post(t, "/v1/chat/completions", map[string]any{
+				"model": "raccoon-8c4485", "max_tokens": 1, "stream": stream,
+				"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+			})
+			if resp.StatusCode != 200 {
+				raw, _ := io.ReadAll(resp.Body)
+				t.Fatalf("应当原样回 200，实际 HTTP %d: %s", resp.StatusCode, raw)
+			}
+			if stream {
+				sawFinish := false
+				for _, f := range readSSE(t, resp) {
+					if f[1] == "[DONE]" {
+						continue
+					}
+					var chunk map[string]any
+					if err := json.Unmarshal([]byte(f[1]), &chunk); err != nil {
+						t.Fatalf("坏帧: %s", f[1])
+					}
+					if _, ok := chunk["error"]; ok {
+						t.Fatalf("不该把合法的小额度响应改写成错误: %s", f[1])
+					}
+					choices, _ := chunk["choices"].([]any)
+					if len(choices) > 0 {
+						if finish, _ := choices[0].(map[string]any)["finish_reason"].(string); finish == "length" {
+							sawFinish = true
+							usage, _ := chunk["usage"].(map[string]any)
+							if usage == nil || usage["completion_tokens"] != float64(1) {
+								t.Fatalf("finish 帧 usage 应为 completion_tokens=1，得到 %v", chunk["usage"])
+							}
+						}
+					}
+				}
+				if !sawFinish {
+					t.Fatal("流应以 finish_reason=length 正常收尾")
+				}
+			} else {
+				obj := readJSON(t, resp)
+				choices, _ := obj["choices"].([]any)
+				if len(choices) == 0 {
+					t.Fatalf("choices 为空: %v", obj)
+				}
+				if finish, _ := choices[0].(map[string]any)["finish_reason"].(string); finish != "length" {
+					t.Fatalf("finish_reason = %v, want length", choices[0].(map[string]any)["finish_reason"])
+				}
+				usage, _ := obj["usage"].(map[string]any)
+				if usage == nil || usage["completion_tokens"] != float64(1) {
+					t.Fatalf("usage.completion_tokens 应为 1，得到 %v", obj["usage"])
+				}
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if len(seen) != 1 || seen[0] != 1 {
+				t.Fatalf("上游只该收到 1 次 max_tokens=1，实际 %v", seen)
+			}
+		})
+	}
+}
+
+// TestReasoningOnlyStreamFinishesNormally 守「思考吃光额度不伪造错误」：
+// 上游思考帧之后给 finish_reason=length，网关原样收尾，不能补 error 帧。
+func TestReasoningOnlyStreamFinishesNormally(t *testing.T) {
+	env := setupEnv(t, sseReasoningBudget("raccoon-8c4485"))
 	resp := env.post(t, "/v1/chat/completions", map[string]any{
-		"model": "raccoon-8c4485", "stream": true,
+		"model": "raccoon-8c4485", "stream": true, "max_tokens": 16,
 		"messages": []any{map[string]any{"role": "user", "content": "hi"}},
 	})
-	sawErr := false
+	sawFinish := false
 	for _, f := range readSSE(t, resp) {
 		if f[1] == "[DONE]" {
 			continue
@@ -4661,24 +4723,17 @@ func TestReasoningExhaustedFrameShape(t *testing.T) {
 		if err := json.Unmarshal([]byte(f[1]), &chunk); err != nil {
 			t.Fatalf("坏帧: %s", f[1])
 		}
+		if _, ok := chunk["error"]; ok {
+			t.Fatalf("不该有错误帧: %s", f[1])
+		}
 		if choices, ok := chunk["choices"].([]any); ok && len(choices) > 0 {
-			delta, _ := choices[0].(map[string]any)["delta"].(map[string]any)
-			if _, bad := delta["error"]; bad {
-				t.Fatal("error 不能塞在 delta 里（客户端会当成空回复）")
+			if finish, _ := choices[0].(map[string]any)["finish_reason"].(string); finish == "length" {
+				sawFinish = true
 			}
 		}
-		e, ok := chunk["error"].(map[string]any)
-		if !ok {
-			continue
-		}
-		sawErr = true
-		assertPublicErrorKeys(t, e)
-		if e["code"] != "reasoning_exhausted" || e["type"] != "invalid_request_error" {
-			t.Fatalf("收尾帧 = %v", e)
-		}
 	}
-	if !sawErr {
-		t.Fatal("思考耗尽应当发一帧 error")
+	if !sawFinish {
+		t.Fatal("流应以 finish_reason=length 收尾")
 	}
 }
 

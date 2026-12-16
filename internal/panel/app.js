@@ -1683,7 +1683,6 @@ const CONFIG_SCHEMA = [
   ] },
   { title: '服务', fields: [
     { path: 'server.read_timeout', label: '请求读超时', restart: true, hint: '如 300s' },
-    { path: 'server.min_output_tokens', label: 'max_tokens 下限', type: 'number', hint: '思考 token 算在额度里，太小会正文回空（实测要 2000+）；负数 = 不抬升' },
   ] },
   { title: '上游', fields: [
     { path: 'upstream.timeout_seconds', label: '短请求超时（秒）', type: 'number', restart: true },
