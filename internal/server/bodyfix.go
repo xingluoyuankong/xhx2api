@@ -157,14 +157,18 @@ func clampMaxTokens(body []byte, lo, hi int) (out []byte, changed bool) {
 //
 //	`top_p` only 0.95 is allowed for this model Request id: ...
 //	top_p must be 0.95 for this Kimi model
+//	Parameter 'top_p' is immutable for kimi_k3 and must be 0.95 (thinking mode). Got 1.0
 //	presence_penalty must be 0 for Kimi-K3.1-Pro
 //	presence_penalty is fixed to 0 for this model, got 0.3
 //	invalid presence_penalty: only 0 is allowed for this model
 //	`frequency_penalty` only 0 is allowed for this model Request id: ...
 //
-// 参数名与约束词之间不含数字的惰性匹配跨过引号/冒号/等号/句子前缀；
-// 约束词后紧跟的才是值（0.95 / 0），不会被 `got 0.3` 之类的尾注干扰。
-var samplingParamValueRe = regexp.MustCompile(`\b(top_p|presence_penalty|frequency_penalty)\b[^0-9]{0,32}?(?:must be|must equal|is fixed to|only)\s+(-?[0-9]+(?:\.[0-9]+)?)`)
+// 参数名与约束词之间允许出现数字：上游会把模型名写进句子（kimi_k3、
+// kimi-k3.1-pro），只按「不含数字」跨过去会漏掉 immutable 文案（2026-12-16
+// 15:42 线上实测）。这里排除句号与分号：一条报错里提到别的参数约束时，
+// 不在两句之间乱配；惰性匹配仍停在最近的约束词，约束词后紧跟的才是值
+// （0.95 / 0），不会被 `got 0.3` 之类的尾注干扰。
+var samplingParamValueRe = regexp.MustCompile(`\b(top_p|presence_penalty|frequency_penalty)\b[^.,;\n]{0,64}?(?:must be|must equal|is fixed to|only)\s+(-?[0-9]+(?:\.[0-9]+)?)`)
 
 // samplingParamUnsupportedRe 认「该字段不被支持」→ 删掉字段、用上游默认。
 //

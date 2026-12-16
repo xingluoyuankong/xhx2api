@@ -216,6 +216,9 @@ func TestFixSamplingParamFromError(t *testing.T) {
 	presenceOnly := `upstream client (http 400): {"error":{"code":"400","message":"invalid presence_penalty: only 0 is allowed for this model (type: invalid_request_error)"}}`
 	presenceUnsupported := `upstream client (http 400): {"error":{"code":"400","message":"Parameter 'presence_penalty'=0.2999999999999998 is not supported for kimi-k3 model.","param":null,"type":"invalid_request_error"}}`
 	frequencyOnly := "upstream client (http 400): {\"error\":{\"code\":\"400\",\"message\":\"`frequency_penalty` only 0 is allowed for this model Request id: 02179733478739745323167f444566161ccbd236f48bec5c37018 (type: BadRequest)\"}}"
+	// 2026-12-16 15:42 线上原文：模型名带数字（kimi_k3），且约束写成
+	// immutable ... and must be 0.95 (thinking mode)。
+	topPImmutable := `upstream client (http 400): {"error":{"code":"400","message":"请求参数有误：Parameter 'top_p' is immutable for kimi_k3 and must be 0.95 (thinking mode). Got 1.0。请按提示修改后重试。 (code: invalid_request, request id: 2026121607422693235084926248298tHk5fkIZ)  (type: invalid_request_error) (request_id: chatcmpl-e461d887d2b8414cafb0874e47b81d41)","param":null,"type":"invalid_request_error"},"raccoon_request_id":"18f1ac183565200a-0f0a2663-a992-40db-bde4-5403de3ba9ad"}`
 
 	cases := []struct {
 		name, body, msg, want string
@@ -226,6 +229,9 @@ func TestFixSamplingParamFromError(t *testing.T) {
 		{"top_p must be 0.95", `{"model":"m","top_p":0.8,"messages":[]}`, topPMustBe, `{"messages":[],"model":"m","top_p":0.95}`, true},
 		{"top_p must be 0.95（trace_id 前缀）", `{"model":"m","top_p":0.8}`, topPMustBeTrace, `{"model":"m","top_p":0.95}`, true},
 		{"top_p must equal 0.95", `{"model":"m","top_p":0.8}`, `upstream client (http 400): {"error":{"message":"top_p must equal 0.95 for the selected model (type: invalid_request_error)"}}`, `{"model":"m","top_p":0.95}`, true},
+		{"top_p immutable（模型名含数字）", `{"model":"sn-kimi-k3-1-pro","top_p":1.0,"messages":[]}`, topPImmutable, `{"model":"sn-kimi-k3-1-pro","top_p":0.95,"messages":[]}`, true},
+		{"top_p immutable 已是 0.95 不重试", `{"model":"m","top_p":0.95}`, topPImmutable, ``, false},
+		{"top_p immutable 且未传 top_p 不重试", `{"model":"m","messages":[]}`, topPImmutable, ``, false},
 		{"presence_penalty fixed to 0", `{"model":"m","presence_penalty":0.3,"messages":[]}`, presenceFixed, `{"messages":[],"model":"m","presence_penalty":0}`, true},
 		{"presence_penalty must be 0", `{"model":"m","presence_penalty":0.3}`, presenceMustBe, `{"model":"m","presence_penalty":0}`, true},
 		{"presence_penalty only 0 is allowed", `{"model":"m","presence_penalty":0.3}`, presenceOnly, `{"model":"m","presence_penalty":0}`, true},

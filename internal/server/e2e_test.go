@@ -3901,6 +3901,53 @@ func TestChatFixesTopPOnlyAllowedAndRetries(t *testing.T) {
 	}
 }
 
+// TestChatFixesTopPImmutableAndRetries 覆盖 2026-12-16 15:42 线上原文
+// （sn-kimi-k3-1-pro）：Parameter 'top_p' is immutable for kimi_k3 and must
+// be 0.95 (thinking mode). Got 1.0。模型名带数字，旧正则跨不过去。
+func TestChatFixesTopPImmutableAndRetries(t *testing.T) {
+	var mu sync.Mutex
+	var bodies []map[string]any
+	env := setupEnv(t, func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var obj map[string]any
+		_ = json.Unmarshal(raw, &obj)
+		mu.Lock()
+		bodies = append(bodies, obj)
+		first := len(bodies) == 1
+		mu.Unlock()
+		if first {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"code":"400","message":"请求参数有误：Parameter 'top_p' is immutable for kimi_k3 and must be 0.95 (thinking mode). Got 1.0。请按提示修改后重试。 (code: invalid_request, request id: 2026121607422693235084926248298tHk5fkIZ)  (type: invalid_request_error) (request_id: chatcmpl-e461d887d2b8414cafb0874e47b81d41)","param":null,"type":"invalid_request_error"},"raccoon_request_id":"18f1ac183565200a-0f0a2663-a992-40db-bde4-5403de3ba9ad"}`))
+			return
+		}
+		sseChat("raccoon-8c4485", "ok")(w, r)
+	}, "1001")
+
+	resp := env.post(t, "/v1/chat/completions", map[string]any{
+		"model": "raccoon-8c4485", "top_p": 1.0, "stream": true,
+		"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+	})
+	if resp.StatusCode != 200 {
+		raw, _ := io.ReadAll(resp.Body)
+		t.Fatalf("修正 immutable top_p 后应当成功，HTTP %d: %s", resp.StatusCode, raw)
+	}
+	_ = readSSE(t, resp)
+	if n := env.chatHits.Load(); n != 2 {
+		t.Fatalf("应重试一次（上游命中 2 次），实际 %d", n)
+	}
+	mu.Lock()
+	second := bodies[1]
+	mu.Unlock()
+	if v, _ := second["top_p"].(float64); v != 0.95 {
+		t.Fatalf("重试 body 的 top_p = %v, want 0.95", second["top_p"])
+	}
+	for _, e := range env.pool.List() {
+		if e.Fail != 0 || e.FailCount != 0 || e.CooldownUntil != 0 {
+			t.Fatalf("模型侧参数约束不该记到账号头上: %+v", e)
+		}
+	}
+}
+
 // TestChatFixesSamplingParamsSequentially 守「依次撞上多个采样参数约束时全部修完，
 // 且不挤占 MaxRotate 的换号预算」。
 //
