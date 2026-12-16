@@ -4288,14 +4288,97 @@ func TestChatRepairsToolCallIDsAndRetries(t *testing.T) {
 	}
 }
 
-// TestChatStopsRetryingUnrepairableToolCallIDs 守「修不了就停」。
+// TestChatNormalizesToolCallHistoryAndRetries 守「tool 结果被别的消息隔开时
+// 拉回 assistant 正后方再重试」。
 //
-// 两个 tool_call 只回了一个 tool 结果属于历史被截断，数量对不上时不能瞎配，
-// 修不动就原样失败：只打一次上游、不进入重试死循环。
-func TestChatStopsRetryingUnrepairableToolCallIDs(t *testing.T) {
+// 2026-12-16 线上 sn-minimax-m4：多轮 agent 历史里 tool 结果与调用之间夹了
+// assistant/user 消息，上游 400 invalid params, tool call result does not follow
+// tool call (2013)；同号修 body 重试、不罚号、不消耗换号预算。
+func TestChatNormalizesToolCallHistoryAndRetries(t *testing.T) {
+	var mu sync.Mutex
+	var bodies []map[string]any
 	env := setupEnv(t, func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusBadRequest)
-		_, _ = w.Write([]byte(`{"error":{"message":"litellm.BadRequestError: OpenAIException - invalid params, tool call id is invalid (2013)","type":"bad_request_error"}}`))
+		raw, _ := io.ReadAll(r.Body)
+		var obj map[string]any
+		_ = json.Unmarshal(raw, &obj)
+		mu.Lock()
+		bodies = append(bodies, obj)
+		first := len(bodies) == 1
+		mu.Unlock()
+		if first {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"message":"litellm.BadRequestError: OpenAIException - invalid params, tool call result does not follow tool call (2013)","type":"bad_request_error"}}`))
+			return
+		}
+		sseChat("raccoon-8c4485", "ok")(w, r)
+	}, "1001")
+
+	resp := env.post(t, "/v1/chat/completions", map[string]any{
+		"model": "raccoon-8c4485", "stream": true,
+		"messages": []any{
+			map[string]any{"role": "user", "content": "hi"},
+			map[string]any{"role": "assistant", "content": nil, "tool_calls": []any{
+				map[string]any{"id": "a", "type": "function", "function": map[string]any{"name": "fa", "arguments": "{}"}},
+			}},
+			map[string]any{"role": "assistant", "content": "checking"},
+			map[string]any{"role": "tool", "tool_call_id": "a", "content": "A"},
+		},
+	})
+	if resp.StatusCode != 200 {
+		raw, _ := io.ReadAll(resp.Body)
+		t.Fatalf("规整工具历史后应当成功，HTTP %d: %s", resp.StatusCode, raw)
+	}
+	_ = readSSE(t, resp)
+	if n := env.chatHits.Load(); n != 2 {
+		t.Fatalf("应重试一次（上游命中 2 次），实际 %d", n)
+	}
+	mu.Lock()
+	second := bodies[1]
+	mu.Unlock()
+	msgs, _ := second["messages"].([]any)
+	wantRoles := []string{"user", "assistant", "tool", "assistant"}
+	if len(msgs) != len(wantRoles) {
+		t.Fatalf("messages 数量 = %d, want %d: %v", len(msgs), len(wantRoles), second["messages"])
+	}
+	for i, want := range wantRoles {
+		m, _ := msgs[i].(map[string]any)
+		if got, _ := m["role"].(string); got != want {
+			t.Fatalf("messages[%d].role = %q, want %q（tool 必须紧跟 assistant）", i, got, want)
+		}
+	}
+	tool, _ := msgs[2].(map[string]any)
+	if got, _ := tool["tool_call_id"].(string); got != "a" {
+		t.Fatalf("规格化后的 tool_call_id = %q, want a", got)
+	}
+	for _, e := range env.pool.List() {
+		if e.Fail != 0 || e.FailCount != 0 || e.CooldownUntil != 0 {
+			t.Fatalf("工具调用历史校验失败不该记到账号头上: %+v", e)
+		}
+	}
+}
+
+// TestChatFillsMissingToolResultAndRetries 守「只有 tool_call 没有结果时补明确
+// missing 占位，而不是编造工具输出」。
+//
+// 客户端拼历史时丢了工具结果（超时/截断）上游报 does not follow (2013)；
+// 补占位让会话能继续，模型能看到「结果未传入」，不罚号、不消耗换号预算。
+func TestChatFillsMissingToolResultAndRetries(t *testing.T) {
+	var mu sync.Mutex
+	var bodies []map[string]any
+	env := setupEnv(t, func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var obj map[string]any
+		_ = json.Unmarshal(raw, &obj)
+		mu.Lock()
+		bodies = append(bodies, obj)
+		first := len(bodies) == 1
+		mu.Unlock()
+		if first {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"message":"litellm.BadRequestError: OpenAIException - invalid params, tool call result does not follow tool call (2013)","type":"bad_request_error"}}`))
+			return
+		}
+		sseChat("raccoon-8c4485", "ok")(w, r)
 	}, "1001")
 
 	resp := env.post(t, "/v1/chat/completions", map[string]any{
@@ -4303,21 +4386,41 @@ func TestChatStopsRetryingUnrepairableToolCallIDs(t *testing.T) {
 		"messages": []any{
 			map[string]any{"role": "assistant", "content": nil, "tool_calls": []any{
 				map[string]any{"id": "a", "type": "function", "function": map[string]any{"name": "fa", "arguments": "{}"}},
-				map[string]any{"id": "b", "type": "function", "function": map[string]any{"name": "fb", "arguments": "{}"}},
 			}},
-			map[string]any{"role": "tool", "tool_call_id": "x", "content": "X"},
+			map[string]any{"role": "user", "content": "next"},
 		},
 	})
-	if resp.StatusCode != http.StatusBadRequest {
+	if resp.StatusCode != 200 {
 		raw, _ := io.ReadAll(resp.Body)
-		t.Fatalf("修不了的历史应原样 400，HTTP %d: %s", resp.StatusCode, raw)
+		t.Fatalf("补占位后应当成功，HTTP %d: %s", resp.StatusCode, raw)
 	}
-	if n := env.chatHits.Load(); n != 1 {
-		t.Fatalf("修不动不应重试（上游命中 1 次），实际 %d", n)
+	_ = readSSE(t, resp)
+	if n := env.chatHits.Load(); n != 2 {
+		t.Fatalf("应重试一次（上游命中 2 次），实际 %d", n)
+	}
+	mu.Lock()
+	second := bodies[1]
+	mu.Unlock()
+	msgs, _ := second["messages"].([]any)
+	if len(msgs) != 3 {
+		t.Fatalf("messages 数量 = %d, want 3（assistant + 占位 tool + user）: %v", len(msgs), second["messages"])
+	}
+	placeholder, _ := msgs[1].(map[string]any)
+	if role, _ := placeholder["role"].(string); role != "tool" {
+		t.Fatalf("占位消息 role = %q, want tool", role)
+	}
+	if id, _ := placeholder["tool_call_id"].(string); id != "a" {
+		t.Fatalf("占位消息 tool_call_id = %q, want a", id)
+	}
+	if content, _ := placeholder["content"].(string); content != missingToolResultContent {
+		t.Fatalf("占位消息 content = %q, want %q", content, missingToolResultContent)
+	}
+	if next, _ := msgs[2].(map[string]any); next["content"] != "next" {
+		t.Fatalf("user 消息被放到了占位之后: %v", msgs[2])
 	}
 	for _, e := range env.pool.List() {
 		if e.Fail != 0 || e.FailCount != 0 || e.CooldownUntil != 0 {
-			t.Fatalf("工具调用 id 校验失败不该记到账号头上: %+v", e)
+			t.Fatalf("工具调用历史校验失败不该记到账号头上: %+v", e)
 		}
 	}
 }

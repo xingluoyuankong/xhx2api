@@ -272,25 +272,40 @@ func toolCallRepairSignal(lower string) bool {
 	return false
 }
 
-// fixToolCallHistory 按上游 2013 文案统一 messages 里的工具调用 id，返回是否改动。
+// missingToolResultContent 是给「只有调用、没有结果」的 tool_call 补的占位结果。
+//
+// 为什么补占位而不是删调用（2026-12-16 线上 sn-minimax-m4 / Go 客户端）：
+// MiniMax 要求每个 assistant.tool_calls 后面紧跟且配齐对应的 tool 消息，
+// 客户端拼历史时若丢了某个工具结果（超时、截断、并行调用只回一半），整条
+// 请求会被 2013 拒掉、会话卡死。占位文案明确告诉模型「结果没传进来」——
+// 不是伪造工具返回值，模型能据此说明缺失或重试；删掉调用会把模型自己的
+// 决策上下文也抹掉，对多轮工具调用更失真。
+const missingToolResultContent = "[tool result missing: the client did not include this tool result in the request history]"
+
+// fixToolCallHistory 按上游 2013 文案规整 messages 里的工具调用历史，返回是否改动。
 //
 // 为什么（2026-12-16 线上）：sn-minimax-m4 对工具调用历史做严格一致性校验，
-// 客户端拼历史时常见的三类瑕疵都会换来 400「invalid params, tool call id ...」：
-// 同一 assistant 消息里 tool_calls id 重复（duplicate tool_call id: c1）、
-// assistant 的 id 与后续 tool 消息的 tool_call_id 对不上（tool call id is
-// invalid）、或一侧漏写 id（tool call id is empty / tool id() not found）。
-// OpenAI 的契约本来就要求 id 成对且唯一，修齐之后上游就接受，不需要换号。
+// 任何一条不满足「assistant.tool_calls 后紧跟全部对应 tool 消息、中间不夹别的
+// 消息、无孤立 tool、id 非空且唯一」都会换来 400「invalid params, ... (2013)」。
+// 客户端（尤其是多轮 agent）拼历史的常见瑕疵有四类：
+//  1. id 瑕疵：同一 assistant 消息里 tool_calls id 重复/缺失，或与 tool.tool_call_id
+//     对不上（duplicate tool_call id / tool call id is invalid / empty / not found）；
+//  2. 顺序/夹层：tool 结果被 user/assistant/system 消息隔开，或落在更后面
+//     （tool call result does not follow tool call）；
+//  3. 数量不齐：某个 tool_call 没回结果，或多了不属于本轮的结果（not match）；
+//  4. 孤立 tool 消息：对应 assistant 调用已被历史截断/丢弃（tool id not found）。
 //
-// 修复规则（只改 id，不动 content / arguments；没有改动就返回 changed=false，
-// 调用方据此不再重试，避免同一份报文反复撞 400）：
-//  1. assistant 的每个 tool_call 必须有非空且本消息内唯一的 id：缺失/为空时优先
-//     沿用同位置 tool 消息的 tool_call_id（客户端通常只漏写一侧），重复或仍为空
-//     则生成确定性的 call_xhx_<n> 占位 id；
-//  2. 紧跟其后的连续 tool 消息：先按 id 精确配对；剩余项在「数量相等」时按顺序
-//     一一配对（数量不等说明一边被截断/丢弃，乱配会把结果接到错的调用上，不猜）；
-//     配对上了就把 tool_call_id 改成对应调用的 id；
-//  3. 每个 tool 都在且顺序与 tool_calls 不一致时，把这段 tool 消息按调用顺序重排
-//     （MiniMax 要求结果紧跟对应调用，按 id 交换位置不会改变语义）。
+// 规整规则（尽量保真，只在 2013 拒绝路径上跑，幂等；没有改动返回 changed=false
+// 让调用方停止重试）：
+//  1. id 修复沿用原策略：assistant 缺/重 id 时优先沿用同位置紧邻 tool 消息的
+//     tool_call_id，否则生成确定性的 call_xhx_<n>；紧邻 tool 先按 id 精确配对，
+//     剩余且数量相等时按顺序配，配对后把 tool_call_id 改成调用 id；
+//  2. 结构对齐：被夹在中间/落在后面的 tool 结果只要 tool_call_id 命中本组尚未
+//     配对的调用，就拉回到 assistant 正后方（输出按调用顺序）；夹层消息保留
+//     原相对顺序留在后面，不丢用户/助手的正文；
+//  3. 兜底补齐：仍没有结果的 tool_call 插入一条明确标注 missing 的占位 tool
+//     消息；不属于任何调用的多余/孤立 tool 消息丢弃（已无主，留着只会继续
+//     触发 2013）。
 func fixToolCallHistory(body []byte, msg string) ([]byte, bool) {
 	if !toolCallRepairSignal(strings.ToLower(msg)) {
 		return body, false
@@ -299,68 +314,101 @@ func fixToolCallHistory(body []byte, msg string) ([]byte, bool) {
 	if err := json.Unmarshal(body, &payload); err != nil {
 		return body, false
 	}
-	var messages []json.RawMessage
-	if err := json.Unmarshal(payload["messages"], &messages); err != nil || len(messages) == 0 {
+	var rawMessages []json.RawMessage
+	if err := json.Unmarshal(payload["messages"], &rawMessages); err != nil || len(rawMessages) == 0 {
 		return body, false
 	}
-	changed := false
-	syntheticSeq := 0
-	for i := 0; i < len(messages); i++ {
+
+	type repairMsg struct {
+		fields map[string]json.RawMessage
+		role   string
+		ok     bool
+	}
+	nodes := make([]repairMsg, len(rawMessages))
+	for i, raw := range rawMessages {
 		var fields map[string]json.RawMessage
-		if json.Unmarshal(messages[i], &fields) != nil {
+		if json.Unmarshal(raw, &fields) != nil || fields == nil {
 			continue
 		}
 		var role string
-		if json.Unmarshal(fields["role"], &role) != nil || role != "assistant" {
+		if json.Unmarshal(fields["role"], &role) != nil {
+			continue
+		}
+		nodes[i] = repairMsg{fields: fields, role: role, ok: true}
+	}
+
+	consumed := make([]bool, len(rawMessages))
+	out := make([]json.RawMessage, 0, len(rawMessages))
+	changed := false
+	syntheticSeq := 0
+
+	for i := 0; i < len(rawMessages); i++ {
+		if consumed[i] {
+			continue
+		}
+		n := nodes[i]
+		if !n.ok {
+			out = append(out, rawMessages[i])
+			continue
+		}
+		if n.role == "tool" {
+			// 没有 assistant.tool_calls 认领的孤立 tool 消息上游必拒，
+			// 已无从判断它属于哪次调用，只能丢弃。
+			changed = true
+			continue
+		}
+		if n.role != "assistant" {
+			out = append(out, rawMessages[i])
 			continue
 		}
 		var rawCalls []json.RawMessage
-		if json.Unmarshal(fields["tool_calls"], &rawCalls) != nil || len(rawCalls) == 0 {
+		if json.Unmarshal(n.fields["tool_calls"], &rawCalls) != nil || len(rawCalls) == 0 {
+			out = append(out, rawMessages[i])
 			continue
 		}
-		// 只有紧跟在 assistant 后面的连续 tool 消息才属于这一轮；中间夹着
-		// user/system 的结构不是 id 对齐能修的，交给上游报 does not follow。
-		toolIdx := make([]int, 0, len(rawCalls))
-		for j := i + 1; j < len(messages); j++ {
-			var tf map[string]json.RawMessage
-			if json.Unmarshal(messages[j], &tf) != nil {
-				break
-			}
-			var r string
-			if json.Unmarshal(tf["role"], &r) != nil || r != "tool" {
-				break
-			}
-			toolIdx = append(toolIdx, j)
-		}
-		if len(toolIdx) == 0 {
-			// 没有回结果的 tool_call：不能凭空造工具结果，交给上游报错。
-			continue
-		}
-		calls := make([]map[string]json.RawMessage, len(rawCalls))
+
+		callFields := make([]map[string]json.RawMessage, len(rawCalls))
 		callIDs := make([]string, len(rawCalls))
+		validCalls := 0
 		for k, rc := range rawCalls {
-			if json.Unmarshal(rc, &calls[k]) != nil || calls[k] == nil {
-				calls[k] = nil
+			var cf map[string]json.RawMessage
+			if json.Unmarshal(rc, &cf) != nil || cf == nil {
 				continue
 			}
+			callFields[k] = cf
+			validCalls++
 			var id string
-			if json.Unmarshal(calls[k]["id"], &id) == nil {
+			if json.Unmarshal(cf["id"], &id) == nil {
 				callIDs[k] = id
 			}
 		}
-		tools := make([]map[string]json.RawMessage, len(toolIdx))
-		toolIDs := make([]string, len(toolIdx))
-		for k, idx := range toolIdx {
-			if json.Unmarshal(messages[idx], &tools[k]) != nil || tools[k] == nil {
-				tools[k] = nil
+		if validCalls == 0 {
+			out = append(out, rawMessages[i])
+			continue
+		}
+
+		// 紧跟 assistant 的连续 tool 消息（跳过已被前面组拉走/认领的节点）。
+		var adjIdx []int
+		for j := i + 1; j < len(rawMessages); j++ {
+			if consumed[j] {
 				continue
 			}
+			if !nodes[j].ok || nodes[j].role != "tool" {
+				break
+			}
+			adjIdx = append(adjIdx, j)
+		}
+		adjIDs := make([]string, len(adjIdx))
+		adjPos := make(map[int]int, len(adjIdx))
+		for t, idx := range adjIdx {
+			adjPos[idx] = t
 			var id string
-			if json.Unmarshal(tools[k]["tool_call_id"], &id) == nil {
-				toolIDs[k] = id
+			if json.Unmarshal(nodes[idx].fields["tool_call_id"], &id) == nil {
+				adjIDs[t] = id
 			}
 		}
-		// 合法 id 先登记，生成的占位 id 不能和已有 id 撞车。
+
+		// 1) 修 id：缺失/重复时沿用同位置紧邻 tool 消息的 id，否则生成占位 id。
 		reserved := map[string]bool{}
 		for _, id := range callIDs {
 			if id != "" {
@@ -369,14 +417,14 @@ func fixToolCallHistory(body []byte, msg string) ([]byte, bool) {
 		}
 		used := map[string]bool{}
 		callsChanged := false
-		for k := range calls {
-			if calls[k] == nil {
+		for k := range callFields {
+			if callFields[k] == nil {
 				continue
 			}
 			id := callIDs[k]
 			if id == "" || used[id] {
-				if k < len(toolIDs) && toolIDs[k] != "" && !used[toolIDs[k]] {
-					id = toolIDs[k]
+				if k < len(adjIDs) && adjIDs[k] != "" && !used[adjIDs[k]] {
+					id = adjIDs[k]
 				} else {
 					for {
 						syntheticSeq++
@@ -390,148 +438,155 @@ func fixToolCallHistory(body []byte, msg string) ([]byte, bool) {
 			}
 			if id != callIDs[k] {
 				raw, _ := json.Marshal(id)
-				calls[k]["id"] = raw
+				callFields[k]["id"] = raw
 				callIDs[k] = id
 				callsChanged = true
 			}
 			used[id] = true
 		}
-		// 先把能按 id 精确配上的配对，剩下的看数量是否相等再按顺序配。
-		assigned := make([]int, len(tools))
-		for t := range assigned {
-			assigned[t] = -1
+		if callsChanged {
+			rebuilt := make([]json.RawMessage, len(rawCalls))
+			for k, rc := range rawCalls {
+				if callFields[k] == nil {
+					rebuilt[k] = rc
+					continue
+				}
+				b, err := json.Marshal(callFields[k])
+				if err != nil {
+					rebuilt[k] = rc
+					continue
+				}
+				rebuilt[k] = b
+			}
+			if encoded, err := json.Marshal(rebuilt); err == nil {
+				n.fields["tool_calls"] = encoded
+				if mb, err := json.Marshal(n.fields); err == nil {
+					rawMessages[i] = mb
+					changed = true
+				}
+			}
 		}
-		callHasTool := make([]bool, len(calls))
-		for t := range tools {
-			if tools[t] == nil || toolIDs[t] == "" {
+
+		// 2) 配对：紧邻 tool 先按 id 精确配；再往后找被夹层隔开的同 id tool
+		//    拉回来；最后剩余数量相等时按顺序配（沿用原策略，数量不等不猜）。
+		assigned := make([]int, len(callFields))
+		for k := range assigned {
+			assigned[k] = -1
+		}
+		callHasTool := make([]bool, len(callFields))
+		toolUsed := make([]bool, len(adjIdx))
+		for t := range adjIdx {
+			if adjIDs[t] == "" {
 				continue
 			}
-			for k := range calls {
-				if calls[k] != nil && !callHasTool[k] && callIDs[k] == toolIDs[t] {
-					assigned[t] = k
+			for k := range callFields {
+				if callFields[k] != nil && !callHasTool[k] && callIDs[k] == adjIDs[t] {
+					assigned[k] = adjIdx[t]
 					callHasTool[k] = true
+					toolUsed[t] = true
 					break
 				}
 			}
 		}
+		for k := range callFields {
+			if callFields[k] == nil || callHasTool[k] || callIDs[k] == "" {
+				continue
+			}
+			for j := i + 1; j < len(rawMessages); j++ {
+				if consumed[j] {
+					continue
+				}
+				if _, isAdj := adjPos[j]; isAdj {
+					continue
+				}
+				if !nodes[j].ok || nodes[j].role != "tool" {
+					continue
+				}
+				var id string
+				if json.Unmarshal(nodes[j].fields["tool_call_id"], &id) != nil || id != callIDs[k] {
+					continue
+				}
+				assigned[k] = j
+				callHasTool[k] = true
+				consumed[j] = true
+				changed = true // 从夹层后面被拉回本组
+				break
+			}
+		}
 		var remTools, remCalls []int
-		for t := range tools {
-			if assigned[t] < 0 {
+		for t := range adjIdx {
+			if !toolUsed[t] {
 				remTools = append(remTools, t)
 			}
 		}
-		for k := range calls {
-			if calls[k] != nil && !callHasTool[k] && callIDs[k] != "" {
+		for k := range callFields {
+			if callFields[k] != nil && !callHasTool[k] {
 				remCalls = append(remCalls, k)
 			}
 		}
 		if len(remTools) > 0 && len(remTools) == len(remCalls) {
 			for n := range remTools {
-				assigned[remTools[n]] = remCalls[n]
+				assigned[remCalls[n]] = adjIdx[remTools[n]]
 				callHasTool[remCalls[n]] = true
+				toolUsed[remTools[n]] = true
 			}
 		}
-		// 逐条 tool 消息重写 tool_call_id（不改动时保留原字节）。
-		toolRaw := make([]json.RawMessage, len(tools))
-		for t := range tools {
-			k := assigned[t]
-			if k < 0 || tools[t] == nil {
-				toolRaw[t] = messages[toolIdx[t]]
+
+		// 3) 输出 assistant + 按调用顺序的工具结果；缺结果的补占位，多余的丢弃。
+		out = append(out, rawMessages[i])
+		lastAdjPos := -1
+		for k := range callFields {
+			if callFields[k] == nil {
 				continue
 			}
-			if toolIDs[t] == callIDs[k] {
-				toolRaw[t] = messages[toolIdx[t]]
-				continue
-			}
-			raw, _ := json.Marshal(callIDs[k])
-			tools[t]["tool_call_id"] = raw
-			b, err := json.Marshal(tools[t])
-			if err != nil {
-				toolRaw[t] = messages[toolIdx[t]]
-				continue
-			}
-			toolRaw[t] = b
-			changed = true
-		}
-		if callsChanged {
-			rebuilt := make([]json.RawMessage, len(calls))
-			for k := range calls {
-				if calls[k] == nil {
-					rebuilt[k] = rawCalls[k]
-					continue
-				}
-				b, err := json.Marshal(calls[k])
-				if err != nil {
-					rebuilt[k] = rawCalls[k]
-					continue
-				}
-				rebuilt[k] = b
-			}
-			encoded, err := json.Marshal(rebuilt)
-			if err == nil {
-				fields["tool_calls"] = encoded
-				if mb, err := json.Marshal(fields); err == nil {
-					messages[i] = mb
-					changed = true
-				}
-			}
-		}
-		// 全部配对且顺序与 tool_calls 不一致时，按调用顺序重排这段 tool 消息。
-		allAssigned := len(tools) > 0
-		for _, k := range assigned {
-			if k < 0 {
-				allAssigned = false
-				break
-			}
-		}
-		if allAssigned {
-			order := make([]int, 0, len(tools))
-			for k := range calls {
-				for t := range tools {
-					if assigned[t] == k {
-						order = append(order, t)
-						break
-					}
-				}
-			}
-			needReorder := false
-			if len(order) == len(tools) {
-				for pos := range order {
-					if order[pos] != pos {
-						needReorder = true
-						break
-					}
-				}
-			}
-			if needReorder {
-				reordered := make([]json.RawMessage, len(tools))
-				for pos, origT := range order {
-					reordered[pos] = toolRaw[origT]
-				}
-				for pos := range toolIdx {
-					messages[toolIdx[pos]] = reordered[pos]
-				}
+			if assigned[k] < 0 {
+				placeholder, _ := json.Marshal(map[string]string{
+					"role": "tool", "tool_call_id": callIDs[k], "content": missingToolResultContent,
+				})
+				out = append(out, placeholder)
 				changed = true
 				continue
 			}
+			toolIdx := assigned[k]
+			tf := nodes[toolIdx].fields
+			var curID string
+			if json.Unmarshal(tf["tool_call_id"], &curID) != nil || curID != callIDs[k] {
+				raw, _ := json.Marshal(callIDs[k])
+				tf["tool_call_id"] = raw
+				if b, err := json.Marshal(tf); err == nil {
+					rawMessages[toolIdx] = b
+					changed = true
+				}
+			}
+			if t, isAdj := adjPos[toolIdx]; isAdj {
+				if t < lastAdjPos {
+					changed = true // 结果被按调用顺序重排
+				}
+				lastAdjPos = t
+			}
+			out = append(out, rawMessages[toolIdx])
 		}
-		for t := range toolIdx {
-			messages[toolIdx[t]] = toolRaw[t]
+		for t, idx := range adjIdx {
+			if !toolUsed[t] {
+				changed = true // 多出来的/没配上的紧邻 tool 消息丢弃
+			}
+			consumed[idx] = true
 		}
 	}
+
 	if !changed {
 		return body, false
 	}
-	encodedMsgs, err := json.Marshal(messages)
+	encodedMsgs, err := json.Marshal(out)
 	if err != nil {
 		return body, false
 	}
 	payload["messages"] = encodedMsgs
-	out, err := json.Marshal(payload)
+	outBody, err := json.Marshal(payload)
 	if err != nil {
 		return body, false
 	}
-	return out, true
+	return outBody, true
 }
 
 // reasoningErrorSignals 是上游拒绝「关闭思考」的固定短语。

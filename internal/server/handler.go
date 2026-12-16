@@ -1122,7 +1122,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 					if tr != nil {
 						tr.rotations++
 					}
-					log.Printf("INFO: [chat] uid=%s model=%s 工具调用 id 不一致，按报错对齐后重试", a.UID, model)
+					log.Printf("INFO: [chat] uid=%s model=%s 工具调用历史不一致，按报错规整后重试", a.UID, model)
 					continue
 				}
 			}

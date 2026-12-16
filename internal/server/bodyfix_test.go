@@ -275,10 +275,11 @@ func jsonEqual(a, b []byte) bool {
 }
 
 // TestFixToolCallHistory 覆盖 2026-12-16 线上 sn-minimax-m4（MiniMax 2013）
-// 工具调用历史校验的几类报错：id 对不上 / 为空 / 重复 / 顺序不对 / 缺一侧。
+// 工具调用历史校验的各类报错：id 对不上 / 为空 / 重复 / 顺序不对 / 夹层 /
+// 漏结果 / 多结果 / 孤立 tool 消息。
 //
-// 修复只动 id，不碰 content 与 arguments；数量对不上（一侧被截断）时不猜，
-// 返回 changed=false 让调用方停止重试。
+// 修复不碰 arguments 与 user/assistant 正文；缺结果的调用补明确 missing 占位，
+// 孤立 tool 消息丢弃，修完必须幂等（二次输入不再改动）。
 func TestFixToolCallHistory(t *testing.T) {
 	const (
 		msgInvalid   = `upstream client (http 400): {"error":{"message":"litellm.BadRequestError: OpenAIException - invalid params, tool call id is invalid (2013)\n\nLiteLLM: model group 'sn-minimax-m4' failed with the error above"}}`
@@ -341,22 +342,92 @@ func TestFixToolCallHistory(t *testing.T) {
 			true,
 		},
 		{
-			"数量对不上不猜（2 个调用只有 1 个结果）",
+			"2 个调用只有 1 个异常 id 结果：结果丢弃、两个调用补占位",
 			`{"messages":[{"role":"assistant","content":null,"tool_calls":[{"id":"a","type":"function","function":{"name":"fa","arguments":"{}"}},{"id":"b","type":"function","function":{"name":"fb","arguments":"{}"}}]},{"role":"tool","tool_call_id":"x","content":"X"}]}`,
 			msgInvalid,
-			``,
-			false,
+			`{"messages":[{"role":"assistant","content":null,"tool_calls":[{"id":"a","type":"function","function":{"name":"fa","arguments":"{}"}},{"id":"b","type":"function","function":{"name":"fb","arguments":"{}"}}]},{"role":"tool","tool_call_id":"a","content":"` + missingToolResultContent + `"},{"role":"tool","tool_call_id":"b","content":"` + missingToolResultContent + `"}]}`,
+			true,
 		},
 		{
-			"数量对不上不猜（1 个调用 2 个结果）",
+			"1 个调用 2 个结果：多出来的丢弃",
 			`{"messages":[{"role":"assistant","content":null,"tool_calls":[{"id":"a","type":"function","function":{"name":"fa","arguments":"{}"}}]},{"role":"tool","tool_call_id":"a","content":"A"},{"role":"tool","tool_call_id":"b","content":"B"}]}`,
 			msgNotFound,
-			``,
-			false,
+			`{"messages":[{"role":"assistant","content":null,"tool_calls":[{"id":"a","type":"function","function":{"name":"fa","arguments":"{}"}}]},{"role":"tool","tool_call_id":"a","content":"A"}]}`,
+			true,
 		},
 		{
-			"没有回结果的 tool_call 不凭空修",
+			"没有回结果的 tool_call：补 missing 占位结果",
 			`{"messages":[{"role":"assistant","content":null,"tool_calls":[{"id":"a","type":"function","function":{"name":"fa","arguments":"{}"}}]},{"role":"user","content":"next"}]}`,
+			`invalid params, tool call result does not follow tool call (2013)`,
+			`{"messages":[{"role":"assistant","content":null,"tool_calls":[{"id":"a","type":"function","function":{"name":"fa","arguments":"{}"}}]},{"role":"tool","tool_call_id":"a","content":"` + missingToolResultContent + `"},{"role":"user","content":"next"}]}`,
+			true,
+		},
+		{
+			"夹着 assistant 文本：把 tool 拉回调用后面",
+			`{"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":null,"tool_calls":[{"id":"a","type":"function","function":{"name":"fa","arguments":"{}"}}]},{"role":"assistant","content":"ok"},{"role":"tool","tool_call_id":"a","content":"A"}]}`,
+			`invalid params, tool call result does not follow tool call (2013)`,
+			`{"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":null,"tool_calls":[{"id":"a","type":"function","function":{"name":"fa","arguments":"{}"}}]},{"role":"tool","tool_call_id":"a","content":"A"},{"role":"assistant","content":"ok"}]}`,
+			true,
+		},
+		{
+			"夹着 user 消息：把 tool 拉回调用后面",
+			`{"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":null,"tool_calls":[{"id":"a","type":"function","function":{"name":"fa","arguments":"{}"}}]},{"role":"user","content":"wait"},{"role":"tool","tool_call_id":"a","content":"A"}]}`,
+			`invalid params, tool call result does not follow tool call (2013)`,
+			`{"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":null,"tool_calls":[{"id":"a","type":"function","function":{"name":"fa","arguments":"{}"}}]},{"role":"tool","tool_call_id":"a","content":"A"},{"role":"user","content":"wait"}]}`,
+			true,
+		},
+		{
+			"并行结果被 user 隔开：拉回并按调用顺序排",
+			`{"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":null,"tool_calls":[{"id":"a","type":"function","function":{"name":"fa","arguments":"{}"}},{"id":"b","type":"function","function":{"name":"fb","arguments":"{}"}}]},{"role":"tool","tool_call_id":"a","content":"A"},{"role":"user","content":"mid"},{"role":"tool","tool_call_id":"b","content":"B"}]}`,
+			`invalid params, tool call result does not follow tool call (2013)`,
+			`{"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":null,"tool_calls":[{"id":"a","type":"function","function":{"name":"fa","arguments":"{}"}},{"id":"b","type":"function","function":{"name":"fb","arguments":"{}"}}]},{"role":"tool","tool_call_id":"a","content":"A"},{"role":"tool","tool_call_id":"b","content":"B"},{"role":"user","content":"mid"}]}`,
+			true,
+		},
+		{
+			"两个 assistant 各自调用：第一个的结果从后面拉回",
+			`{"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":null,"tool_calls":[{"id":"a","type":"function","function":{"name":"fa","arguments":"{}"}}]},{"role":"assistant","content":null,"tool_calls":[{"id":"b","type":"function","function":{"name":"fb","arguments":"{}"}}]},{"role":"tool","tool_call_id":"a","content":"A"},{"role":"tool","tool_call_id":"b","content":"B"}]}`,
+			`invalid params, tool call result does not follow tool call (2013)`,
+			`{"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":null,"tool_calls":[{"id":"a","type":"function","function":{"name":"fa","arguments":"{}"}}]},{"role":"tool","tool_call_id":"a","content":"A"},{"role":"assistant","content":null,"tool_calls":[{"id":"b","type":"function","function":{"name":"fb","arguments":"{}"}}]},{"role":"tool","tool_call_id":"b","content":"B"}]}`,
+			true,
+		},
+		{
+			"孤立 tool 在调用前：丢弃",
+			`{"messages":[{"role":"user","content":"hi"},{"role":"tool","tool_call_id":"a","content":"orphan"},{"role":"assistant","content":null,"tool_calls":[{"id":"a","type":"function","function":{"name":"fa","arguments":"{}"}}]},{"role":"tool","tool_call_id":"a","content":"A"}]}`,
+			msgNotFound,
+			`{"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":null,"tool_calls":[{"id":"a","type":"function","function":{"name":"fa","arguments":"{}"}}]},{"role":"tool","tool_call_id":"a","content":"A"}]}`,
+			true,
+		},
+		{
+			"尾随孤立 tool：丢弃",
+			`{"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":null,"tool_calls":[{"id":"a","type":"function","function":{"name":"fa","arguments":"{}"}}]},{"role":"tool","tool_call_id":"a","content":"A"},{"role":"assistant","content":"done"},{"role":"user","content":"next"},{"role":"tool","tool_call_id":"b","content":"B"}]}`,
+			msgNotFound,
+			`{"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":null,"tool_calls":[{"id":"a","type":"function","function":{"name":"fa","arguments":"{}"}}]},{"role":"tool","tool_call_id":"a","content":"A"},{"role":"assistant","content":"done"},{"role":"user","content":"next"}]}`,
+			true,
+		},
+		{
+			"中间夹空 assistant（空 tool_calls）：tool 拉回，空 assistant 留在后面",
+			`{"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":null,"tool_calls":[{"id":"a","type":"function","function":{"name":"fa","arguments":"{}"}}]},{"role":"assistant","content":"","tool_calls":[]},{"role":"tool","tool_call_id":"a","content":"A"}]}`,
+			`invalid params, tool call result does not follow tool call (2013)`,
+			`{"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":null,"tool_calls":[{"id":"a","type":"function","function":{"name":"fa","arguments":"{}"}}]},{"role":"tool","tool_call_id":"a","content":"A"},{"role":"assistant","content":"","tool_calls":[]}]}`,
+			true,
+		},
+		{
+			"中间夹 system：tool 拉回调用后面",
+			`{"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":null,"tool_calls":[{"id":"a","type":"function","function":{"name":"fa","arguments":"{}"}}]},{"role":"system","content":"sys"},{"role":"tool","tool_call_id":"a","content":"A"}]}`,
+			`invalid params, tool call result does not follow tool call (2013)`,
+			`{"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":null,"tool_calls":[{"id":"a","type":"function","function":{"name":"fa","arguments":"{}"}}]},{"role":"tool","tool_call_id":"a","content":"A"},{"role":"system","content":"sys"}]}`,
+			true,
+		},
+		{
+			"tool_call_id 是数字：数量相等按顺序配并改成字符串",
+			`{"messages":[{"role":"assistant","content":null,"tool_calls":[{"id":"a","type":"function","function":{"name":"fa","arguments":"{}"}}]},{"role":"tool","tool_call_id":5,"content":"A"}]}`,
+			`invalid params, tool call id is invalid (2013)`,
+			`{"messages":[{"role":"assistant","content":null,"tool_calls":[{"id":"a","type":"function","function":{"name":"fa","arguments":"{}"}}]},{"role":"tool","tool_call_id":"a","content":"A"}]}`,
+			true,
+		},
+		{
+			"多轮正常历史不动",
+			`{"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":null,"tool_calls":[{"id":"a","type":"function","function":{"name":"fa","arguments":"{}"}}]},{"role":"tool","tool_call_id":"a","content":"A"},{"role":"user","content":"next"},{"role":"assistant","content":null,"tool_calls":[{"id":"b","type":"function","function":{"name":"fb","arguments":"{}"}}]},{"role":"tool","tool_call_id":"b","content":"B"}]}`,
 			`invalid params, tool call result does not follow tool call (2013)`,
 			``,
 			false,
