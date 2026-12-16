@@ -2,6 +2,7 @@ package pool
 
 import (
 	"context"
+	"errors"
 	"os"
 	"strconv"
 	"sync"
@@ -388,7 +389,9 @@ func TestSoftRateBackoff(t *testing.T) {
 
 func TestRiskLockLongCooldownAndBackoff(t *testing.T) {
 	p := newTestPool(t, "a")
-	lease, err := p.Pick(nil, 0)
+	// 200109 只发生在 v2 流式选号上，用 PickV2 模拟真实命中路径（v1 命中会把
+	// 整号一起锁，见 TestRiskLockOnNonStreamBlocksAllPicks）。
+	lease, err := p.PickV2(nil, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -403,9 +406,9 @@ func TestRiskLockLongCooldownAndBackoff(t *testing.T) {
 	}
 	for i := 0; i < 8; i++ {
 		p.Update("a", func(st *State) { st.CooldownUntil = 0 })
-		lease, err := p.Pick(nil, 0)
+		lease, err := p.PickV2(nil, 0)
 		if err != nil {
-			t.Fatalf("第 %d 次 Pick: %v", i+2, err)
+			t.Fatalf("第 %d 次 PickV2: %v", i+2, err)
 		}
 		kind := "risk_lock"
 		lease.Release(&kind, "200109", 0)
@@ -418,7 +421,7 @@ func TestRiskLockLongCooldownAndBackoff(t *testing.T) {
 		t.Fatalf("风控退避等级应当累加，got %d", st.RiskLockLevel)
 	}
 	p.Update("a", func(st *State) { st.CooldownUntil = 0 })
-	lease, err = p.Pick(nil, 0)
+	lease, err = p.PickV2(nil, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -435,11 +438,12 @@ func TestRiskLockLongCooldownAndBackoff(t *testing.T) {
 // 又被选号撞出第二次 200109，退避永远回到第 1 级。
 func TestConcurrentSuccessDoesNotClearActiveRiskLock(t *testing.T) {
 	p := newTestPool(t, "a")
-	inflight, err := p.Pick(nil, 0) // 锁定前就在途的请求
+	// 200109 是 v2 流式面的锁：用 PickV2 走真实命中路径。
+	inflight, err := p.PickV2(nil, 0) // 锁定前就在途的请求
 	if err != nil {
 		t.Fatal(err)
 	}
-	locked, err := p.Pick(nil, 0)
+	locked, err := p.PickV2(nil, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -451,13 +455,13 @@ func TestConcurrentSuccessDoesNotClearActiveRiskLock(t *testing.T) {
 	if st.CooldownKind != "risk_lock" || st.RiskLockLevel != 1 || st.CooldownUntil == 0 {
 		t.Fatalf("晚到的成功把风控冷却清零了: %+v", st)
 	}
-	if _, err := p.Pick(nil, 0); err != ErrNoAccount {
-		t.Fatalf("风控锁冷却期内不该还能选到该号，err=%v", err)
+	if _, err := p.PickV2(nil, 0); err != ErrNoAccount {
+		t.Fatalf("风控锁冷却期内不该还能被流式选到，err=%v", err)
 	}
 
 	// 冷却到期后再撞一次 200109 必须升级到第 2 级（1h），而不是从 30m 重新开始。
 	p.Update("a", func(s *State) { s.CooldownUntil = 0 })
-	lease, err := p.Pick(nil, 0)
+	lease, err := p.PickV2(nil, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -468,6 +472,158 @@ func TestConcurrentSuccessDoesNotClearActiveRiskLock(t *testing.T) {
 	}
 	if left := time.Until(time.Unix(st.CooldownUntil, 0)); left < riskLockBase*2-5*time.Second {
 		t.Fatalf("第 2 级风控冷却应约 %s，实际 %s", riskLockBase*2, left)
+	}
+}
+
+// TestRiskLockOnlyBlocksStreamPicks 守「200109 只锁流式」：账号在 v2 撞 200109
+// 进入风控冷却后，流式（v2）选号选不到它，非流式（v1）仍可选到并成功；非流式
+// 上的成功不能解除风控锁，非流式上的其它错误也不能覆盖风控冷却槽（否则短冷却
+// 到期后该号会被放回 v2 候选）。
+func TestRiskLockOnlyBlocksStreamPicks(t *testing.T) {
+	p := newTestPool(t, "a")
+	locked, err := p.PickV2(nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kind := "risk_lock"
+	locked.Release(&kind, "200109", 0)
+	st, _ := p.Get("a")
+	origUntil := st.CooldownUntil
+
+	// 流式：全部入口都选不到。
+	if _, err := p.PickV2(nil, 0); !errors.Is(err, ErrNoAccount) {
+		t.Fatalf("风控冷却期内 PickV2 不该选到该号，err=%v", err)
+	}
+	if _, err := p.PickUIDV2("a", 0); !errors.Is(err, ErrNoAccount) {
+		t.Fatalf("风控冷却期内 PickUIDV2 不该选到该号，err=%v", err)
+	}
+	// 非流式：照常可选（整个池只有这一个号，也必须成功）。
+	lease, err := p.Pick(nil, 0)
+	if err != nil {
+		t.Fatalf("风控冷却只该锁流式，非流式仍应选到该号: %v", err)
+	}
+	if lease.UID != "a" {
+		t.Fatalf("非流式选到 %q，期望 a", lease.UID)
+	}
+	// 非流式成功不能解除风控锁：统计照记，冷却/等级原样保留。
+	lease.ReleaseSuccess(time.Millisecond)
+	st, _ = p.Get("a")
+	if st.CooldownKind != "risk_lock" || st.RiskLockLevel != 1 || st.CooldownUntil != origUntil {
+		t.Fatalf("非流式成功把风控冷却改掉了: %+v", st)
+	}
+	if _, err := p.PickV2(nil, 0); !errors.Is(err, ErrNoAccount) {
+		t.Fatalf("非流式成功之后流式仍应被挡，err=%v", err)
+	}
+
+	// 非流式路径上的其它错误：不能覆盖风控冷却槽，冷却期内 v2 依然选不到。
+	for _, k := range []string{"gateway", "busy", "not_found", "soft_rate"} {
+		lease, err := p.Pick(nil, 0)
+		if err != nil {
+			t.Fatalf("%s 前非流式应能选到该号: %v", k, err)
+		}
+		kk := ErrKind(k)
+		lease.Release(&kk, "v1-side "+k, 0)
+		st, _ = p.Get("a")
+		if st.CooldownKind != "risk_lock" || st.CooldownUntil != origUntil || st.RiskLockLevel != 1 {
+			t.Fatalf("非流式错误 %s 覆盖了风控冷却槽: %+v", k, st)
+		}
+		if _, err := p.PickV2(nil, 0); !errors.Is(err, ErrNoAccount) {
+			t.Fatalf("非流式错误 %s 之后流式仍应被挡（该号不该回到 v2 候选），err=%v", k, err)
+		}
+	}
+
+	// server 连续失败仍按熔断挡住整号（BreakerUntil），同样不改写风控冷却槽。
+	// 前面 4 次非流式失败已把 FailCount 累到阈值以上，这一次 server 失败就应熔断。
+	lease, err = p.Pick(nil, 0)
+	if err != nil {
+		t.Fatalf("熔断前非流式应能选到该号: %v", err)
+	}
+	sk := ErrKind("server")
+	lease.Release(&sk, "upstream 5xx", 0)
+	st, _ = p.Get("a")
+	if st.CooldownKind != "risk_lock" || st.CooldownUntil != origUntil {
+		t.Fatalf("server 熔断改写了风控冷却槽: %+v", st)
+	}
+	if st.BreakerUntil <= time.Now().Unix() {
+		t.Fatalf("FailCount 已过阈值，server 失败应触发熔断: %+v", st)
+	}
+	if _, err := p.Pick(nil, 0); !errors.Is(err, ErrNoAccount) {
+		t.Fatalf("熔断期间非流式也不该选到该号，err=%v", err)
+	}
+}
+
+// TestPickWaitSkipRiskLockedExcludesRiskLocked：生图走 /llm/v2 网关，不享受
+// 「风控锁只锁流式」对 v1 非流式 chat 的放行，冷却中的号照样不参选。
+func TestPickWaitSkipRiskLockedExcludesRiskLocked(t *testing.T) {
+	p := newTestPool(t, "a")
+	locked, err := p.PickV2(nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kind := "risk_lock"
+	locked.Release(&kind, "200109", 0)
+
+	if _, err := p.PickWaitSkipRiskLocked(context.Background(), nil, 0, 0); !errors.Is(err, ErrNoAccount) {
+		t.Fatalf("生图选号入口不该选到风控冷却中的号，err=%v", err)
+	}
+	// 对照：v1 非流式入口仍可。
+	lease, err := p.PickWait(context.Background(), nil, 0, 0)
+	if err != nil || lease.UID != "a" {
+		t.Fatalf("v1 非流式入口应仍可选到: lease=%v err=%v", lease, err)
+	}
+	lease.ReleaseSuccess(0)
+}
+
+// TestRiskLockOnNonStreamBlocksAllPicks：若 200109 在非流式（v1）路径上也命中，
+// 置 RiskLockAll，冷却期内整号退出选号（v1/v2 都选不到）；冷却过期后正常清掉标记。
+func TestRiskLockOnNonStreamBlocksAllPicks(t *testing.T) {
+	p := newTestPool(t, "a")
+	lease, err := p.Pick(nil, 0) // v1 非流式选到的租约
+	if err != nil {
+		t.Fatal(err)
+	}
+	kind := "risk_lock"
+	lease.Release(&kind, "200109", 0)
+	st, _ := p.Get("a")
+	if !st.RiskLockAll {
+		t.Fatalf("非流式命中 200109 应置 RiskLockAll: %+v", st)
+	}
+	if st.CooldownKind != "risk_lock" {
+		t.Fatalf("冷却类型应为 risk_lock: %+v", st)
+	}
+	if _, err := p.Pick(nil, 0); !errors.Is(err, ErrNoAccount) {
+		t.Fatalf("非流式也命中过 200109 时不该再被非流式选到，err=%v", err)
+	}
+	if _, err := p.PickV2(nil, 0); !errors.Is(err, ErrNoAccount) {
+		t.Fatalf("非流式也命中过 200109 时不该再被流式选到，err=%v", err)
+	}
+	if _, err := p.PickUID("a", 0); !errors.Is(err, ErrNoAccount) {
+		t.Fatalf("非流式也命中过 200109 时粘性入口也不该放行，err=%v", err)
+	}
+
+	// 冷却过期后恢复正常；下一次若只在流式命中，不再沿用「整号锁」。
+	p.Update("a", func(s *State) { s.CooldownUntil = 0 })
+	lease, err = p.PickV2(nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease.ReleaseSuccess(time.Millisecond)
+	st, _ = p.Get("a")
+	if st.RiskLockAll || st.RiskLockLevel != 0 || st.CooldownUntil != 0 {
+		t.Fatalf("冷却过期后的成功应清掉风控标记: %+v", st)
+	}
+
+	lease, err = p.PickV2(nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease.Release(&kind, "200109", 0)
+	st, _ = p.Get("a")
+	if st.RiskLockAll {
+		t.Fatalf("过期后重新在 v2 命中：不应沿用旧的整号锁标记: %+v", st)
+	}
+	if _, err := p.Pick(nil, 0); err != nil {
+		t.Fatalf("v2 命中后非流式仍应可用: %v", err)
 	}
 }
 
@@ -602,6 +758,55 @@ func TestStatePersistRoundTrip(t *testing.T) {
 	}
 	if st.InFlight != 0 {
 		t.Fatal("在途计数不该被持久化")
+	}
+}
+
+// TestStateRiskLockAllPersistAndExpiry 守 RiskLockAll 落盘/恢复：冷却未过期时
+// 重启后仍要整号退出选号；冷却已过期时 Restore 要清掉标记（不能带到下一次
+// 无关的请求上）。
+func TestStateRiskLockAllPersistAndExpiry(t *testing.T) {
+	dir := t.TempDir()
+	p := New(Config{StateFile: dir + "/state.json"})
+	p.SyncToDir([]*auth.Auth{{Data: auth.Data{UID: "a", AccessToken: "t"}}})
+	lease, err := p.Pick(nil, 0) // 非流式命中 200109
+	if err != nil {
+		t.Fatal(err)
+	}
+	kind := "risk_lock"
+	lease.Release(&kind, "200109", 0)
+	if err := p.Flush(); err != nil {
+		t.Fatal(err)
+	}
+
+	p2 := New(Config{StateFile: dir + "/state.json"})
+	p2.SyncToDir([]*auth.Auth{{Data: auth.Data{UID: "a", AccessToken: "t"}}})
+	if _, err := p2.Restore(dir + "/state.json"); err != nil {
+		t.Fatal(err)
+	}
+	st, _ := p2.Get("a")
+	if !st.RiskLockAll || st.CooldownKind != "risk_lock" {
+		t.Fatalf("RiskLockAll 未随状态恢复: %+v", st)
+	}
+	if _, err := p2.Pick(nil, 0); !errors.Is(err, ErrNoAccount) {
+		t.Fatalf("重启后冷却未过期，非流式也应被整号锁挡住: %v", err)
+	}
+
+	// 把冷却改成已过期再落盘恢复：标记与冷却都应被 Restore 清掉。
+	p2.Update("a", func(s *State) { s.CooldownUntil = time.Now().Add(-time.Minute).Unix() })
+	if err := p2.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	p3 := New(Config{StateFile: dir + "/state.json"})
+	p3.SyncToDir([]*auth.Auth{{Data: auth.Data{UID: "a", AccessToken: "t"}}})
+	if _, err := p3.Restore(dir + "/state.json"); err != nil {
+		t.Fatal(err)
+	}
+	st, _ = p3.Get("a")
+	if st.RiskLockAll || st.CooldownKind != "" {
+		t.Fatalf("过期恢复后应清掉风控标记: %+v", st)
+	}
+	if _, err := p3.PickV2(nil, 0); err != nil {
+		t.Fatalf("冷却过期后流式应恢复可选: %v", err)
 	}
 }
 
@@ -832,7 +1037,7 @@ func TestNoteTokenRenewedClearsOnlyAutoDisable(t *testing.T) {
 	p.mu.Lock()
 	st := p.states["a"]
 	for i := 0; i < 3; i++ {
-		p.applyPenaltyLocked(st, "session_dead", time.Now(), 0)
+		p.applyPenaltyLocked(st, "session_dead", time.Now(), 0, true)
 	}
 	p.mu.Unlock()
 	stA, _ := p.Get("a")

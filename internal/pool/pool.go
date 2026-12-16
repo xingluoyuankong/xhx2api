@@ -387,7 +387,7 @@ func (p *Pool) FirstAvailable() *auth.Auth {
 	defer p.mu.RUnlock()
 	now := time.Now()
 	for _, uid := range p.order {
-		if p.availableLocked(uid, now) {
+		if p.availableLocked(uid, now, false) {
 			return p.auths[uid]
 		}
 	}
@@ -395,7 +395,18 @@ func (p *Pool) FirstAvailable() *auth.Auth {
 }
 
 // availableLocked 判断账号当前是否可承接新请求（不看在途）。
-func (p *Pool) availableLocked(uid string, now time.Time) bool {
+//
+// allowRiskLock 表示本次选号是否允许「风控冷却中（risk_lock）」的号参选。
+// 风控锁（risk_lock / 200109）只锁流式：实测 200109 只出现在
+// /llm/v2/chat/completions（2026-12-15/16 两天 487 次全部 stream=true），同账号
+// 的非流式 chat 走 /llm/v1 照常 200 且不扣积分；把整号踢出选号等于白丢还能用的
+// 非流式容量（2026-12-16 用户决定）。所以：
+//   - risk_lock 冷却只把号从流式（v2）与生图（同样打 /llm/v2 网关，没有证据
+//     表明它像 v1 那样豁免 200109）的候选里摘掉；
+//   - 只有「允许风控号」（v1 非流式 chat）的选号放它参选；该号在非流式上也
+//     撞过 200109（RiskLockAll）时整号退出；
+//   - 其它冷却（plan_limit/soft_rate/gateway/熔断…）不分通道，照旧全挡。
+func (p *Pool) availableLocked(uid string, now time.Time, allowRiskLock bool) bool {
 	a := p.auths[uid]
 	st := p.states[uid]
 	if a == nil || st == nil {
@@ -405,8 +416,13 @@ func (p *Pool) availableLocked(uid string, now time.Time) bool {
 		return false
 	}
 	ts := now.Unix()
-	if st.CooldownUntil > ts || st.BreakerUntil > ts {
+	if st.BreakerUntil > ts {
 		return false
+	}
+	if st.CooldownUntil > ts {
+		if !allowRiskLock || st.CooldownKind != "risk_lock" || st.RiskLockAll {
+			return false
+		}
 	}
 	return true
 }
@@ -453,7 +469,8 @@ func (p *Pool) pickUID(uid string, minCredits int64, v2 bool) (*Lease, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	now := time.Now()
-	if !p.availableLocked(uid, now) {
+	// v1（v2=false）非流式 chat 不受风控冷却限制；v2 流式仍排除风控冷却中的号。
+	if !p.availableLocked(uid, now, !v2) {
 		return nil, ErrNoAccount
 	}
 	st := p.states[uid]
@@ -476,7 +493,7 @@ func (p *Pool) pickUID(uid string, minCredits int64, v2 bool) (*Lease, error) {
 func (p *Pool) Pick(exclude map[string]bool, minCredits int64) (*Lease, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.pickLocked(exclude, minCredits, false, false)
+	return p.pickLocked(exclude, minCredits, false, false, true)
 }
 
 // PickV2 与 Pick 相同，但额外按 v2 token 预算过滤：本分钟已打满的号跳过，
@@ -484,7 +501,7 @@ func (p *Pool) Pick(exclude map[string]bool, minCredits int64) (*Lease, error) {
 func (p *Pool) PickV2(exclude map[string]bool, minCredits int64) (*Lease, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.pickLocked(exclude, minCredits, false, true)
+	return p.pickLocked(exclude, minCredits, false, true, false)
 }
 
 // PickWait 与 Pick 相同，但「全部账号在途已满」时最多等 wait 再软回退。
@@ -492,7 +509,7 @@ func (p *Pool) PickV2(exclude map[string]bool, minCredits int64) (*Lease, error)
 // 这段时间不是空转：等的是别的请求结束、把在途名额还回来。
 // ctx 取消立刻返回（客户端断开时不要继续占位）。
 func (p *Pool) PickWait(ctx context.Context, exclude map[string]bool, minCredits int64, wait time.Duration) (*Lease, error) {
-	return p.pickWait(ctx, exclude, minCredits, wait, false)
+	return p.pickWait(ctx, exclude, minCredits, wait, false, true)
 }
 
 // PickWaitV2 与 PickWait 相同，但走 v2 预算过滤。
@@ -500,20 +517,26 @@ func (p *Pool) PickWait(ctx context.Context, exclude map[string]bool, minCredits
 // 预算耗尽（ErrV2Budget）不等待：预算按秒回填，等 2 秒只够补几百 token，
 // 而一次请求就是几万——等待只会让调用方白等再拿到同一个 429。
 func (p *Pool) PickWaitV2(ctx context.Context, exclude map[string]bool, minCredits int64, wait time.Duration) (*Lease, error) {
-	return p.pickWait(ctx, exclude, minCredits, wait, true)
+	return p.pickWait(ctx, exclude, minCredits, wait, true, false)
 }
 
-func (p *Pool) pickWait(ctx context.Context, exclude map[string]bool, minCredits int64, wait time.Duration, v2 bool) (*Lease, error) {
+// PickWaitSkipRiskLocked 与 PickWait 相同（不占 v2 预算），但风控冷却中的号
+// 也不参选：生图虽然也是非流式，但打的是 /llm/v2 网关（与流式同一个 v2 面），
+// 没有证据表明它像 v1 非流式 chat 那样豁免 200109，所以不享受放行。
+func (p *Pool) PickWaitSkipRiskLocked(ctx context.Context, exclude map[string]bool, minCredits int64, wait time.Duration) (*Lease, error) {
+	return p.pickWait(ctx, exclude, minCredits, wait, false, false)
+}
+
+func (p *Pool) pickWait(ctx context.Context, exclude map[string]bool, minCredits int64, wait time.Duration, v2, allowRiskLock bool) (*Lease, error) {
 	if wait <= 0 {
-		if v2 {
-			return p.PickV2(exclude, minCredits)
-		}
-		return p.Pick(exclude, minCredits)
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		return p.pickLocked(exclude, minCredits, false, v2, allowRiskLock)
 	}
 	deadline := time.Now().Add(wait)
 	for {
 		p.mu.Lock()
-		lease, err := p.pickLocked(exclude, minCredits, true, v2)
+		lease, err := p.pickLocked(exclude, minCredits, true, v2, allowRiskLock)
 		p.mu.Unlock()
 		if err == nil {
 			return lease, nil
@@ -523,10 +546,9 @@ func (p *Pool) pickWait(ctx context.Context, exclude map[string]bool, minCredits
 		}
 		if time.Now().After(deadline) {
 			// 等不到了：按老行为软回退（多排一个），宁可慢也别拒。
-			if v2 {
-				return p.PickV2(exclude, minCredits)
-			}
-			return p.Pick(exclude, minCredits)
+			p.mu.Lock()
+			defer p.mu.Unlock()
+			return p.pickLocked(exclude, minCredits, false, v2, allowRiskLock)
 		}
 		select {
 		case <-ctx.Done():
@@ -540,7 +562,8 @@ func (p *Pool) pickWait(ctx context.Context, exclude map[string]bool, minCredits
 //
 // requireUnder=true 时，所有账号都在途满会返回 ErrNoCapacity，由 PickWait 决定等不等。
 // v2=true 时额外按 v2 token 预算过滤候选（见 budget.go）。
-func (p *Pool) pickLocked(exclude map[string]bool, minCredits int64, requireUnder bool, v2 bool) (*Lease, error) {
+// allowRiskLock=true 允许风控冷却中（risk_lock）的号参选（仅 v1 非流式 chat）。
+func (p *Pool) pickLocked(exclude map[string]bool, minCredits int64, requireUnder bool, v2, allowRiskLock bool) (*Lease, error) {
 	now := time.Now()
 	candidates := make([]string, 0, len(p.order))
 	inflight := map[string]int{}
@@ -549,7 +572,7 @@ func (p *Pool) pickLocked(exclude map[string]bool, minCredits int64, requireUnde
 		if exclude != nil && exclude[uid] {
 			continue
 		}
-		if !p.availableLocked(uid, now) {
+		if !p.availableLocked(uid, now, allowRiskLock) {
 			continue
 		}
 		st := p.states[uid]
@@ -764,7 +787,7 @@ func (l *Lease) Release(kind *ErrKind, message string, latency time.Duration) {
 		return
 	}
 	l.once.Do(func() {
-		l.pool.release(l.UID, kind, message, latency, l.Started, l.need)
+		l.pool.release(l.UID, kind, message, latency, l.Started, l.need, l.v2)
 	})
 }
 
@@ -776,7 +799,7 @@ func (l *Lease) ReleaseSuccess(latency time.Duration) { l.Release(nil, "", laten
 // upstream 不依赖 pool，pool 也不 import upstream；两者用这个别名在 main 里桥接。
 type ErrKind = string
 
-func (p *Pool) release(uid string, kind *ErrKind, message string, latency time.Duration, started time.Time, need int64) {
+func (p *Pool) release(uid string, kind *ErrKind, message string, latency time.Duration, started time.Time, need int64, stream bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	st := p.states[uid]
@@ -827,6 +850,7 @@ func (p *Pool) release(uid string, kind *ErrKind, message string, latency time.D
 			st.LastError = ""
 			st.SoftRateLevel = 0
 			st.RiskLockLevel = 0
+			st.RiskLockAll = false
 			st.CooldownUntil = 0
 			st.CooldownKind = ""
 			st.CooldownNote = ""
@@ -840,7 +864,7 @@ func (p *Pool) release(uid string, kind *ErrKind, message string, latency time.D
 	st.Fail++
 	st.FailCount++
 	st.LastError = message
-	p.applyPenaltyLocked(st, *kind, now, need)
+	p.applyPenaltyLocked(st, *kind, now, need, stream)
 	p.markDirtyLocked()
 }
 
@@ -863,8 +887,12 @@ func cooldownUntil(now time.Time, d time.Duration) int64 {
 }
 
 // 账号级风控锁（200109）的冷却：实测约 7 小时自动解除，重试还可能加深风控。
-// 30 分钟起指数退避、封顶 8 小时；锁期内整号退出选号（包括仍能走 v1 的非流式），
-// 宁可少一个号也不要在风控眼里持续刷请求。
+// 30 分钟起指数退避、封顶 8 小时。
+//
+// 锁只暂停流式（v2）：实测 200109 只出现在 v2 流式，同账号走 v1 的非流式照常
+// 200 且不扣分，所以冷却期内该号仍可承接非流式请求（见 availableLocked）。
+// 非流式路径上的成功不清冷却、其它错误也不覆盖冷却槽（见 release /
+// applyPenaltyLocked）：否则短冷却一到就把号提前放回 v2，等于替上游解了锁。
 const (
 	riskLockBase = 30 * time.Minute
 	riskLockMax  = 8 * time.Hour
@@ -879,7 +907,13 @@ const (
 	planResidualCool    = 5 * time.Minute
 )
 
-func (p *Pool) applyPenaltyLocked(st *State, kind ErrKind, now time.Time, need int64) {
+func (p *Pool) applyPenaltyLocked(st *State, kind ErrKind, now time.Time, need int64, stream bool) {
+	// keepRisk：风控锁生效期间该号仍在承接非流式（v1）请求。非流式路径上的
+	// 其它错误（网关超时 / 排队 / 限流 / 额度 / 登录态 / 熔断）不能把冷却槽
+	// 改写成别的类型——那会让短冷却到期后该号被提前放回 v2 流式候选，等于
+	// 替上游解除了风控锁。这些分支仍做自己的簿记（PlanCap、SessionDead→
+	// Disabled、BreakerUntil），只是不动 CooldownUntil/CooldownKind/CooldownNote。
+	keepRisk := st.CooldownKind == "risk_lock" && st.CooldownUntil > now.Unix()
 	switch ErrKind(kind) {
 	case "plan_limit":
 		// 1000007 的真实含义是「本次请求预估消耗 > 余额」，不等于余额耗尽：
@@ -902,6 +936,9 @@ func (p *Pool) applyPenaltyLocked(st *State, kind ErrKind, now time.Time, need i
 					st.PlanCap = cap
 				}
 			}
+			if keepRisk {
+				return
+			}
 			st.CooldownUntil = cooldownUntil(now, planResidualCool)
 			st.CooldownKind = "plan_low"
 			st.CooldownNote = fmt.Sprintf("余额仅剩 %d，仅够小额请求（短冷却）", st.Credits)
@@ -914,6 +951,9 @@ func (p *Pool) applyPenaltyLocked(st *State, kind ErrKind, now time.Time, need i
 		if st.PlanBaseline <= 0 {
 			st.PlanBaseline = 1
 		}
+		if keepRisk {
+			return
+		}
 		cool := p.cfg.PlanCool
 		if cool <= 0 {
 			st.CooldownUntil = NextPlanReset(now).Unix()
@@ -925,6 +965,9 @@ func (p *Pool) applyPenaltyLocked(st *State, kind ErrKind, now time.Time, need i
 		st.CooldownKind = "plan_limit"
 		st.CooldownNote = "额度不足"
 	case "soft_rate":
+		if keepRisk {
+			return
+		}
 		// 指数退避：60s → 120s → 240s …，封顶 soft_rate_max。
 		st.SoftRateLevel++
 		cool := p.cfg.SoftRateBase << minInt(st.SoftRateLevel-1, 10)
@@ -935,6 +978,13 @@ func (p *Pool) applyPenaltyLocked(st *State, kind ErrKind, now time.Time, need i
 		st.CooldownKind = "soft_rate"
 		st.CooldownNote = fmt.Sprintf("限流，冷却 %s（第 %d 级退避）", shortDur(cool), st.SoftRateLevel)
 	case "risk_lock":
+		// 冷却已过期后重新命中：整号锁标记以本次命中的通道为准；冷却仍在生效
+		// （绑定前就在途的流式请求）时命中：保持非流式也一起锁，不降级。
+		if st.CooldownUntil <= now.Unix() {
+			st.RiskLockAll = !stream
+		} else if !stream {
+			st.RiskLockAll = true
+		}
 		st.RiskLockLevel++
 		cool := riskLockBase << minInt(st.RiskLockLevel-1, 10)
 		if cool > riskLockMax || cool <= 0 {
@@ -942,7 +992,11 @@ func (p *Pool) applyPenaltyLocked(st *State, kind ErrKind, now time.Time, need i
 		}
 		st.CooldownUntil = cooldownUntil(now, cool)
 		st.CooldownKind = "risk_lock"
-		st.CooldownNote = fmt.Sprintf("风控锁定（200109），冷却 %s（第 %d 级退避）", shortDur(cool), st.RiskLockLevel)
+		if st.RiskLockAll {
+			st.CooldownNote = fmt.Sprintf("风控锁定（200109，非流式同样被拒），冷却 %s（第 %d 级退避）", shortDur(cool), st.RiskLockLevel)
+		} else {
+			st.CooldownNote = fmt.Sprintf("风控锁定（200109，仅暂停流式），冷却 %s（第 %d 级退避）", shortDur(cool), st.RiskLockLevel)
+		}
 	case "session_dead":
 		st.SessionDead++
 		// 单次 401 可能只是 token 恰好过期（续期还能救）。连续 3 次才认为真失效。
@@ -950,7 +1004,7 @@ func (p *Pool) applyPenaltyLocked(st *State, kind ErrKind, now time.Time, need i
 			st.Disabled = true
 			st.AutoDisabled = true
 			st.CooldownNote = "登录态连续失效，已自动禁用"
-		} else {
+		} else if !keepRisk {
 			st.CooldownUntil = cooldownUntil(now, 2*time.Minute)
 			st.CooldownKind = "session_dead"
 			st.CooldownNote = fmt.Sprintf("登录态失效（第 %d 次），等待续期或重新登录", st.SessionDead)
@@ -964,20 +1018,31 @@ func (p *Pool) applyPenaltyLocked(st *State, kind ErrKind, now time.Time, need i
 				cool = p.cfg.BreakerMax
 			}
 			st.BreakerUntil = cooldownUntil(now, cool)
-			st.CooldownKind = "server"
-			st.CooldownNote = fmt.Sprintf("连续上游异常，熔断 %s", shortDur(cool))
+			if !keepRisk {
+				st.CooldownKind = "server"
+				st.CooldownNote = fmt.Sprintf("连续上游异常，熔断 %s", shortDur(cool))
+			}
 		}
 	case "gateway":
+		if keepRisk {
+			return
+		}
 		// 网关超时/502：换号，但不罚号（这是链路问题，不是账号问题）。
 		st.CooldownUntil = cooldownUntil(now, 15*time.Second)
 		st.CooldownKind = "gateway"
 		st.CooldownNote = "上游网关超时，短暂回避"
 	case "busy":
+		if keepRisk {
+			return
+		}
 		// 排队：换号，不罚号。
 		st.CooldownUntil = cooldownUntil(now, 45*time.Second)
 		st.CooldownKind = "busy"
 		st.CooldownNote = "上游模型排队，短暂回避"
 	case "not_found":
+		if keepRisk {
+			return
+		}
 		st.CooldownUntil = cooldownUntil(now, time.Minute)
 		st.CooldownKind = "not_found"
 		st.CooldownNote = "上游 404，短暂回避"
@@ -1079,6 +1144,7 @@ func (p *Pool) SetDisabled(uid string, disabled bool) bool {
 		st.CooldownUntil = 0
 		st.CooldownKind = ""
 		st.CooldownNote = ""
+		st.RiskLockAll = false
 		st.PlanBaseline = 0
 		st.PlanCap = 0
 		st.BreakerUntil = 0
@@ -1152,6 +1218,7 @@ func (p *Pool) Revive(uid string) bool {
 	st.FailCount = 0
 	st.SessionDead = 0
 	st.RiskLockLevel = 0
+	st.RiskLockAll = false
 	st.LastError = ""
 	p.markDirtyLocked()
 	return true
@@ -1217,7 +1284,8 @@ func (p *Pool) AvailableUIDs() []string {
 	now := time.Now()
 	out := make([]string, 0, len(p.order))
 	for _, uid := range p.order {
-		if p.availableLocked(uid, now) {
+		// 按「完整可用」口径列：风控冷却中的号只对 v1 非流式可用，不算全可用。
+		if p.availableLocked(uid, now, false) {
 			out = append(out, uid)
 		}
 	}

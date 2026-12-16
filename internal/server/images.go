@@ -922,7 +922,9 @@ func (h *Handler) serveImage(w http.ResponseWriter, r *http.Request, started tim
 		if tr != nil {
 			tr.attempts = attempt + 1
 		}
-		lease, perr := h.pickForRequest(r.Context(), "", excluded, imageRequestCredits, false)
+		// 生图打的是 /llm/v2 网关（与流式同一个 v2 面），不享受「风控锁只锁流式」
+		// 对 v1 非流式 chat 的放行：风控冷却中的号照样不参选。
+		lease, perr := h.cfg.Pool.PickWaitSkipRiskLocked(r.Context(), excluded, imageRequestCredits, h.cfg.QueueWait)
 		if perr != nil {
 			if lastErr == nil {
 				lastErr = perr

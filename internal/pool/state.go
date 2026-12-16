@@ -51,7 +51,12 @@ type State struct {
 	FailCount     int `json:"fail_count,omitempty"`
 	SoftRateLevel int `json:"soft_rate_level,omitempty"`
 	RiskLockLevel int `json:"risk_lock_level,omitempty"`
-	SessionDead   int `json:"session_dead,omitempty"`
+	// RiskLockAll 表示 200109 风控锁在非流式（v1）路径上也命中了。
+	// 实测 200109 只出现在 v2 流式（2026-12-15/16 共 13,653 条非流式请求 0 命中），
+	// risk_lock 冷却默认只把号从流式（v2）候选里摘掉、v1 非流式照常可用；一旦 v1
+	// 也撞上（上游收紧或账号被更严处置），置位后冷却期内整号退出选号。
+	RiskLockAll bool `json:"risk_lock_all,omitempty"`
+	SessionDead int  `json:"session_dead,omitempty"`
 
 	// InFlight 是当前在途请求数；不落盘（进程重启后所有在途都随旧进程消失）。
 	InFlight int `json:"-"`
@@ -110,6 +115,12 @@ func (p *Pool) Restore(path string) (int, error) {
 		}
 		if st.CooldownUntil <= now {
 			st.CooldownUntil, st.CooldownKind, st.CooldownNote, st.PlanBaseline = 0, "", "", 0
+			st.RiskLockAll = false
+		}
+		// RiskLockAll 只对风控冷却有意义：冷却已过期或被别的类型取代后不能残留，
+		// 否则旧状态里的「整号锁」标记会跟着账号一直带到下一次无关请求。
+		if st.CooldownKind != "risk_lock" {
+			st.RiskLockAll = false
 		}
 		if st.BreakerUntil <= now {
 			st.BreakerUntil = 0

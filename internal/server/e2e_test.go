@@ -812,6 +812,137 @@ func TestRiskLockSkipsTaskFallbackAndFixedPublicError(t *testing.T) {
 	}
 }
 
+// TestRiskLockedAccountStillServesNonStream 守「200109 只锁流式」：
+// 账号在 v2 流式撞 200109 进入风控冷却后，非流式走 v1 仍应选到同一个号并成功；
+// 这次成功不能清掉风控冷却——后续流式请求仍被挡且不会再打上游 v2。
+func TestRiskLockedAccountStillServesNonStream(t *testing.T) {
+	var v1Hits, v2Hits atomic.Int64
+	env := setupEnv(t, func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/v2/") {
+			v2Hits.Add(1)
+			writeJSON(w, 429, map[string]any{"error": map[string]any{
+				"code":    200109,
+				"message": "检测到异常调用或非官方客户端访问 [200109]",
+				"type":    "rate_limit_error",
+			}})
+			return
+		}
+		v1Hits.Add(1)
+		sseChat("raccoon-8c4485", "非流式正常")(w, r)
+	}, "1001")
+
+	// 1) 流式撞 200109：账号进风控冷却，客户端拿到固定 429。
+	streamReq := map[string]any{
+		"model": "raccoon-8c4485", "stream": true,
+		"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+	}
+	resp := env.post(t, "/v1/chat/completions", streamReq)
+	raw, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("流式 200109 应对外 429，实际 HTTP %d: %s", resp.StatusCode, raw)
+	}
+	if v2Hits.Load() != 1 || v1Hits.Load() != 0 {
+		t.Fatalf("首次流式应只打 v2 一次：v1=%d v2=%d", v1Hits.Load(), v2Hits.Load())
+	}
+
+	// 2) 非流式：账号仍在风控冷却，但 v1 不走风控面 → 必须选到它并成功。
+	resp = env.post(t, "/v1/chat/completions", map[string]any{
+		"model":    "raccoon-8c4485",
+		"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+	})
+	if resp.StatusCode != 200 {
+		raw, _ := io.ReadAll(resp.Body)
+		t.Fatalf("风控冷却期内非流式应仍成功，实际 HTTP %d: %s", resp.StatusCode, raw)
+	}
+	obj := readJSON(t, resp)
+	if obj["object"] != "chat.completion" {
+		t.Fatalf("非流式响应体异常: %v", obj)
+	}
+	if v1Hits.Load() != 1 {
+		t.Fatalf("非流式应命中 v1 一次，实际 %d", v1Hits.Load())
+	}
+
+	// 3) 非流式成功不能解除风控锁：再次流式仍被挡，且不再打上游 v2。
+	resp = env.post(t, "/v1/chat/completions", streamReq)
+	raw, _ = io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("风控冷却期内流式应被拒（503 no_account），实际 HTTP %d: %s", resp.StatusCode, raw)
+	}
+	if v2Hits.Load() != 1 {
+		t.Fatalf("风控冷却期内流式不应再打上游 v2：%d", v2Hits.Load())
+	}
+	for _, e := range env.pool.List() {
+		if e.UID == "1001" {
+			if e.CooldownKind != "risk_lock" {
+				t.Fatalf("非流式成功不应清掉风控冷却: %+v", e)
+			}
+			if e.Success != 1 || e.Fail < 1 {
+				t.Fatalf("非流式成功应正常记账（success=1）：%+v", e)
+			}
+		}
+	}
+	if st, ok := env.pool.Get("1001"); !ok || st.RiskLockLevel != 1 {
+		t.Fatalf("非流式成功不应清掉风控退避等级: %+v", st)
+	}
+}
+
+// TestRiskLockedAccountNonStreamFailureKeepsStreamLock：风控冷却期内非流式失败
+// （这里构造 v1 网关超时 504 → gateway 分类）不能把 risk_lock 冷却槽改写成 15s
+// 的 gateway 冷却，否则 15s 后该号会被放回流式候选；且熔断仍会挡整号。
+func TestRiskLockedAccountNonStreamFailureKeepsStreamLock(t *testing.T) {
+	var v1Hits, v2Hits atomic.Int64
+	env := setupEnv(t, func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/v2/") {
+			v2Hits.Add(1)
+			writeJSON(w, 429, map[string]any{"error": map[string]any{
+				"code": 200109, "message": "检测到异常调用 [200109]", "type": "rate_limit_error",
+			}})
+			return
+		}
+		v1Hits.Add(1)
+		// 504 网关超时：gateway（非流式侧偶发的链路问题）。
+		writeJSON(w, 504, map[string]any{"error": map[string]any{"message": "gateway timeout"}})
+	}, "1001")
+
+	// 先用流式把号打成 risk_lock。
+	resp := env.post(t, "/v1/chat/completions", map[string]any{
+		"model": "raccoon-8c4485", "stream": true,
+		"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+	})
+	_, _ = io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("首次流式应 429，实际 %d", resp.StatusCode)
+	}
+
+	// 非流式撞 v1 504：对外 504，但冷却槽必须保持 risk_lock。
+	resp = env.post(t, "/v1/chat/completions", map[string]any{
+		"model":    "raccoon-8c4485",
+		"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+	})
+	_, _ = io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusGatewayTimeout {
+		t.Fatalf("非流式 504 应对外 504，实际 %d", resp.StatusCode)
+	}
+	if v1Hits.Load() != 1 {
+		t.Fatalf("非流式应命中 v1: %d", v1Hits.Load())
+	}
+	for _, e := range env.pool.List() {
+		if e.UID == "1001" && e.CooldownKind != "risk_lock" {
+			t.Fatalf("非流式 gateway 错误覆盖了风控冷却槽: kind=%q note=%q", e.CooldownKind, e.CooldownNote)
+		}
+	}
+	// 流式仍被挡，不打上游 v2。
+	before := v2Hits.Load()
+	resp = env.post(t, "/v1/chat/completions", map[string]any{
+		"model": "raccoon-8c4485", "stream": true,
+		"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+	})
+	_, _ = io.ReadAll(resp.Body)
+	if resp.StatusCode == 200 || v2Hits.Load() != before {
+		t.Fatalf("非流式 gateway 失败后流式仍应被风控锁挡住：HTTP %d, v2 %d->%d", resp.StatusCode, before, v2Hits.Load())
+	}
+}
+
 // TestV2BudgetShapesStreamTraffic 守单账号 v2 token 预算（P0-1）：
 // 流式请求预扣预算、结束后按真实 usage 对齐；预算耗尽的号退出 v2 选号，
 // 全池耗尽且配置拒绝时对外 429（固定文案），非流式 v1 不受影响。

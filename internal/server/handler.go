@@ -1560,10 +1560,11 @@ const chatRateRetryDelay = 2 * time.Second
 // soft_rate / server / gateway / busy / not_found 是 v2 通道自身的瞬时问题，
 // task 走另一套服务仍可能成功；client（参数错）、plan_limit（积分不足）、
 // session_dead（登录失效）打 task 只会得到同样的错，还白扣一次积分。
-// risk_lock（200109 账号级风控）同样不兜底：锁的是账号而不是 v2 通道，task
-// 每号只有 1 个 running 名额、按时长扣分；开着兜底会让每个流式请求都先撞一次
-// 200109 再切 task（2026-12-15 10:07 线上 attempt=2 WARN 的来源），还持续给
-// 风控喂流量。正确动作是长冷却账号 + 换号。
+// risk_lock（200109 账号级风控）同样不兜底：它是打在账号流式面上的限制（只暂
+// 停该号的流式请求，非流式 v1 不受影响），task 仍是同账号的流式输出通道，切
+// 过去等于拿同一账号继续撞；task 每号只有 1 个 running 名额、按时长扣分，开着
+// 兜底会让每个流式请求都先撞一次 200109 再切 task（2026-12-15 10:07 线上
+// attempt=2 WARN 的来源），还持续给风控喂流量。正确动作是暂停该号流式 + 换号。
 func streamTaskFallbackEligible(kind pool.ErrKind) bool {
 	switch kind {
 	case "soft_rate", "server", "gateway", "busy", "not_found":
