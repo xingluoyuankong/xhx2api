@@ -53,6 +53,29 @@ tag 与 `latest`（默认分支）。
   不换号、不罚号，`pool.release` 对 `content_filter` 与 `client` 一样只留 `last_error`、
   不计入账号 Total/Fail（否则一次用户发敏感词就把好号降权）。测试
   `TestClassify`、`TestPublicStreamErrorContentFilter`、`TestSensitiveWordsPublicErrorIsContentFilter`；
+- **上下文超限单列 `upstream.ErrContextLimit`（`context_length_exceeded`，2026-12-16 线上实测）**：
+  上游回 HTTP 400，实测多套文案（不同上游后端）：`Input exceeds the context limit (1048568 tokens)`、
+  `Range of input length should be [1, 1048576]`、`ContextWindowExceededError: ... maximum context
+  length is 1048576 tokens ... reduce the length of the messages`；另有 413
+  `Exceeded limit on max bytes to request body : 16777216` 归 `request_too_large`。超大
+  `/v1/responses` 输入（sn-deepseek-v4-1-flash-1214，5~20MB 请求体）的 400 要等 5.4~154 秒才回。
+  `contextLimitSignal` 在 `Classify` 与 `classifyErrorText` 里判，排在通用 `ErrClient` 之前；
+  不换号、不罚号，`pool.release` 同 `client` 一样只留 `last_error`、不进账号 Total/Fail/FailCount。
+  对外三个协议统一 400 + `code=context_length_exceeded` + `type=invalid_request_error` + 固定文案
+  「请求输入超过模型的上下文上限，请缩短输入或减少对话历史后重试」，不回显上游原文/阈值。
+  **选号前快速拒绝**：目录 `context_length` 已知时，`chatCompletions` 用
+  `estimateChatInputTokens`（`server/context_limit.go`：字母/空白约 /4、数字标点约 /2.5、
+  非 ASCII ×0.6，只数 messages/tools 文本，跳过图片 data URI）估输入，加上请求的输出额度
+  `outboundMaxTokens`（先按目录 `max_output_tokens` 钳回，避免误伤会被上游钳回成功的请求）；
+  `input 估算 + 输出额度 > 目录 context_length` 直接 400，不调用上游、不动账号池。阈值用目录
+  上限（1.0 倍，不再乘 1.2 余量）：目录值是公开契约，上游真实硬上限 1,048,576 比目录
+  1,000,000 略宽，超过目录先拒只是边界（1.0~1.048M 区间）可能提前拒、不会误伤公开窗口内请求；
+  估值对代码/数字类文本偏低估，漏放的仍由上游拒绝并走上面的分类。`reqlog.Event` 记
+  `request_bytes`/`estimated_input_tokens` 供校准阈值。测试 `TestClassify`、
+  `TestPublicStreamErrorContextLimit`、`TestContextLimitPublicErrorIsContextLengthExceeded`、
+  `TestContextLimitFastFail`、`TestEstimateChatInputTokensSkipsImageData`、
+  `TestContextLimitReleaseDoesNotPunish`、`TestContextLimitMaxOutputBudget`、
+  `TestUpstreamRequestTooLargePublicError`；
 - **额度冷却自动解冻只认「余额比冷却基线高」（`pool.State.PlanBaseline`）**：
   `plan_limit` 是「本次请求预估消耗 > 余额」，被冷却号余额往往仍为正数（几十分残值），
   按「余额 > 0」解冻会让它在每次重启/余额刷新被放出来再撞 1000007、重算 12h 冷却

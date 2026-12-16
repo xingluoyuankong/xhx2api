@@ -709,6 +709,23 @@ func TestClientErrorDoesNotPunish(t *testing.T) {
 	}
 }
 
+func TestContextLimitReleaseDoesNotPunish(t *testing.T) {
+	p := newTestPool(t, "a")
+	lease, _ := p.Pick(nil, 0)
+	kind := "context_length_exceeded"
+	lease.Release(&kind, "input exceeds context limit", 0)
+	st, _ := p.Get("a")
+	if st.CooldownUntil != 0 || st.Disabled || st.Fail != 0 || st.FailCount != 0 || st.Total != 0 {
+		t.Fatalf("上下文超限不该罚号或进账号统计: %+v", st)
+	}
+	if st.LastError == "" {
+		t.Fatal("应保留 last_error 供排障")
+	}
+	if _, err := p.Pick(nil, 0); err != nil {
+		t.Fatalf("仍应可选: %v", err)
+	}
+}
+
 func TestPickUIDAndPause(t *testing.T) {
 	p := newTestPool(t, "a", "b")
 	lease, err := p.PickUID("b", 0)

@@ -146,7 +146,7 @@ func parseSSELine(data string) sseEvent {
 		if class == ErrSoftRate || class == ErrRiskLock {
 			status = http.StatusTooManyRequests
 		}
-		if class == ErrContentFilter {
+		if class == ErrContentFilter || class == ErrContextLimit {
 			status = http.StatusBadRequest
 		}
 		msg := text(chunk, "message", "msg")
@@ -172,7 +172,7 @@ func statusOfError(chunk, errObj map[string]any) int {
 	if c == ErrSoftRate || c == ErrRiskLock {
 		return http.StatusTooManyRequests
 	}
-	if c == ErrContentFilter {
+	if c == ErrContentFilter || c == ErrContextLimit {
 		return http.StatusBadRequest
 	}
 	return 502
@@ -191,6 +191,9 @@ func classifyErrorText(raw string) ErrKind {
 	}
 	if sensitiveWordsSignal(lower) {
 		return ErrContentFilter
+	}
+	if contextLimitSignal(lower) {
+		return ErrContextLimit
 	}
 	if modelMissingSignal(lower) {
 		return ErrModelMissing
@@ -233,6 +236,8 @@ func messageOf(kind ErrKind) string {
 		return "请求的模型不存在或已下线"
 	case ErrContentFilter:
 		return "请求内容包含敏感词，被上游内容审核拒绝"
+	case ErrContextLimit:
+		return "请求输入超过模型的上下文上限"
 	}
 	return "上游拒绝了本次请求"
 }
@@ -699,6 +704,8 @@ func publicStreamError(k ErrKind) (code, typ, msg string) {
 		return "invalid_request", "invalid_request_error", "上游拒绝了本次请求（参数不合法）"
 	case ErrContentFilter:
 		return "content_filter", "invalid_request_error", "请求内容包含敏感词，被上游内容审核拒绝，请修改内容后重试"
+	case ErrContextLimit:
+		return "context_length_exceeded", "invalid_request_error", "请求输入超过模型的上下文上限，请缩短输入或减少对话历史后重试"
 	case ErrSessionDead:
 		return "account_session_expired", "server_error", "上游账号登录态已失效，请重新登录"
 	}

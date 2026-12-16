@@ -921,13 +921,14 @@ func (p *Pool) release(uid string, kind *ErrKind, message string, latency time.D
 		st.V2InFlight--
 	}
 	now := time.Now()
-	// client / none / content_filter 不是账号的问题：客户端传错参数（400）、
-	// 请求内容命中敏感词审核，或无法归类的错误，只留 last_error 供排障，
+	// client / none / content_filter / context_length_exceeded 不是账号的问题：
+	// 客户端传错参数（400）、请求内容命中敏感词审核、输入超过上下文上限，或无法
+	// 归类的错误，只留 last_error 供排障，
 	// **整条不进账号统计**——不计 Total/Fail/FailCount、不参与平均延迟、不触发降权。
 	// 否则下游一个错参数就能把好号喂到 DegradeThresh，账号页的成功率也失去意义
 	// （2026-11-02 线上：16 条 temperature 400 给 5 个号各记了失败，成功率被拖到
-	// 21%-35%；2026-12-16 敏感词同理）。
-	if kind != nil && (*kind == "client" || *kind == "none" || *kind == "content_filter") {
+	// 21%-35%；2026-12-16 敏感词、上下文超限同理）。
+	if kind != nil && (*kind == "client" || *kind == "none" || *kind == "content_filter" || *kind == "context_length_exceeded") {
 		st.LastError = message
 		p.markDirtyLocked()
 		return

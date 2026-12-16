@@ -57,6 +57,14 @@ func TestClassify(t *testing.T) {
 		// 反例：其它业务码/普通参数错不能被当成敏感词审核。
 		{400, `{"code":1000410,"message":"invalid parameter: temperature"}`, ErrClient},
 		{400, `{"message":"invalid request body"}`, ErrClient},
+		// 上下文超限（2026-12-16 线上实测 sn-deepseek-v4-1-flash-1214）：
+		// 请求输入过长，单列 context_length_exceeded，不落进通用 client。
+		{400, `{"error":{"code":"400","message":"Input exceeds the context limit (1048568 tokens). Please shorten the input. Request id: 021797425498429b4e0bc0073cada600bba6770fad31d81c2adb3","param":"","type":"BadRequest"}}`, ErrContextLimit},
+		{400, `{"error":{"code":"400","message":"data: {\"error\":{\"code\":\"invalid_parameter_error\",\"param\":null,\"message\":\"Range of input length should be [1, 1048576]\",\"type\":\"invalid_request_error\"},\"id\":\"chatcmpl-1f23828f-4dc4-9bdb-840e-5401c25667df\"}}`, ErrContextLimit},
+		{400, `{"error":{"code":"400","message":"litellm.ContextWindowExceededError: litellm.BadRequestError: ContextWindowExceededError: Custom_raccoonException - This model's maximum context length is 1048576 tokens. However, you requested 3799020 tokens (3799004 in the messages, 16 in the completion). Please reduce the length of the messages or completion.","param":null,"type":"invalid_request_error"}}`, ErrContextLimit},
+		{400, `{"error":{"message":"This model's maximum context length is 128000 tokens."}}`, ErrContextLimit},
+		{400, `{"message":"prompt is too long"}`, ErrContextLimit},
+		{400, `{"message":"上下文长度超出上限"}`, ErrContextLimit},
 		// 关键反例：上下文超限不该判欠费。
 		{400, `{"message":"context window is insufficient for this model"}`, ErrClient},
 		// 关键反例：max_tokens 不该判登录态失效。
@@ -78,7 +86,6 @@ func TestClassify(t *testing.T) {
 func TestClassifyDoesNotBlameAccountForParams(t *testing.T) {
 	// 这些报文历史上都曾把好号误伤成 12 小时冷却或自动禁用。
 	for _, body := range []string{
-		`{"message":"context length exceeded maximum"}`,
 		`{"message":"insufficient context window"}`,
 		`{"message":"max_tokens is too large"}`,
 		`{"message":"invalid token in request body"}`,
@@ -86,6 +93,10 @@ func TestClassifyDoesNotBlameAccountForParams(t *testing.T) {
 		if kind := Classify(400, body); kind != ErrClient {
 			t.Fatalf("%q 被判成 %s，会误伤账号", body, kind)
 		}
+	}
+	// 上下文超限同样不能罚号：单列 ErrContextLimit，但必须是 Minor（不冷却/不熔断）。
+	if kind := Classify(400, `{"message":"context length exceeded maximum"}`); kind != ErrContextLimit || !kind.Minor() {
+		t.Fatalf("上下文超限 = %s，应是不罚号的 context_length_exceeded", kind)
 	}
 }
 
@@ -124,6 +135,11 @@ func TestParseSSELine(t *testing.T) {
 	if ev.Kind != sseError || ev.Class != ErrContentFilter || ev.Status != 400 {
 		t.Fatalf("100041 错误帧 = %+v", ev)
 	}
+	// 流内上下文超限同样归 context_length_exceeded + 400。
+	ev = parseSSELine(`{"error":{"code":"400","message":"Input exceeds the context limit (1048568 tokens). Please shorten the input.","type":"invalid_request_error"}}`)
+	if ev.Kind != sseError || ev.Class != ErrContextLimit || ev.Status != 400 {
+		t.Fatalf("上下文超限错误帧 = %+v", ev)
+	}
 }
 
 // TestPublicStreamErrorContentFilter 守流已开始后的敏感词错误帧：
@@ -134,6 +150,18 @@ func TestPublicStreamErrorContentFilter(t *testing.T) {
 		t.Fatalf("publicStreamError(ErrContentFilter) = %q/%q/%q", code, typ, msg)
 	}
 	if !strings.Contains(msg, "敏感词") || strings.Contains(msg, "sensitive_words") {
+		t.Fatalf("公开文案应是固定中文提示: %q", msg)
+	}
+}
+
+// TestPublicStreamErrorContextLimit 守流已开始后的上下文超限错误帧：
+// 对外四键是 context_length_exceeded / invalid_request_error，文案点明缩短输入且不回显上游原文。
+func TestPublicStreamErrorContextLimit(t *testing.T) {
+	code, typ, msg := publicStreamError(ErrContextLimit)
+	if code != "context_length_exceeded" || typ != "invalid_request_error" {
+		t.Fatalf("publicStreamError(ErrContextLimit) = %q/%q/%q", code, typ, msg)
+	}
+	if !strings.Contains(msg, "上下文上限") || strings.Contains(msg, "1048") || strings.Contains(msg, "context limit") {
 		t.Fatalf("公开文案应是固定中文提示: %q", msg)
 	}
 }

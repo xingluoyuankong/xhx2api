@@ -27,6 +27,9 @@ func (h *Handler) responses(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", "read body: "+err.Error())
 		return
 	}
+	if tr := traceFrom(r.Context()); tr != nil {
+		tr.requestBytes = int64(len(body))
+	}
 	chatBody, err := responsesToChat(body)
 	if err != nil {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", err.Error())

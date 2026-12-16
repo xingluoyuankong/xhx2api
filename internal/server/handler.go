@@ -349,6 +349,11 @@ type requestTrace struct {
 	egressIP string
 	// c2pa 是生图响应的 C2PA 签名者，只有 images 协议会填（见 images_url.go）。
 	c2pa string
+	// requestBytes / estimatedInput 是入站请求体字节数（原始请求体，协议转换前）
+	// 与输入 token 粗估（口径同 context_limit.go）：请求正文不落盘，留这两个数
+	// 用于识别巨请求与校准上下文预检的阈值。
+	requestBytes   int64
+	estimatedInput int64
 }
 
 func traceFrom(ctx context.Context) *requestTrace {
@@ -370,6 +375,7 @@ func (t *requestTrace) event(status int) reqlog.Event {
 		UsageMissing: t.usageMissing(),
 		Stream:       t.stream, Attempts: t.attempts, Rotations: t.rotations,
 		ClientIP: t.clientIP, EgressIP: t.egressIP, UserAgent: t.userAgent, C2PASigner: t.c2pa,
+		RequestBytes: t.requestBytes, EstimatedInputTokens: t.estimatedInput,
 	}
 }
 
@@ -970,6 +976,11 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", "read body: "+err.Error())
 		return
 	}
+	if tr != nil && tr.requestBytes == 0 {
+		// 协议桥入口（messages / responses）已在读原始请求体时填过，别用转换后的
+		// chat 体大小覆盖。
+		tr.requestBytes = int64(len(body))
+	}
 	req, payload, repeated, err := decodeChatBody(body)
 	if err != nil {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", "invalid JSON: "+err.Error())
@@ -1026,6 +1037,32 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// 残值留给小额请求（余额耗尽前继续发挥）。流式另有 v2 最低余额门槛；
 	// 目录未加载/模型不在目录时按 x1 保守估计。
 	mi, modelKnown := h.cfg.Upstream.ResolveModel(model)
+	// 输入（+ 请求的输出额度）超过模型上下文上限：选号前直接 400，不白等上游
+	// 5~154 秒的预处理拒绝，也不占账号并发。估算与阈值的取舍见 context_limit.go。
+	if modelKnown && mi.ContextWindow > 0 {
+		est := estimateChatInputTokens(body)
+		if tr != nil {
+			tr.estimatedInput = est
+		}
+		maxOut := int64(outboundMaxTokens(payload))
+		if maxOut > 0 && mi.MaxOutput > 0 && maxOut > mi.MaxOutput {
+			// 超过目录 max_output_tokens 的填法会被上游区间钳回（见 clampMaxTokens），
+			// 先按目录上限钳，别把「本来能钳回去成功」的请求误判成超限。
+			maxOut = mi.MaxOutput
+		}
+		if contextLimitExceeded(est, maxOut, mi.ContextWindow) {
+			refErr := &upstream.Error{Kind: upstream.ErrContextLimit, Status: http.StatusBadRequest,
+				Msg: fmt.Sprintf("请求输入估算约 %d tokens + 输出额度 %d，超过模型上下文上限 %d，未调用上游快速拒绝", est, maxOut, mi.ContextWindow)}
+			kind := upstream.ErrContextLimit.String()
+			if tr != nil {
+				tr.errKind, tr.errMsg = kind, refErr.Msg
+			}
+			log.Printf("WARN: [chat] model=%s %s", model, refErr.Msg)
+			status, code, msg := errorResponse(refErr, kind, h.cfg.Pool.Counts())
+			writeOpenAIError(w, status, code, msg)
+			return
+		}
+	}
 	needCredits := requestMinCredits(body, mi.Credits, modelKnown, upstreamStream)
 	// max_tokens 严格透传客户端值后，很小的额度会让思考型模型一帧不吐
 	// （空流）。空流要按「预算不足」处理，不能当账号/上游故障去换号、罚号
@@ -1707,6 +1744,12 @@ func errorResponse(err error, kind pool.ErrKind, counts pool.Counts) (int, strin
 			if status < 400 || status >= 500 {
 				status = http.StatusBadRequest
 			}
+			if status == http.StatusRequestEntityTooLarge {
+				// 上游（LiteLLM）对超大请求体回的 413：说「参数不合法」会误导调用方去
+				// 改字段，真正该做的是缩短输入（2026-12-16 实测 20MB 请求体回 413
+				// Exceeded limit on max bytes to request body : 16777216）。
+				return status, "request_too_large", "请求体过大，超过了上游上限，请缩短输入或减少对话历史后重试"
+			}
 			return status, "upstream_rejected", "上游拒绝了本次请求（参数不合法）"
 		case upstream.ErrModelMissing:
 			return http.StatusBadRequest, "model_not_found", "请求的模型不存在或已下线；可用模型见 GET /v1/models"
@@ -1715,6 +1758,11 @@ func errorResponse(err error, kind pool.ErrKind, counts pool.Counts) (int, strin
 			// 请求内容的问题，硬回 400 + content_filter，别让调用方按「参数不合法」
 			// 去改 temperature/model。原文（含 biz_code、请求 ID）只进日志与面板明细。
 			return http.StatusBadRequest, "content_filter", "请求内容包含敏感词，被上游内容审核拒绝，请修改内容后重试"
+		case upstream.ErrContextLimit:
+			// 输入超过模型上下文上限：可能是上游报的（含 1048568 tokens 这类内部
+			// 阈值与请求 ID），也可能是网关选号前预估后快速拒绝的。对外统一
+			// 400 context_length_exceeded，文案点明缩短输入，不回显上游原文。
+			return http.StatusBadRequest, "context_length_exceeded", contextLimitPublicMsg
 		default:
 			return http.StatusBadGateway, "upstream_error", "上游返回错误，请稍后重试"
 		}
@@ -1737,6 +1785,8 @@ func errorResponse(err error, kind pool.ErrKind, counts pool.Counts) (int, strin
 		return http.StatusServiceUnavailable, "account_session_expired", "上游账号登录态已失效，请重新登录"
 	case "gateway":
 		return http.StatusGatewayTimeout, "upstream_timeout", "上游响应超时，请稍后重试"
+	case "context_length_exceeded":
+		return http.StatusBadRequest, "context_length_exceeded", contextLimitPublicMsg
 	}
 	return http.StatusBadGateway, "proxy_error", "网关转发失败，请稍后重试"
 }

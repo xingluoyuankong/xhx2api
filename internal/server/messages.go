@@ -35,6 +35,9 @@ func (h *Handler) messages(w http.ResponseWriter, r *http.Request) {
 		writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", "read body: "+err.Error())
 		return
 	}
+	if tr := traceFrom(r.Context()); tr != nil {
+		tr.requestBytes = int64(len(body))
+	}
 	chatBody, err := messagesToChat(body)
 	if err != nil {
 		writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", err.Error())

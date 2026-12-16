@@ -120,6 +120,7 @@ const (
 	ErrGateway                      // 502/504 → 不罚号不换号
 	ErrModelMissing                 // 请求的模型不存在/已下线 → 不罚号不换号，4xx
 	ErrContentFilter                // 请求内容命中上游敏感词审核 → 不罚号不换号，4xx content_filter
+	ErrContextLimit                 // 请求输入超过模型上下文上限 → 不罚号不换号，4xx context_length_exceeded
 )
 
 // String 供日志与面板展示。
@@ -149,6 +150,8 @@ func (k ErrKind) String() string {
 		return "model_missing"
 	case ErrContentFilter:
 		return "content_filter"
+	case ErrContextLimit:
+		return "context_length_exceeded"
 	default:
 		return "none"
 	}
@@ -157,7 +160,7 @@ func (k ErrKind) String() string {
 // Minor 报告这类错误是否「轻」：换号重试有意义，但不该惩罚账号。
 func (k ErrKind) Minor() bool {
 	switch k {
-	case ErrBusy, ErrReasoningLoop, ErrGateway, ErrClient, ErrNone, ErrModelMissing, ErrContentFilter:
+	case ErrBusy, ErrReasoningLoop, ErrGateway, ErrClient, ErrNone, ErrModelMissing, ErrContentFilter, ErrContextLimit:
 		return true
 	}
 	return false
@@ -332,6 +335,43 @@ func sensitiveWordsSignal(lower string) bool {
 	return false
 }
 
+// contextLimitSignal 文案里是否在说「请求输入超过模型上下文上限」。
+//
+// 2026-12-16 线上实测 sn-deepseek-v4-1-flash-1214 对超大 /v1/responses 输入
+// 返回 HTTP 400，文案有两种：
+//
+//	Input exceeds the context limit (1048568 tokens). Please shorten the input. ...
+//	Range of input length should be [1, 1048576]
+//
+// 这类错误是请求本身的问题：不罚号、不换号，但必须与通用 client（对外文案是
+// 「参数不合法」）分开，调用方才知道该缩短输入。网关在选号前还会按目录的
+// context_length 估算输入做快速拒绝（见 server/context_limit.go）。
+func contextLimitSignal(lower string) bool {
+	for _, s := range []string{
+		"input exceeds the context limit",
+		"range of input length should be",
+		"context_length_exceeded",
+		"contextwindowexceedederror",
+		"maximum context length",
+		"context length exceeded",
+		"reduce the length of the messages",
+		"exceeds the context window",
+		"context window exceeded",
+		"prompt is too long",
+		"input is too long",
+	} {
+		if strings.Contains(lower, s) {
+			return true
+		}
+	}
+	for _, s := range []string{"超出上下文", "上下文长度超", "上下文超限", "上下文窗口超", "输入过长"} {
+		if strings.Contains(lower, s) {
+			return true
+		}
+	}
+	return false
+}
+
 // Classify 按 HTTP 状态与正文判定错误类别。
 func Classify(status int, body string) ErrKind {
 	lower := strings.ToLower(body)
@@ -348,6 +388,9 @@ func Classify(status int, body string) ErrKind {
 	// 参数类错误必须先判：上游对未知字段严格校验，常常用 5xx 返回
 	// （实测 "Unexpected keyword argument 'title'" → HTTP 500）。先判 5xx
 	// 就会把它记成 server，一次参数错误就把好号熔断。
+	if status >= 400 && contextLimitSignal(lower) {
+		return ErrContextLimit
+	}
 	if status >= 400 && paramErrorSignal(lower) {
 		return ErrClient
 	}

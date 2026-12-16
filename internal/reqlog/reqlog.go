@@ -68,6 +68,11 @@ type Event struct {
 	// 官方之间切换。不记这一列，就只能靠事后扫图猜分布；空串表示这次
 	// 响应没有任何溯源凭证，"未知"与"没有"必须分开看（沿用 UsageMissing 的教训）。
 	C2PASigner string `json:"c2pa_signer,omitempty"`
+	// RequestBytes 是入站请求体字节数；EstimatedInputTokens 是网关按字符粗估的
+	// 输入 token 数（与上下文超限预检同一口径）。正文不落盘，只留这两个数用于
+	// 识别巨请求、排障与校准预检阈值。
+	RequestBytes         int64 `json:"request_bytes,omitempty"`
+	EstimatedInputTokens int64 `json:"estimated_input_tokens,omitempty"`
 }
 
 // ModelMetric 是按模型聚合。
