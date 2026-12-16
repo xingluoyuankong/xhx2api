@@ -39,7 +39,13 @@ func TestWSHandlerProtocol(t *testing.T) {
 		t.Fatalf("dial: %v", err)
 	}
 	defer conn.Close()
-	rw := rwPair{Reader: br, Writer: conn}
+	// ws.Dial 在服务端握手后没立刻附带数据时 br 返回 nil（pbufio.PutReader 的分支，
+	// CI 上曾因直接塞进 io.Reader 得到 nil *bufio.Reader 而 SIGSEGV）；没有缓冲就读 conn。
+	var reader io.Reader = conn
+	if br != nil {
+		reader = br
+	}
+	rw := rwPair{Reader: reader, Writer: conn}
 
 	// 首个事件必须是 state（attach 时补发的当前状态）。
 	payload, op, err := wsutil.ReadServerData(rw)
