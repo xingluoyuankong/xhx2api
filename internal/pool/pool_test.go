@@ -427,8 +427,55 @@ func TestRiskLockLongCooldownAndBackoff(t *testing.T) {
 	}
 	lease.ReleaseSuccess(time.Millisecond)
 	st, _ = p.Get("a")
-	if st.RiskLockLevel != 0 || st.CooldownUntil != 0 {
+	if st.RiskLockLevel != 0 || st.CooldownUntil != 0 || st.RiskBase != "" {
 		t.Fatalf("成功后没清零: %+v", st)
+	}
+}
+
+// TestRiskLockBaseMarkerSurvivesRestart 守 risk_base 标记落盘：6h 基数写入的
+// 冷却带标记，重启恢复时原样保留剩余时长（哪怕只剩不足 3h），不再按剩余
+// 时长补满——否则 12h 冷却剩 2h 时重启会被再推回 12h，白等 10h。
+func TestRiskLockBaseMarkerSurvivesRestart(t *testing.T) {
+	dir := t.TempDir()
+	p := New(Config{StateFile: dir + "/state.json"})
+	p.SyncToDir([]*auth.Auth{{Data: auth.Data{UID: "a", AccessToken: "t"}}})
+	lease, err := p.PickV2(nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kind := "risk_lock"
+	lease.Release(&kind, "200109", 0)
+	st, _ := p.Get("a")
+	if st.RiskBase != riskBaseVersion {
+		t.Fatalf("6h 基数写入的风控冷却应带 risk_base=%q: %+v", riskBaseVersion, st)
+	}
+	// 再撞一次升到第 2 级（12h），然后模拟已过 10h、只剩 2h 时重启。
+	p.Update("a", func(s *State) { s.CooldownUntil = 0 })
+	lease, err = p.PickV2(nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease.Release(&kind, "200109", 0)
+	st, _ = p.Get("a")
+	if st.RiskLockLevel != 2 {
+		t.Fatalf("退避等级应升到 2，got %d", st.RiskLockLevel)
+	}
+	short := time.Now().Add(2 * time.Hour).Unix()
+	p.Update("a", func(s *State) { s.CooldownUntil = short })
+	if err := p.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	p2 := New(Config{StateFile: dir + "/state.json"})
+	p2.SyncToDir([]*auth.Auth{{Data: auth.Data{UID: "a", AccessToken: "t"}}})
+	if _, err := p2.Restore(dir + "/state.json"); err != nil {
+		t.Fatal(err)
+	}
+	st, _ = p2.Get("a")
+	if st.CooldownUntil != short {
+		t.Fatalf("带标记的风控冷却重启不应被延长: got %d want %d", st.CooldownUntil, short)
+	}
+	if st.RiskBase != riskBaseVersion {
+		t.Fatalf("risk_base 标记未随状态恢复: %+v", st)
 	}
 }
 
@@ -1174,71 +1221,67 @@ func TestV2MaxInFlightDoesNotBlockV1(t *testing.T) {
 }
 
 // TestRestoreExtendsShortLegacyRiskLock 守升级迁移：旧版按 30m 基数写的
-// risk_lock 冷却剩余不足 6h，重启恢复时补足到 6h，避免马上回到 v2 重撞。
+// risk_lock（无 risk_base 标记、note 是旧基数时长）重启恢复时补足到该等级
+// 应有的冷却；带标记或本标记上线前由 6h 基数写入的存量，一律不再延长时长。
 func TestRestoreExtendsShortLegacyRiskLock(t *testing.T) {
 	dir := t.TempDir()
 	path := dir + "/state.json"
-	now := time.Now()
-	shortUntil := now.Add(15 * time.Minute).Unix()
-	raw := `{"saved_at":"2026-01-01T00:00:00Z","pool":[{"uid":"a","cooldown_until":` +
-		itoa64(shortUntil) + `,"cooldown_kind":"risk_lock","cooldown_note":"风控锁定（200109），冷却 30m（第 1 级退避）","risk_lock_level":1}]}`
-	if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
-		t.Fatal(err)
-	}
 	p := newTestPool(t, "a")
 	p.Configure(func(c *Config) { c.StateFile = path })
-	if _, err := p.Restore(path); err != nil {
-		t.Fatal(err)
+	writeAndRestore := func(raw string) State {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := p.Restore(path); err != nil {
+			t.Fatal(err)
+		}
+		st, _ := p.Get("a")
+		return st
 	}
-	st, _ := p.Get("a")
+	now := time.Now()
+	// 旧版 30m 基数 lvl1 的尾巴（15m 后到期）→ 补到 6h。
+	shortUntil := now.Add(15 * time.Minute).Unix()
+	st := writeAndRestore(`{"saved_at":"2026-01-01T00:00:00Z","pool":[{"uid":"a","cooldown_until":` +
+		itoa64(shortUntil) + `,"cooldown_kind":"risk_lock","cooldown_note":"风控锁定（200109），冷却 30m（第 1 级退避）","risk_lock_level":1}]}`)
 	if st.CooldownKind != "risk_lock" || st.RiskLockLevel != 1 {
 		t.Fatalf("风控冷却类型/等级应保留: %+v", st)
 	}
 	if left := time.Until(time.Unix(st.CooldownUntil, 0)); left < riskLockBase-5*time.Second || left > riskLockBase+5*time.Second {
 		t.Fatalf("剩余不足 6h 的旧风控冷却应补足到约 %s，实际 %s", riskLockBase, left)
 	}
-	// 剩余已 ≥6h 的不该被改动。
-	longUntil := now.Add(10 * time.Hour).Unix()
-	raw2 := `{"saved_at":"2026-01-01T00:00:00Z","pool":[{"uid":"a","cooldown_until":` +
-		itoa64(longUntil) + `,"cooldown_kind":"risk_lock","risk_lock_level":2}]}`
-	if err := os.WriteFile(path, []byte(raw2), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := p.Restore(path); err != nil {
-		t.Fatal(err)
-	}
-	st, _ = p.Get("a")
-	if st.CooldownUntil != longUntil {
-		t.Fatalf("剩余 ≥6h 的风控冷却不应被改: got %d want %d", st.CooldownUntil, longUntil)
-	}
-	// 幂等：剩余 4h（新基数写入后过了 2h）不应再被推回 now+6h——否则每次重启
-	// 都把到期时间往后推 6h（2026-12-16 线上连续重启时漂移过）。
-	midUntil := now.Add(4 * time.Hour).Unix()
-	raw3 := `{"saved_at":"2026-01-01T00:00:00Z","pool":[{"uid":"a","cooldown_until":` +
-		itoa64(midUntil) + `,"cooldown_kind":"risk_lock","risk_lock_level":1}]}`
-	if err := os.WriteFile(path, []byte(raw3), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := p.Restore(path); err != nil {
-		t.Fatal(err)
-	}
-	st, _ = p.Get("a")
-	if st.CooldownUntil != midUntil {
-		t.Fatalf("剩余 4h 的冷却不应被重启再次延长: got %d want %d", st.CooldownUntil, midUntil)
+	if st.RiskBase != riskBaseVersion {
+		t.Fatalf("迁移后应打上 risk_base 标记: %+v", st)
 	}
 	// 高等级旧尾巴（30m 基数下 lvl3 也只剩 20 分钟）应补到封顶 12h，而不是 6h。
 	shortLvl3 := now.Add(20 * time.Minute).Unix()
-	raw4 := `{"saved_at":"2026-01-01T00:00:00Z","pool":[{"uid":"a","cooldown_until":` +
-		itoa64(shortLvl3) + `,"cooldown_kind":"risk_lock","risk_lock_level":3}]}`
-	if err := os.WriteFile(path, []byte(raw4), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := p.Restore(path); err != nil {
-		t.Fatal(err)
-	}
-	st, _ = p.Get("a")
+	st = writeAndRestore(`{"saved_at":"2026-01-01T00:00:00Z","pool":[{"uid":"a","cooldown_until":` +
+		itoa64(shortLvl3) + `,"cooldown_kind":"risk_lock","risk_lock_level":3}]}`)
 	if left := time.Until(time.Unix(st.CooldownUntil, 0)); left < riskLockMax-5*time.Second || left > riskLockMax+5*time.Second {
 		t.Fatalf("lvl3 旧尾巴应补到封顶 %s，实际 %s", riskLockMax, left)
+	}
+	// 回归：带 risk_base 标记的 12h 冷却只剩 2h 时重启，不得再按剩余时长补满
+	// （旧逻辑「剩余 < 3h」把新基数快到期误判成旧尾巴，会白等 10h）。
+	shortNew := now.Add(2 * time.Hour).Unix()
+	st = writeAndRestore(`{"saved_at":"2026-01-01T00:00:00Z","pool":[{"uid":"a","cooldown_until":` +
+		itoa64(shortNew) + `,"cooldown_kind":"risk_lock","cooldown_note":"风控锁定（200109），冷却 12.0h（第 2 级退避）","risk_lock_level":2,"risk_base":"6h"}]}`)
+	if st.CooldownUntil != shortNew {
+		t.Fatalf("带标记的 6h 基数冷却不应被重启延长: got %d want %d", st.CooldownUntil, shortNew)
+	}
+	// 标记上线前的存量：6h 基数写入（note 为 12.0h / 6.0h）但没有 risk_base 字段，
+	// 只补标记，不动到期时间（线上「重启时按 12.0h 冷却补足」的号就是这种）。
+	midLegacy := now.Add(11*time.Hour + 19*time.Minute).Unix()
+	st = writeAndRestore(`{"saved_at":"2026-01-01T00:00:00Z","pool":[{"uid":"a","cooldown_until":` +
+		itoa64(midLegacy) + `,"cooldown_kind":"risk_lock","cooldown_note":"风控锁定（200109），重启时按 12.0h 冷却补足","risk_lock_level":2}]}`)
+	if st.CooldownUntil != midLegacy || st.RiskBase != riskBaseVersion {
+		t.Fatalf("6h 基数存量应只补标记不改到期: %+v", st)
+	}
+	// 没有标记但剩余超过旧版 8h 封顶的记录只可能是新基数写入，同样不动到期时间。
+	longUntil := now.Add(10 * time.Hour).Unix()
+	st = writeAndRestore(`{"saved_at":"2026-01-01T00:00:00Z","pool":[{"uid":"a","cooldown_until":` +
+		itoa64(longUntil) + `,"cooldown_kind":"risk_lock","risk_lock_level":2}]}`)
+	if st.CooldownUntil != longUntil {
+		t.Fatalf("剩余 ≥8h 的风控冷却不应被改: got %d want %d", st.CooldownUntil, longUntil)
 	}
 }
 

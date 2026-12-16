@@ -975,6 +975,7 @@ func (p *Pool) release(uid string, kind *ErrKind, message string, latency time.D
 			st.SoftRateLevel = 0
 			st.RiskLockLevel = 0
 			st.RiskLockAll = false
+			st.RiskBase = ""
 			st.CooldownUntil = 0
 			st.CooldownKind = ""
 			st.CooldownNote = ""
@@ -1025,6 +1026,12 @@ func cooldownUntil(now time.Time, d time.Duration) int64 {
 const (
 	riskLockBase = 6 * time.Hour
 	riskLockMax  = 12 * time.Hour
+	// riskBaseVersion 写进 State.RiskBase，标出「该 risk_lock 冷却按 6h 基数写入」。
+	// Restore 只对没有这个标记（旧版 30m 基数留下）的记录做补足迁移。
+	riskBaseVersion = "6h"
+	// legacyRiskLockMax 是旧版 30m 基数下的冷却封顶（8h）：没有 RiskBase 标记
+	// 但剩余超过它的记录不可能是旧尾巴，只补标记不补时长。
+	legacyRiskLockMax = 8 * time.Hour
 )
 
 // 残值额度的处置（2026-12-16 实测余额 15~99 分的账号发「收到」仍 HTTP 200）：
@@ -1121,6 +1128,7 @@ func (p *Pool) applyPenaltyLocked(st *State, kind ErrKind, now time.Time, need i
 		}
 		st.CooldownUntil = cooldownUntil(now, cool)
 		st.CooldownKind = "risk_lock"
+		st.RiskBase = riskBaseVersion
 		if st.RiskLockAll {
 			st.CooldownNote = fmt.Sprintf("风控锁定（200109，非流式同样被拒），冷却 %s（第 %d 级退避）", shortDur(cool), st.RiskLockLevel)
 		} else {
@@ -1276,6 +1284,7 @@ func (p *Pool) SetDisabled(uid string, disabled bool) bool {
 		st.CooldownKind = ""
 		st.CooldownNote = ""
 		st.RiskLockAll = false
+		st.RiskBase = ""
 		st.PlanBaseline = 0
 		st.PlanCap = 0
 		st.BreakerUntil = 0
@@ -1350,6 +1359,7 @@ func (p *Pool) Revive(uid string) bool {
 	st.SessionDead = 0
 	st.RiskLockLevel = 0
 	st.RiskLockAll = false
+	st.RiskBase = ""
 	st.LastError = ""
 	p.markDirtyLocked()
 	return true

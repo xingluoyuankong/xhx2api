@@ -11,9 +11,17 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 )
+
+// riskLockNoteIs6hBase 识别本标记上线前由 6h 基数写入的冷却说明：6h 基数只会
+// 写出 6.0h / 12.0h（shortDur 格式），旧版 30m 基数写出的是 30m / 1.0h /
+// 2.0h / 4.0h / 8.0h（封顶 8h），两组字符串不会撞。仅用于一次性过渡。
+func riskLockNoteIs6hBase(note string) bool {
+	return strings.Contains(note, "6.0h") || strings.Contains(note, "12.0h")
+}
 
 // State 是单账号的运行时状态。字段全部可序列化，InFlight 除外（重启后归零）。
 type State struct {
@@ -57,7 +65,13 @@ type State struct {
 	// risk_lock 冷却默认只把号从流式（v2）候选里摘掉、v1 非流式照常可用；一旦 v1
 	// 也撞上（上游收紧或账号被更严处置），置位后冷却期内整号退出选号。
 	RiskLockAll bool `json:"risk_lock_all,omitempty"`
-	SessionDead int  `json:"session_dead,omitempty"`
+	// RiskBase 标记当前 risk_lock 冷却的退避基数版本（riskBaseVersion）。
+	// 2026-12-16 基数从 30m 提到 6h：只有带此标记的记录才是 6h 基数正常写入的，
+	// Restore 对它们不再做任何时长补足；空值（升级前的旧状态）才走迁移。
+	// 不能靠剩余时长猜新旧——12h 冷却剩 2h 时重启若被当成「旧版短尾巴」补满，
+	// 等于凭空多等 10h（线上出现过显示「重启时按 12.0h 冷却补足」的账号）。
+	RiskBase    string `json:"risk_base,omitempty"`
+	SessionDead int    `json:"session_dead,omitempty"`
 
 	// InFlight 是当前在途请求数；不落盘（进程重启后所有在途都随旧进程消失）。
 	InFlight int `json:"-"`
@@ -142,29 +156,40 @@ func (p *Pool) Restore(path string) (int, error) {
 		if st.CooldownUntil <= now {
 			st.CooldownUntil, st.CooldownKind, st.CooldownNote, st.PlanBaseline = 0, "", "", 0
 			st.RiskLockAll = false
+			st.RiskBase = ""
 		}
-		// RiskLockAll 只对风控冷却有意义：冷却已过期或被别的类型取代后不能残留，
-		// 否则旧状态里的「整号锁」标记会跟着账号一直带到下一次无关请求。
+		// RiskLockAll / RiskBase 只对风控冷却有意义：冷却已过期或被别的类型
+		// 取代后不能残留，否则旧状态里的标记会跟着账号一直带到下一次无关请求。
 		if st.CooldownKind != "risk_lock" {
 			st.RiskLockAll = false
+			st.RiskBase = ""
 		}
-		// 旧版本按 30m 基数算的 risk_lock 冷却（2026-12-16 之前）剩余时长往往
-		// 远短于实测约 7h 的锁期：启动时把这类「只剩半个基数以内」的尾巴补足
-		// 到该等级应有的冷却是必须的，否则重启后十几分钟又把仍在上游锁期的号
-		// 放回 v2 重撞、等级再升。
+		// 升级迁移：旧版本按 30m 基数算的 risk_lock 冷却（封顶 8h）剩余时长
+		// 远短于实测约 7h 的锁期，启动时补足到该等级应有的冷却，否则重启后
+		// 十几分钟又把仍在上游锁期的号放回 v2 重撞、等级再升。
 		//
-		// 判断必须用「剩余 < riskLockBase/2」而不是「剩余 < riskLockBase」：
-		// 新基数刚写入的冷却剩余≈6h 或 12h，后者会让每次重启都把到期时间
-		// 再往后推 6h（2026-12-16 线上确实这样漂移过），而真正的旧尾巴最长
-		// 也只有 30m×2^(级-1)，落在半个基数之内。
-		if st.CooldownKind == "risk_lock" && st.CooldownUntil > now && st.CooldownUntil-now < int64(riskLockBase/2/time.Second) {
-			want := riskLockBase
-			if st.RiskLockLevel > 1 {
-				want = riskLockMax
-			}
-			if target := now + int64(want/time.Second); target > st.CooldownUntil {
-				st.CooldownUntil = target
-				st.CooldownNote = fmt.Sprintf("风控锁定（200109），重启时按 %s 冷却补足", shortDur(want))
+		// 判新旧只认 RiskBase 标记，不再按剩余时长猜：剩余不足 3h 的「12h 冷却
+		// 快到期」曾被误判成旧尾巴，重启时被重新补满 12h（2026-12-16 线上显示
+		// 「重启时按 12.0h 冷却补足」）。标记上线前的存量用 note 里的基数
+		// （6h 基数只写 6.0h / 12.0h）或剩余超过旧版 8h 封顶来识别，只补标记
+		// 不动到期时间。
+		if st.CooldownKind == "risk_lock" && st.CooldownUntil > now {
+			remaining := time.Duration(st.CooldownUntil-now) * time.Second
+			switch {
+			case st.RiskBase == riskBaseVersion:
+				// 6h 基数写入的冷却：原样保留剩余时长。
+			case st.RiskBase == "" && (riskLockNoteIs6hBase(st.CooldownNote) || remaining > legacyRiskLockMax):
+				st.RiskBase = riskBaseVersion
+			default:
+				want := riskLockBase
+				if st.RiskLockLevel > 1 {
+					want = riskLockMax
+				}
+				if target := now + int64(want/time.Second); target > st.CooldownUntil {
+					st.CooldownUntil = target
+					st.CooldownNote = fmt.Sprintf("风控锁定（200109），重启时按 %s 冷却补足", shortDur(want))
+				}
+				st.RiskBase = riskBaseVersion
 			}
 		}
 		if st.BreakerUntil <= now {
