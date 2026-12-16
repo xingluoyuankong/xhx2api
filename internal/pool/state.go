@@ -60,6 +60,9 @@ type State struct {
 
 	// InFlight 是当前在途请求数；不落盘（进程重启后所有在途都随旧进程消失）。
 	InFlight int `json:"-"`
+	// V2InFlight 是当前在途的流式（v2）请求数，用于 V2MaxInFlight 单号并发
+	// 上限；同样不落盘、重启归零。
+	V2InFlight int `json:"-"`
 
 	Credits     int64  `json:"credits,omitempty"`
 	CreditAt    string `json:"credit_at,omitempty"`
@@ -151,6 +154,7 @@ func (p *Pool) Restore(path string) (int, error) {
 			st.DegradeUntil = 0
 		}
 		st.InFlight = 0
+		st.V2InFlight = 0
 		if st.Priority <= 0 {
 			st.Priority = 100
 		}

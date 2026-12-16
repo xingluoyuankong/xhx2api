@@ -104,6 +104,7 @@ func main() {
 		IdleWeightMax:  cfg.Pool.IdleWeightMax,
 		V2TokensPerMin: v2TokensPerMinOf(cfg),
 		V2BudgetReject: cfg.Pool.V2BudgetReject,
+		V2MaxInFlight:  cfg.Pool.V2MaxInFlight,
 		StateFile:      cfg.StateFile,
 	})
 	// 先同步目录再恢复状态：恢复时按 uid 找账号，账号不在池里的状态会被丢弃。
@@ -421,6 +422,7 @@ func applyHotConfig(c *Config, live *livecfg.Holder, p *pool.Pool, up *upstream.
 		pc.IdleWeightMax = c.Pool.IdleWeightMax
 		pc.V2TokensPerMin = v2TokensPerMinOf(c)
 		pc.V2BudgetReject = c.Pool.V2BudgetReject
+		pc.V2MaxInFlight = c.Pool.V2MaxInFlight
 	})
 	up.SetIdentity(c.Upstream.UserAgent, c.Upstream.ClientVersion)
 	up.SetProxy(proxyConfigOf(c))

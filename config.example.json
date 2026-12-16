@@ -61,7 +61,8 @@
     "idle_weight_per_hour": 0.5,
     "idle_weight_max": 5,
     "v2_tokens_per_min": 40000,
-    "v2_budget_reject": false
+    "v2_budget_reject": false,
+    "v2_max_in_flight": 2
   },
   "schedule": {
     "checkin_hours": [

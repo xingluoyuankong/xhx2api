@@ -776,3 +776,28 @@ func TestDailyClaimMinIntervalDefaults(t *testing.T) {
 		t.Fatal("超过 600 秒应被校验拒绝")
 	}
 }
+
+// TestV2MaxInFlightConfigDefault 守 v2 单号并发上限：缺省 2，显式值保留，0 回落默认。
+func TestV2MaxInFlightConfigDefault(t *testing.T) {
+	c, err := ParseConfig([]byte(`{"listen":"127.0.0.1:1"}`))
+	if err != nil {
+		t.Fatalf("解析失败: %v", err)
+	}
+	if c.Pool.V2MaxInFlight != defaultV2MaxInFlight || defaultV2MaxInFlight != 2 {
+		t.Fatalf("默认 v2_max_in_flight 应为 2，得到 %d", c.Pool.V2MaxInFlight)
+	}
+	c, err = ParseConfig([]byte(`{"listen":"127.0.0.1:1","pool":{"v2_max_in_flight":1}}`))
+	if err != nil {
+		t.Fatalf("解析失败: %v", err)
+	}
+	if c.Pool.V2MaxInFlight != 1 {
+		t.Fatalf("显式 1 应保留，得到 %d", c.Pool.V2MaxInFlight)
+	}
+	c, err = ParseConfig([]byte(`{"listen":"127.0.0.1:1","pool":{"v2_max_in_flight":0}}`))
+	if err != nil {
+		t.Fatalf("解析失败: %v", err)
+	}
+	if c.Pool.V2MaxInFlight != defaultV2MaxInFlight {
+		t.Fatalf("0 应回落默认 2，得到 %d", c.Pool.V2MaxInFlight)
+	}
+}

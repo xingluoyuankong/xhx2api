@@ -750,8 +750,8 @@ func TestRiskLockCoolsAccountAndRotatesWithoutInPlaceRetry(t *testing.T) {
 			if e.CooldownKind != "risk_lock" {
 				t.Fatalf("被锁号应记 risk_lock，实际 kind=%q note=%q", e.CooldownKind, e.CooldownNote)
 			}
-			if left := time.Until(time.Unix(e.CooldownUntil, 0)); left < 25*time.Minute || left > 35*time.Minute {
-				t.Fatalf("200109 首次冷却应约 30 分钟，实际 %s", left)
+			if left := time.Until(time.Unix(e.CooldownUntil, 0)); left < 5*time.Hour+55*time.Minute || left > 6*time.Hour+5*time.Minute {
+				t.Fatalf("200109 首次冷却应约 6 小时（对齐实测锁期，防到期重撞），实际 %s", left)
 			}
 		case "1002":
 			if e.CooldownUntil != 0 {

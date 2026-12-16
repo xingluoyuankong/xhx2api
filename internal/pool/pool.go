@@ -96,7 +96,13 @@ type Config struct {
 	// true = 直接拒绝（对外 429，让调用方退避）；false = 软回退，选剩余预算
 	// 最多的号继续服务（宁慢不拒，但预算就压不住了）。
 	V2BudgetReject bool
-	StateFile      string
+	// V2MaxInFlight 单账号 v2（流式）并发上限；<=0 取默认 2。
+	//
+	// 比 MaxInFlight 更严、只在流式路径生效：200109 看的是调用模式，
+	// 「多会话同时打一个号」本身就是特征之一（官方客户端是一个用户一段对话）。
+	// 默认 2 是在不排长队的前提下尽量压低同号并发；要最严可设 1。
+	V2MaxInFlight int
+	StateFile     string
 }
 
 // Entry 是对外（面板）的账号视图。
@@ -227,6 +233,9 @@ func normalizeConfig(cfg Config) Config {
 	}
 	if cfg.IdleWeightMax <= 0 {
 		cfg.IdleWeightMax = 5
+	}
+	if cfg.V2MaxInFlight <= 0 {
+		cfg.V2MaxInFlight = 2
 	}
 	return cfg
 }
@@ -490,7 +499,16 @@ func (p *Pool) pickUID(uid string, minCredits int64, v2 bool) (*Lease, error) {
 	if v2 && p.v2EnabledLocked() && p.v2AvailLocked(uid, now) <= 0 {
 		return nil, ErrV2Budget
 	}
+	// v2 单号并发上限：粘性指向的号已排满 v2 槽位时交回普通选号（号没坏，
+	// 只是这一会儿不该再往它身上叠流式请求）。返回 ErrNoCapacity 让调用方
+	// 走 PickWaitV2 的正常排队/分流逻辑，而不是把粘性映射删掉。
+	if v2 && p.cfg.V2MaxInFlight > 0 && st.V2InFlight >= p.cfg.V2MaxInFlight {
+		return nil, ErrNoCapacity
+	}
 	st.InFlight++
+	if v2 {
+		st.V2InFlight++
+	}
 	st.LastUsed = now.Unix()
 	return &Lease{UID: uid, Started: now, pool: p, need: minCredits, v2: v2}, nil
 }
@@ -627,6 +645,23 @@ func (p *Pool) pickLocked(exclude map[string]bool, minCredits int64, requireUnde
 			overBudget = true
 		}
 	}
+	// v2 单号并发上限（比 MaxInFlight 更严）：流式是 200109 的命中面，
+	// 「多会话同时对同一账号发请求」是已知风控特征（见 V2MaxInFlight 注释）。
+	// 全池 v2 槽位都满时：requireUnder 的调用方（PickWaitV2）会等 QueueWait，
+	// 等不到再走下面 MaxInFlight 同款的软回退（多排一个，不直接拒）。
+	if v2 && p.cfg.V2MaxInFlight > 0 {
+		v2Under := candidates[:0]
+		for _, uid := range candidates {
+			if p.states[uid].V2InFlight < p.cfg.V2MaxInFlight {
+				v2Under = append(v2Under, uid)
+			}
+		}
+		if len(v2Under) > 0 {
+			candidates = v2Under
+		} else if requireUnder {
+			return nil, ErrNoCapacity
+		}
+	}
 	// 在途上限：先按上限过滤。
 	//
 	// 这里是**软**上限：全都满了还是挑一个（多排一个总比直接拒好）。
@@ -665,6 +700,9 @@ func (p *Pool) pickLocked(exclude map[string]bool, minCredits int64, requireUnde
 	}
 	st := p.states[chosen]
 	st.InFlight++
+	if v2 {
+		st.V2InFlight++
+	}
 	st.LastUsed = now.Unix()
 	return &Lease{UID: chosen, Started: now, pool: p, need: minCredits, v2: v2, overBudget: overBudget}, nil
 }
@@ -877,6 +915,11 @@ func (p *Pool) release(uid string, kind *ErrKind, message string, latency time.D
 	if st.InFlight > 0 {
 		st.InFlight--
 	}
+	// V2InFlight 只统计流式租约（stream=l.v2），与 InFlight 一样在返回错误
+	// 之前就归还，不能被下面的 early return 漏掉。
+	if stream && st.V2InFlight > 0 {
+		st.V2InFlight--
+	}
 	now := time.Now()
 	// client / none / content_filter 不是账号的问题：客户端传错参数（400）、
 	// 请求内容命中敏感词审核，或无法归类的错误，只留 last_error 供排障，
@@ -961,16 +1004,21 @@ func cooldownUntil(now time.Time, d time.Duration) int64 {
 	return now.Unix() + secs
 }
 
-// 账号级风控锁（200109）的冷却：实测约 7 小时自动解除，重试还可能加深风控。
-// 30 分钟起指数退避、封顶 8 小时。
+// 账号级风控锁（200109）的冷却：实测约 7 小时自动解除（文案「限制将在几小时后
+// 自动解除」），重试还会加深风控。6 小时起指数退避、封顶 12 小时。
+//
+// 基数必须是 6h 而不是 30m：2026-12-16 线上用 30m 基数时，冷却一到就把号放回
+// 选号，而号其实还在上游锁期内，于是 36 个锁号里 24 个被重撞过（20 个升到
+// 第 2 级、4 个第 3 级，锁期反而被自己拖到 18:00~19:30）。6h 覆盖锁期的绝大
+// 部分，首次命中后不会在锁期内再撞一次。
 //
 // 锁只暂停流式（v2）：实测 200109 只出现在 v2 流式，同账号走 v1 的非流式照常
 // 200 且不扣分，所以冷却期内该号仍可承接非流式请求（见 availableLocked）。
 // 非流式路径上的成功不清冷却、其它错误也不覆盖冷却槽（见 release /
 // applyPenaltyLocked）：否则短冷却一到就把号提前放回 v2，等于替上游解了锁。
 const (
-	riskLockBase = 30 * time.Minute
-	riskLockMax  = 8 * time.Hour
+	riskLockBase = 6 * time.Hour
+	riskLockMax  = 12 * time.Hour
 )
 
 // 残值额度的处置（2026-12-16 实测余额 15~99 分的账号发「收到」仍 HTTP 200）：

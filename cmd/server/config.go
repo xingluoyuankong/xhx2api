@@ -138,6 +138,10 @@ type Config struct {
 		// V2BudgetReject 全池 v2 预算都耗尽时直接拒绝（true）还是软回退
 		// （false，默认）：软回退继续放行，预算就压不住，但服务不中断。
 		V2BudgetReject bool `json:"v2_budget_reject"`
+		// V2MaxInFlight 单账号 v2（流式）并发上限（默认 2；<=0 回落默认）。
+		// 只在流式路径生效、比 max_in_flight 更严：多会话同时对同一账号发请求
+		// 是 200109 风控的已知特征。要最严可设 1。
+		V2MaxInFlight int `json:"v2_max_in_flight"`
 	} `json:"pool"`
 
 	Schedule struct {
@@ -383,6 +387,13 @@ func int64Ptr(v int64) *int64 { return &v }
 // （不罚号、不冷却），全池耗尽时默认软回退，所以打开它不会让服务中断。
 const defaultV2TokensPerMin int64 = 40000
 
+// defaultV2MaxInFlight 是单账号 v2 流式并发上限的默认值。
+//
+// 200109 看调用模式，「多会话/多请求同时对同一账号」是已知特征；官方客户端是
+// 一个用户一段对话。取 2 是在不排队的前提下比 max_in_flight(5) 更严一档；
+// 要最严可配 1（同号同时只服务一段流式）。
+const defaultV2MaxInFlight = 2
+
 func defaults() *Config {
 	c := &Config{
 		Listen:       "0.0.0.0:7867",
@@ -434,6 +445,7 @@ func defaults() *Config {
 	c.Pool.IdleWeightMax = 5
 	c.Pool.V2TokensPerMin = int64Ptr(defaultV2TokensPerMin)
 	c.Pool.V2BudgetReject = false
+	c.Pool.V2MaxInFlight = defaultV2MaxInFlight
 	c.Schedule.CheckinHours = []int{9}
 	// 保活必须每小时检查：续期窗口 6h，一天只查一次会漏掉 75% 的临期号
 	// （2026-11-26 线上实证）。收窄小时等于主动放弃覆盖。
@@ -760,6 +772,9 @@ func applyDefaults(c *Config) {
 	}
 	if c.Pool.V2TokensPerMin == nil {
 		c.Pool.V2TokensPerMin = int64Ptr(defaultV2TokensPerMin)
+	}
+	if c.Pool.V2MaxInFlight <= 0 {
+		c.Pool.V2MaxInFlight = d.Pool.V2MaxInFlight
 	}
 	if len(c.Schedule.CheckinHours) == 0 {
 		c.Schedule.CheckinHours = d.Schedule.CheckinHours
