@@ -952,16 +952,6 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	body = upstream.PrepareBody(body)
-	// 选号时按预估消耗跳过付不起的残值号：把大请求导给余额富足的号，
-	// 残值留给小额请求（余额耗尽前继续发挥）。免费模型 / 目录外模型保守处理。
-	mi, modelKnown := h.cfg.Upstream.ResolveModel(model)
-	needCredits := requestMinCredits(body, mi.Credits, modelKnown)
-	// max_tokens 严格透传客户端值后，很小的额度会让思考型模型一帧不吐
-	// （空流）。空流要按「预算不足」处理，不能当账号/上游故障去换号、罚号
-	// （2026-12-16 实测：mt=16 的请求把 3 个无辜账号各打了一次 server 失败，
-	// 还触发了熔断）；正常带 finish_reason=length 的空正文响应则原样返回。
-	tinyBudget := smallOutputBudget(payload)
-
 	// The old route probe read the normalized object in sorted key order.
 	outboundStream := false
 	lastStreamKey := ""
@@ -971,6 +961,16 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			lastStreamKey = key
 		}
 	}
+	// 选号时按预估消耗跳过付不起的残值号：把大请求导给余额富足的号，
+	// 残值留给小额请求（余额耗尽前继续发挥）。流式另有 v2 最低余额门槛；
+	// 目录未加载/模型不在目录时按 x1 保守估计。
+	mi, modelKnown := h.cfg.Upstream.ResolveModel(model)
+	needCredits := requestMinCredits(body, mi.Credits, modelKnown, outboundStream)
+	// max_tokens 严格透传客户端值后，很小的额度会让思考型模型一帧不吐
+	// （空流）。空流要按「预算不足」处理，不能当账号/上游故障去换号、罚号
+	// （2026-12-16 实测：mt=16 的请求把 3 个无辜账号各打了一次 server 失败，
+	// 还触发了熔断）；正常带 finish_reason=length 的空正文响应则原样返回。
+	tinyBudget := smallOutputBudget(payload)
 	sessionKey, prefix := session.KeyPayload(r.Header.Get, payload)
 	if h.cfg.Session != nil && prefix != "" {
 		h.cfg.Session.NotePrefix(prefix)

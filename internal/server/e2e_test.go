@@ -4923,6 +4923,70 @@ func TestChatRoutesAroundLowCreditAccounts(t *testing.T) {
 	}
 }
 
+// TestStreamingSkipsSubFloorBalanceAccounts 守「流式不把残值号当首选」：
+// 实测上游 v2 流式有最低余额门槛（余额 15/88/99 的号连 9 token prompt 也
+// 回 1000007，x0 限免模型一样；余额 1239 正常）。流式选号必须按 100 分门槛
+// 过滤，否则残值号会连续撞 1000007 把换号预算耗光（连打 3 个残值号后 429）。
+// 非流式（v1）没有这道门槛，同样的小请求仍可落到残值号上。
+func TestStreamingSkipsSubFloorBalanceAccounts(t *testing.T) {
+	var mu sync.Mutex
+	var seen []string
+	env := setupEnv(t, func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seen = append(seen, r.Header.Get("Authorization"))
+		mu.Unlock()
+		sseChat("raccoon-8c4485", "ok")(w, r)
+	}, "1001", "1002")
+	// 1001：99 分（低于流式门槛）；1002：5000 分。
+	env.pool.NoteCredits("1001", 99)
+	env.pool.Update("1001", func(st *pool.State) { st.CreditAt = "2026-12-16T14:30:00+08:00" })
+	env.pool.NoteCredits("1002", 5000)
+	env.pool.Update("1002", func(st *pool.State) { st.CreditAt = "2026-12-16T14:30:00+08:00" })
+	takeSeen := func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		out := seen
+		seen = nil
+		return out
+	}
+
+	// 流式小请求：99 分 < 100 门槛 → 必须落到 1002。
+	resp := env.post(t, "/v1/chat/completions", map[string]any{
+		"model": "raccoon-8c4485", "stream": true, "max_completion_tokens": 16,
+		"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+	})
+	if resp.StatusCode != 200 {
+		raw, _ := io.ReadAll(resp.Body)
+		t.Fatalf("HTTP %d: %s", resp.StatusCode, raw)
+	}
+	_ = readSSE(t, resp)
+	for _, auth := range takeSeen() {
+		if auth != "Bearer tok-1002" {
+			t.Fatalf("流式请求不该落到余额 99 分的号上: %s", auth)
+		}
+	}
+
+	// 非流式小请求：无流式门槛，预估 3 分 <= 99 → 轮转仍会用到 1001。
+	used := map[string]bool{}
+	for i := 0; i < 2; i++ {
+		resp := env.post(t, "/v1/chat/completions", map[string]any{
+			"model": "raccoon-8c4485", "max_completion_tokens": 16,
+			"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+		})
+		if resp.StatusCode != 200 {
+			raw, _ := io.ReadAll(resp.Body)
+			t.Fatalf("HTTP %d: %s", resp.StatusCode, raw)
+		}
+		_ = readJSON(t, resp)
+		for _, auth := range takeSeen() {
+			used[auth] = true
+		}
+	}
+	if !used["Bearer tok-1001"] {
+		t.Fatalf("非流式小请求应继续用 99 分残值号，实际: %v", used)
+	}
+}
+
 // TestResidualPlanLimitUsesShortCooldown 守「残值号遇 1000007 不再锁 12h」：
 // 余额 95 分的号触发 plan_limit 只进 5 分钟短冷却（plan_low），本次请求换到
 // 余额富足的号成功返回。

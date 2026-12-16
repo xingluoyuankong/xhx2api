@@ -29,6 +29,13 @@ const (
 	creditNeedSafety = 1.5
 	// imageRequestCredits 是生图/改图一次的大致消耗（实测 20 分/张）。
 	imageRequestCredits = 20
+	// streamBalanceFloor 是上游 v2 流式通道的余额门槛（分）：实测余额
+	// 15 / 88 / 99 的号发 9 token prompt 的流式请求也直接 400 code=1000007，
+	// 连 x0 限免模型也一样；余额 1239 的号正常。说明流式在发起前有最低余额
+	// 预授权门槛（>99，取 100），与本次请求实际消耗无关。流式选号必须先
+	// 跨过这道门槛，否则残值号会反复撞 1000007 并挤占换号预算（连打 3 个
+	// 残值号后直接 429）。非流式走 v1，不受这道门槛限制。
+	streamBalanceFloor = 100
 )
 
 // creditMultiplier 解析目录里的倍率串（"x1" / "x0.25" / "x0"）。
@@ -68,11 +75,16 @@ func estimatePromptTokens(body []byte) int64 {
 // requestMinCredits 按目录倍率取本次请求的余额下限；目录未加载或模型不在目录
 // 时按 x1 保守估计——不能因为查不到倍率就当成 0 放行，否则重启后目录尚未加载
 // 的几秒里大请求会按轮转打到残值号上撞 1000007（2026-12-16 部署时实测）。
-func requestMinCredits(body []byte, credits string, found bool) int64 {
+// 流式请求另有上游 v2 的最低余额门槛（streamBalanceFloor），对所有模型生效。
+func requestMinCredits(body []byte, credits string, found, stream bool) int64 {
 	if !found {
 		credits = "x1"
 	}
-	return estimateRequestCredits(body, credits)
+	need := estimateRequestCredits(body, credits)
+	if stream && need < streamBalanceFloor {
+		need = streamBalanceFloor
+	}
+	return need
 }
 
 // estimateRequestCredits 返回本次请求需要的余额下限（分；0 = 免费模型不限制）。

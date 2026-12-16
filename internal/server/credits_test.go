@@ -44,10 +44,27 @@ func TestEstimateRequestCredits(t *testing.T) {
 	}
 	// 目录未加载/模型不在目录：按 x1 保守估算，不能退化成 0 放行（否则重启后
 	// 目录就绪前的大请求会打到残值号上撞 1000007）。
-	if unknown := requestMinCredits(big, "", false); unknown != got {
+	if unknown := requestMinCredits(big, "", false, false); unknown != got {
 		t.Fatalf("目录未知时预估 = %d, want x1 的 %d", unknown, got)
 	}
-	if known := requestMinCredits(big, "x0", true); known != 0 {
-		t.Fatalf("目录已知 x0 应不限制，得到 %d", known)
+	if known := requestMinCredits(big, "x0", true, false); known != 0 {
+		t.Fatalf("目录已知 x0 非流式应不限制，得到 %d", known)
+	}
+	// 流式有上游 v2 最低余额门槛（实测 99 分连 x0 限免模型的小请求都 1000007），
+	// 任何模型的流式请求余额下限都至少 100；预估超过 100 时取预估。
+	if floor := requestMinCredits(small, "x0", true, true); floor != streamBalanceFloor {
+		t.Fatalf("x0 流式下限 = %d, want %d", floor, streamBalanceFloor)
+	}
+	if floor := requestMinCredits(small, "x1", true, true); floor != streamBalanceFloor {
+		t.Fatalf("小请求流式下限 = %d, want %d", floor, streamBalanceFloor)
+	}
+	// 预估还没超过 100 分门槛（6 万中文字约 46 分）→ 流式仍按 100 分门槛。
+	if bigStream := requestMinCredits(big, "x1", true, true); bigStream != streamBalanceFloor {
+		t.Fatalf("6 万字流式预估 = %d, want 门槛 %d", bigStream, streamBalanceFloor)
+	}
+	// 预估超过门槛时取预估值。
+	huge := []byte(`{"model":"m","messages":[{"role":"user","content":"` + strings.Repeat("测", 300000) + `"}]}`)
+	if hugeStream := requestMinCredits(huge, "x1", true, true); hugeStream <= streamBalanceFloor {
+		t.Fatalf("30 万字流式预估 = %d, 应大于门槛 %d", hugeStream, streamBalanceFloor)
 	}
 }
