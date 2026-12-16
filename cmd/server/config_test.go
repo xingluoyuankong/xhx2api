@@ -777,6 +777,35 @@ func TestDailyClaimMinIntervalDefaults(t *testing.T) {
 	}
 }
 
+// TestMaxInFlightConfigDefault 守 v1（非流式）单号在途上限：默认 10，与 v2 的
+// 上限分开配置（v2 仍默认 2）；显式值保留，0 回落默认。
+func TestMaxInFlightConfigDefault(t *testing.T) {
+	c, err := ParseConfig([]byte(`{"listen":"127.0.0.1:1"}`))
+	if err != nil {
+		t.Fatalf("解析失败: %v", err)
+	}
+	if c.Pool.MaxInFlight != 10 {
+		t.Fatalf("默认 v1 max_in_flight 应为 10，得到 %d", c.Pool.MaxInFlight)
+	}
+	if c.Pool.V2MaxInFlight != defaultV2MaxInFlight {
+		t.Fatalf("默认 v2_max_in_flight 应为 %d，得到 %d", defaultV2MaxInFlight, c.Pool.V2MaxInFlight)
+	}
+	c, err = ParseConfig([]byte(`{"listen":"127.0.0.1:1","pool":{"max_in_flight":6}}`))
+	if err != nil {
+		t.Fatalf("解析失败: %v", err)
+	}
+	if c.Pool.MaxInFlight != 6 {
+		t.Fatalf("显式 6 应保留，得到 %d", c.Pool.MaxInFlight)
+	}
+	c, err = ParseConfig([]byte(`{"listen":"127.0.0.1:1","pool":{"max_in_flight":0}}`))
+	if err != nil {
+		t.Fatalf("解析失败: %v", err)
+	}
+	if c.Pool.MaxInFlight != 10 {
+		t.Fatalf("0 应回落默认 10，得到 %d", c.Pool.MaxInFlight)
+	}
+}
+
 // TestV2MaxInFlightConfigDefault 守 v2 单号并发上限：缺省 2，显式值保留，0 回落默认。
 func TestV2MaxInFlightConfigDefault(t *testing.T) {
 	c, err := ParseConfig([]byte(`{"listen":"127.0.0.1:1"}`))

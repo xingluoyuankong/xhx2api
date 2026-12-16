@@ -121,11 +121,13 @@ type Config struct {
 
 	Pool struct {
 		Strategy string `json:"strategy"`
-		// MaxInFlight 单账号在途软上限。
+		// MaxInFlight 单账号 v1（非流式）在途软上限。
 		//
-		// 实测上游单账号并发 ≤10 全成功、12 起回 429 limiter_request_error。
-		// 默认取 10（贴着实测上限跑），配合 QueueWait 吸收突发；要更稳可降到 6。
-		// 注意：这里是「贴着上限」，不是「留余量」——号少又想稳，就往回调。
+		// 与 v2 的 v2_max_in_flight 分开计数（V1InFlight/V2InFlight 各占各的槽）：
+		// 非流式走 /llm/v1、成功不碰 200109、且大部分流量是 v1，按 10 放开吞吐
+		// （2026-10-26 实测 10 并发 10/10 成功、12 起才 429）；v2 流式另按
+		// v2_max_in_flight（默认 2）压 200109 风控面。注意：这是「贴着实测上限」
+		// 不是「留余量」，要更稳可往回调。
 		MaxInFlight int `json:"max_in_flight"`
 		// QueueWait 全部账号在途满时的最长等待（"0" = 不等待）。
 		QueueWait          string  `json:"queue_wait"`
@@ -146,8 +148,9 @@ type Config struct {
 		// （false，默认）：软回退继续放行，预算就压不住，但服务不中断。
 		V2BudgetReject bool `json:"v2_budget_reject"`
 		// V2MaxInFlight 单账号 v2（流式）并发上限（默认 2；<=0 回落默认）。
-		// 只在流式路径生效、比 max_in_flight 更严：多会话同时对同一账号发请求
-		// 是 200109 风控的已知特征。要最严可设 1。
+		// 只在 v2 面生效（客户端流式 + nonstream_via_stream 改走上游流式），
+		// 与 v1 的 max_in_flight 分开计数、互不挤占：多会话同时对同一账号发
+		// 请求是 200109 风控的已知特征。要最严可设 1。
 		V2MaxInFlight int `json:"v2_max_in_flight"`
 	} `json:"pool"`
 
@@ -397,8 +400,8 @@ const defaultV2TokensPerMin int64 = 40000
 // defaultV2MaxInFlight 是单账号 v2 流式并发上限的默认值。
 //
 // 200109 看调用模式，「多会话/多请求同时对同一账号」是已知特征；官方客户端是
-// 一个用户一段对话。取 2 是在不排队的前提下比 max_in_flight(5) 更严一档；
-// 要最严可配 1（同号同时只服务一段流式）。
+// 一个用户一段对话。取 2 与 v1 的 max_in_flight(10) 分开计数、互不挤占：
+// v2 面压 200109，v1 非流式按 10 放开吞吐。要最严可配 1（同号同时只服务一段流式）。
 const defaultV2MaxInFlight = 2
 
 func defaults() *Config {
@@ -438,10 +441,10 @@ func defaults() *Config {
 	c.Cooldown.SoftRate = "60s"
 	c.Cooldown.SoftRateMax = "2h"
 	c.Pool.Strategy = "round_robin"
-	// 上游单账号硬上限是 5 个在途（2026-11-01 三账号两模型实测：第 6 个起
-	// 0.1s 内直接 429，不排队）。网关这边对齐到上限，超发只会把号打进
-	// 上游的频率惩罚（全模型 429，实测 ≥30 分钟），比排队等待贵得多。
-	c.Pool.MaxInFlight = 5
+	// v1（非流式）单号在途上限取 10（2026-12-17 用户决定）：非流式不碰
+	// 200109 风控面、大部分流量都是 v1，按实测单号并发 10/10 成功的档位放开；
+	// v2 流式另由 v2_max_in_flight（默认 2）单独限制，两者分开计数。
+	c.Pool.MaxInFlight = 10
 	c.Pool.QueueWait = "2s"
 	c.Pool.BreakerThreshold = 3
 	c.Pool.BreakerCooldown = "10m"

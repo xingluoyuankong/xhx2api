@@ -75,8 +75,12 @@ func ParseStrategy(raw string) (Strategy, error) {
 
 // Config 是池的运行参数（main 从 config 注入，面板可热改一部分）。
 type Config struct {
-	Strategy      Strategy
-	MaxInFlight   int           // 单账号在途上限，0 = 不限
+	Strategy Strategy
+	// MaxInFlight 是单账号 v1（非流式）在途软上限；<=0 取默认 10。
+	// 与 v2 分开计数（V1InFlight / V2InFlight 各算各的槽，互不挤占）：
+	// v1 非流式不是 200109 风控面，且大部分流量是 v1（2026-12-17 用户决定，
+	// 单号设为 10）；流式（v2）的并发上限见 V2MaxInFlight。
+	MaxInFlight   int
 	BreakerThresh int           // 连续失败达到该值触发熔断
 	BreakerCool   time.Duration // 熔断初始冷却
 	BreakerMax    time.Duration // 熔断冷却封顶（连续熔断指数放大）
@@ -98,9 +102,10 @@ type Config struct {
 	V2BudgetReject bool
 	// V2MaxInFlight 单账号 v2（流式）并发上限；<=0 取默认 2。
 	//
-	// 比 MaxInFlight 更严、只在流式路径生效：200109 看的是调用模式，
-	// 「多会话同时打一个号」本身就是特征之一（官方客户端是一个用户一段对话）。
-	// 默认 2 是在不排长队的前提下尽量压低同号并发；要最严可设 1。
+	// 只在 v2 面生效，与 v1 的 MaxInFlight 分开计数（V1InFlight/V2InFlight 各占
+	// 各的槽）：200109 看的是调用模式，「多会话同时打一个号」本身就是特征之一
+	// （官方客户端是一个用户一段对话）。默认 2 是在不排长队的前提下尽量压低
+	// 同号并发；要最严可设 1。
 	V2MaxInFlight int
 	StateFile     string
 }
@@ -118,6 +123,8 @@ type Entry struct {
 	DegradeUntil  int64  `json:"degrade_until"`
 	FailCount     int    `json:"fail_count"`
 	InFlight      int    `json:"in_flight"`
+	V1InFlight    int    `json:"v1_in_flight,omitempty"`
+	V2InFlight    int    `json:"v2_in_flight,omitempty"`
 	Credits       int64  `json:"credits"`
 	CreditAt      string `json:"credit_at,omitempty"`
 	CheckedIn     string `json:"checked_in"`
@@ -206,7 +213,7 @@ func normalizeConfig(cfg Config) Config {
 		cfg.Strategy = StrategyRoundRobin
 	}
 	if cfg.MaxInFlight <= 0 {
-		cfg.MaxInFlight = 3
+		cfg.MaxInFlight = 10
 	}
 	if cfg.BreakerThresh <= 0 {
 		cfg.BreakerThresh = 3
@@ -517,15 +524,21 @@ func (p *Pool) pickUID(uid string, minCredits int64, v2, budget bool) (*Lease, e
 	if budget && p.v2EnabledLocked() && p.v2AvailLocked(uid, now) <= 0 {
 		return nil, ErrV2Budget
 	}
-	// v2 单号并发上限：粘性指向的号已排满 v2 槽位时交回普通选号（号没坏，
-	// 只是这一会儿不该再往它身上叠流式请求）。返回 ErrNoCapacity 让调用方
-	// 走 PickWaitV2 的正常排队/分流逻辑，而不是把粘性映射删掉。
+	// 在途上限按通道分开算：v2 看 V2InFlight（200109 面），v1 看 V1InFlight，
+	// 互不占槽。粘性指向的号已排满本通道槽位时交回普通选号（号没坏，只是
+	// 这一会儿不该再往它身上叠请求）：返回 ErrNoCapacity 让调用方走对应
+	// PickWaitV2 / PickWait 的排队/分流逻辑，而不是把粘性映射删掉。
 	if v2 && p.cfg.V2MaxInFlight > 0 && st.V2InFlight >= p.cfg.V2MaxInFlight {
+		return nil, ErrNoCapacity
+	}
+	if !v2 && p.cfg.MaxInFlight > 0 && st.V1InFlight >= p.cfg.MaxInFlight {
 		return nil, ErrNoCapacity
 	}
 	st.InFlight++
 	if v2 {
 		st.V2InFlight++
+	} else {
+		st.V1InFlight++
 	}
 	st.LastUsed = now.Unix()
 	return &Lease{UID: uid, Started: now, pool: p, need: minCredits, v2: v2, v2Budget: budget}, nil
@@ -672,10 +685,14 @@ func (p *Pool) pickLocked(exclude map[string]bool, minCredits int64, requireUnde
 			overBudget = true
 		}
 	}
-	// v2 单号并发上限（比 MaxInFlight 更严）：流式是 200109 的命中面，
-	// 「多会话同时对同一账号发请求」是已知风控特征（见 V2MaxInFlight 注释）。
-	// 全池 v2 槽位都满时：requireUnder 的调用方（PickWaitV2）会等 QueueWait，
-	// 等不到再走下面 MaxInFlight 同款的软回退（多排一个，不直接拒）。
+	// 在途上限按通道分开算，互不挤占：
+	//   - v2（流式面）：看 V2InFlight 对 V2MaxInFlight。流式是 200109 的命中面，
+	//     「多会话同时对同一账号发请求」是已知风控特征（见 V2MaxInFlight 注释）；
+	//     全池 v2 槽位都满时 requireUnder 的调用方（PickWaitV2）等 QueueWait，
+	//     等不到再软回退（多排一个，不直接拒）。
+	//   - v1（非流式面 + 生图）：看 V1InFlight 对 MaxInFlight（默认 10）。
+	//     v1 的非流式成功不碰 200109，且大部分流量是 v1，按 10 放开吞吐；
+	//     v2 租约不占 v1 的名额，反之亦然。
 	if v2 && p.cfg.V2MaxInFlight > 0 {
 		v2Under := candidates[:0]
 		for _, uid := range candidates {
@@ -689,22 +706,20 @@ func (p *Pool) pickLocked(exclude map[string]bool, minCredits int64, requireUnde
 			return nil, ErrNoCapacity
 		}
 	}
-	// 在途上限：先按上限过滤。
-	//
-	// 这里是**软**上限：全都满了还是挑一个（多排一个总比直接拒好）。
-	// 硬性等待在 PickWait 里做——因为上游确实有并发限制：2026-11-01 三账号
-	// 两个模型实测，单账号**第 6 个**在途请求起就 429（0.1s 内、不排队），
-	// 且额度按账号算、跨模型共享。超发不会「多挤一个」，只会把号打进去。
-	under := candidates[:0]
-	for _, uid := range candidates {
-		if inflight[uid] < p.cfg.MaxInFlight {
-			under = append(under, uid)
+	if !v2 && p.cfg.MaxInFlight > 0 {
+		// 这里是**软**上限：全都满了还是挑一个（多排一个总比直接拒好）。
+		// 硬性等待在 PickWait 里做。
+		under := candidates[:0]
+		for _, uid := range candidates {
+			if p.states[uid].V1InFlight < p.cfg.MaxInFlight {
+				under = append(under, uid)
+			}
 		}
-	}
-	if len(under) > 0 {
-		candidates = under
-	} else if requireUnder {
-		return nil, ErrNoCapacity
+		if len(under) > 0 {
+			candidates = under
+		} else if requireUnder {
+			return nil, ErrNoCapacity
+		}
 	}
 
 	var chosen string
@@ -729,6 +744,8 @@ func (p *Pool) pickLocked(exclude map[string]bool, minCredits int64, requireUnde
 	st.InFlight++
 	if v2 {
 		st.V2InFlight++
+	} else {
+		st.V1InFlight++
 	}
 	st.LastUsed = now.Unix()
 	return &Lease{UID: chosen, Started: now, pool: p, need: minCredits, v2: v2, v2Budget: budget, overBudget: overBudget}, nil
@@ -942,10 +959,15 @@ func (p *Pool) release(uid string, kind *ErrKind, message string, latency time.D
 	if st.InFlight > 0 {
 		st.InFlight--
 	}
-	// V2InFlight 只统计流式租约（stream=l.v2），与 InFlight 一样在返回错误
-	// 之前就归还，不能被下面的 early return 漏掉。
-	if stream && st.V2InFlight > 0 {
-		st.V2InFlight--
+	// 分通道在途计数只统计各自租约（stream=l.v2）：v2 减 V2InFlight、v1 减
+	// V1InFlight，与 InFlight 一样在返回错误之前就归还，不能被下面的 early
+	// return 漏掉。
+	if stream {
+		if st.V2InFlight > 0 {
+			st.V2InFlight--
+		}
+	} else if st.V1InFlight > 0 {
+		st.V1InFlight--
 	}
 	now := time.Now()
 	// client / none / content_filter / context_length_exceeded 不是账号的问题：
@@ -1235,6 +1257,7 @@ func (p *Pool) List() []Entry {
 			CooldownUntil: st.CooldownUntil, CooldownKind: st.CooldownKind, CooldownNote: st.CooldownNote,
 			BreakerUntil: st.BreakerUntil, DegradeUntil: st.DegradeUntil,
 			FailCount: st.FailCount, InFlight: st.InFlight,
+			V1InFlight: st.V1InFlight, V2InFlight: st.V2InFlight,
 			Credits: firstNonZero(st.Credits, snap.Credit), CreditAt: snap.CreditAt,
 			CheckedIn: snap.CheckedIn, LastError: st.LastError,
 			LastUsed: st.LastUsed, LastSuccess: st.LastSuccess,

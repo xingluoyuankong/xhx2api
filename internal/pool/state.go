@@ -73,10 +73,14 @@ type State struct {
 	RiskBase    string `json:"risk_base,omitempty"`
 	SessionDead int    `json:"session_dead,omitempty"`
 
-	// InFlight 是当前在途请求数；不落盘（进程重启后所有在途都随旧进程消失）。
+	// InFlight 是当前在途请求总数（v1 + v2）；不落盘（进程重启后所有在途都随
+	// 旧进程消失）。
 	InFlight int `json:"-"`
+	// V1InFlight 是当前在途的 v1（非流式）请求数，用于 MaxInFlight 单号在途
+	// 上限；与 V2InFlight 分开计数（各占各的槽，互不挤占）；不落盘、重启归零。
+	V1InFlight int `json:"-"`
 	// V2InFlight 是当前在途的流式（v2）请求数，用于 V2MaxInFlight 单号并发
-	// 上限；同样不落盘、重启归零。
+	// 上限；不落盘、重启归零。
 	V2InFlight int `json:"-"`
 
 	Credits     int64  `json:"credits,omitempty"`
@@ -199,6 +203,7 @@ func (p *Pool) Restore(path string) (int, error) {
 			st.DegradeUntil = 0
 		}
 		st.InFlight = 0
+		st.V1InFlight = 0
 		st.V2InFlight = 0
 		if st.Priority <= 0 {
 			st.Priority = 100

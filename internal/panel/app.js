@@ -2020,11 +2020,11 @@ const CONFIG_SCHEMA = [
     { path: 'pool.strategy', label: '选号策略', type: 'select', options: [
       ['round_robin', '轮转（默认）'], ['least_in_flight', '最少在途'], ['priority', '优先级'], ['weighted_random', '加权随机'],
     ] },
-    { path: 'pool.max_in_flight', label: '单号在途上限', type: 'number', hint: '上游单号硬上限 5（第 6 个起立即 429，跨模型共享）；别调高' },
+    { path: 'pool.max_in_flight', label: 'v1 单号在途上限', type: 'number', hint: '非流式(v1)单账号同时最多几个在途（默认 10）；与 v2 分开计数，v2 流式另按 v2 单号并发上限' },
     { path: 'pool.queue_wait', label: '名额等待', hint: '全部号都满时最多等多久，如 2s；0 = 不等' },
     { path: 'pool.v2_tokens_per_min', label: 'v2 单号 token 预算', type: 'number', hint: '每分钟单账号流式(v2)token 上限；超预算换号，防 200109 风控锁；只针对流式请求（非流式含改走上游流式不判定不扣减）；0 = 关闭（默认 40000）' },
     { path: 'pool.v2_budget_reject', label: '预算耗尽直接拒绝', type: 'bool', hint: '关：全池预算打满仍放行（软回退，只记透支次数）；开：流式请求对外 429 让调用方退避（非流式不受影响）' },
-    { path: 'pool.v2_max_in_flight', label: 'v2 单号并发上限', type: 'number', hint: '流式单账号同时最多几个在途（默认 2，1 最严）；多会话同时打一个号是 200109 风控特征' },
+    { path: 'pool.v2_max_in_flight', label: 'v2 单号并发上限', type: 'number', hint: 'v2 面（流式 + 改走上游流式的非流式）单账号同时最多几个在途（默认 2，1 最严）；与 v1 分开计数、互不占槽；多会话同时打一个号是 200109 风控特征' },
     { path: 'pool.breaker_threshold', label: '熔断阈值', type: 'number', hint: '连续失败几次触发熔断' },
     { path: 'pool.breaker_cooldown', label: '熔断冷却', hint: '如 10m' },
     { path: 'pool.degrade_threshold', label: '降权阈值', type: 'number' },

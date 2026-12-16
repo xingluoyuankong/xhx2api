@@ -1190,6 +1190,69 @@ func TestV2MaxInFlightCapsStreamConcurrency(t *testing.T) {
 	}
 }
 
+// TestV1InFlightLimitSeparateFromV2 守 v1（非流式）单号在途上限与 v2 分开：
+// 默认 v1=10、v2=2；各看各的在途计数（V1InFlight / V2InFlight），互不占槽——
+// v2 在途不占 v1 的名额，v1 打满也不挡 v2。
+func TestV1InFlightLimitSeparateFromV2(t *testing.T) {
+	p := newTestPool(t, "a")
+	cfg := p.Config()
+	if cfg.MaxInFlight != 10 || cfg.V2MaxInFlight != 2 {
+		t.Fatalf("默认上限应为 v1=10、v2=2，得到 v1=%d v2=%d", cfg.MaxInFlight, cfg.V2MaxInFlight)
+	}
+	p.Configure(func(c *Config) { c.MaxInFlight = 2; c.V2MaxInFlight = 1 })
+
+	v2a, err := p.PickUIDV2("a", 0)
+	if err != nil {
+		t.Fatalf("v2 选号: %v", err)
+	}
+	// v2 在途 1 个不占 v1 名额：v1 仍可放行 2 个。
+	v1a, err := p.PickUID("a", 0)
+	if err != nil {
+		t.Fatalf("v2 在途不应占 v1 名额: %v", err)
+	}
+	v1b, err := p.PickUID("a", 0)
+	if err != nil {
+		t.Fatalf("v1 第 2 个选号: %v", err)
+	}
+	// v1 到上限：粘性 PickUID 交回普通选号（ErrNoCapacity），严格选号也 ErrNoCapacity。
+	if _, err := p.PickUID("a", 0); !errors.Is(err, ErrNoCapacity) {
+		t.Fatalf("v1 在途满时 PickUID 应 ErrNoCapacity，got %v", err)
+	}
+	p.mu.Lock()
+	_, errV1 := p.pickLocked(nil, 0, true, false, true, false)
+	p.mu.Unlock()
+	if !errors.Is(errV1, ErrNoCapacity) {
+		t.Fatalf("v1 在途满时严格选号应 ErrNoCapacity，got %v", errV1)
+	}
+	st, _ := p.Get("a")
+	if st.InFlight != 3 || st.V1InFlight != 2 || st.V2InFlight != 1 {
+		t.Fatalf("分通道在途计数不对: all=%d v1=%d v2=%d", st.InFlight, st.V1InFlight, st.V2InFlight)
+	}
+	// v1 打满不挡 v2：释放 v2 槽后，v2 仍能选。
+	v2a.ReleaseSuccess(0)
+	v2b, err := p.PickUIDV2("a", 0)
+	if err != nil {
+		t.Fatalf("v1 在途满不应挡住 v2: %v", err)
+	}
+	if _, err := p.PickUIDV2("a", 0); !errors.Is(err, ErrNoCapacity) {
+		t.Fatalf("v2 槽位满时 PickUIDV2 应 ErrNoCapacity，got %v", err)
+	}
+	// 释放一个 v1 名额后 v1 可再选。
+	v1a.ReleaseSuccess(0)
+	v1c, err := p.PickUID("a", 0)
+	if err != nil {
+		t.Fatalf("释放 v1 后应可再选: %v", err)
+	}
+	// v1 释放只减 V1InFlight，不动 V2InFlight；全部释放后都归零。
+	v1b.ReleaseSuccess(0)
+	v1c.ReleaseSuccess(0)
+	v2b.ReleaseSuccess(0)
+	st, _ = p.Get("a")
+	if st.InFlight != 0 || st.V1InFlight != 0 || st.V2InFlight != 0 {
+		t.Fatalf("释放后计数应归零: all=%d v1=%d v2=%d", st.InFlight, st.V1InFlight, st.V2InFlight)
+	}
+}
+
 // TestV2MaxInFlightDoesNotBlockV1 守并发上限只在流式路径生效：v1/生图可以
 // 把号占满 MaxInFlight，但 v2 槽位仍按自己的上限算。
 func TestV2MaxInFlightDoesNotBlockV1(t *testing.T) {
