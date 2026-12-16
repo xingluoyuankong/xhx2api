@@ -93,6 +93,7 @@
   #accBody tr > td:nth-child(7) { grid-column: span 4; }
   #accBody tr > .usage-cell { grid-column: span 4; }
   #accBody tr > td:nth-child(9) { grid-column: 1 / 7; order: 1; }
+  #accBody tr > td:nth-child(10) { grid-column: 7 / 13; order: 1; justify-content: flex-end; gap: 4px; }
   #accBody tr > .acts { order: 2; }
 
   /* 积分表（11 列）：每日 300 带结论文案占 2/3 行；任务/邀请内容多单独占整行，

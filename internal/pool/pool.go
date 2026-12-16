@@ -115,7 +115,12 @@ type Entry struct {
 	// DeviceBound 是上游可信设备绑定态：bound / unbound / ""（还没查过）。
 	// 只有 bound 的号才会拿到每日积分，是「签到一直没分」的唯一解释。
 	DeviceBound string `json:"device_bound,omitempty"`
-	Realm       string `json:"realm"`
+	// HasPassword / HasPhone 告诉面板这个号能不能走密码重登自动续期
+	// （只暴露布尔，不回显手机号/密码本身）。
+	HasPassword  bool   `json:"has_password"`
+	HasPhone     bool   `json:"has_phone"`
+	AutoDisabled bool   `json:"auto_disabled,omitempty"`
+	Realm        string `json:"realm"`
 }
 
 // Counts 是池的汇总计数（/status 与面板总览）。
@@ -312,6 +317,7 @@ func (p *Pool) add(a *auth.Auth) bool {
 		// 但保留额度冷却——重新登录不会让上游的额度恢复。
 		st := p.states[a.UID]
 		st.SessionDead = 0
+		st.AutoDisabled = false
 		st.Disabled = false
 		st.LastError = ""
 		if st.CooldownKind == "session_dead" {
@@ -786,6 +792,7 @@ func (p *Pool) applyPenaltyLocked(st *State, kind ErrKind, now time.Time) {
 		// 单次 401 可能只是 token 恰好过期（续期还能救）。连续 3 次才认为真失效。
 		if st.SessionDead >= 3 {
 			st.Disabled = true
+			st.AutoDisabled = true
 			st.CooldownNote = "登录态连续失效，已自动禁用"
 		} else {
 			st.CooldownUntil = cooldownUntil(now, 2*time.Minute)
@@ -857,7 +864,9 @@ func (p *Pool) List() []Entry {
 			ExpiresAt: snap.ExpiresAt, ImportedAt: snap.ImportedAt,
 			FilePath: a.FilePath, HasRefresh: snap.RefreshToken != "",
 			DeviceBound: snap.DeviceBound,
-			Realm:       auth.RealmCN,
+			HasPassword: snap.Password != "", HasPhone: snap.Phone != "",
+			AutoDisabled: st.AutoDisabled,
+			Realm:        auth.RealmCN,
 		}
 		out = append(out, entry)
 	}
@@ -909,6 +918,7 @@ func (p *Pool) SetDisabled(uid string, disabled bool) bool {
 		return false
 	}
 	st.Disabled = disabled
+	st.AutoDisabled = false // 人工显式设置过禁用状态，不再算自动禁用
 	if !disabled {
 		st.CooldownUntil = 0
 		st.CooldownKind = ""
@@ -920,6 +930,35 @@ func (p *Pool) SetDisabled(uid string, disabled bool) bool {
 	}
 	p.markDirtyLocked()
 	return true
+}
+
+// NoteTokenRenewed 在账号通过密码重登成功换票后清掉「登录态失效」痕迹。
+//
+// 只清登录态相关的计数/冷却与系统自动禁用：
+//   - 不碰人工禁用（AutoDisabled=false 时不动 Disabled）；
+//   - 不碰暂停、熔断、风控锁、额度冷却——那些是别的原因，自动续期不该替人修。
+func (p *Pool) NoteTokenRenewed(uid string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	st := p.states[uid]
+	if st == nil {
+		return
+	}
+	if st.CooldownKind == "session_dead" || st.SessionDead > 0 {
+		st.SessionDead = 0
+		if st.CooldownKind == "session_dead" {
+			st.CooldownUntil = 0
+			st.CooldownKind = ""
+			st.CooldownNote = ""
+		}
+		st.LastError = ""
+	}
+	if st.AutoDisabled {
+		st.Disabled = false
+		st.AutoDisabled = false
+		st.CooldownNote = ""
+	}
+	p.markDirtyLocked()
 }
 
 // SetPaused 人工暂停（临时摘流量：仍在池里，签到/续期照常）。
@@ -944,6 +983,7 @@ func (p *Pool) Revive(uid string) bool {
 		return false
 	}
 	st.Disabled = false
+	st.AutoDisabled = false
 	st.Paused = false
 	st.CooldownUntil = 0
 	st.CooldownKind = ""

@@ -75,6 +75,11 @@ type Config struct {
 	WinterCheckinEnabled bool
 	// WinterCheckinHours 打卡检查小时（默认 9 / 15 两档，失败了下午还能补一次）。
 	WinterCheckinHours []int
+	// TokenRenewEnabled 开启 IAM 票（无 refresh_token）临期自动续期：
+	// 密码重登换新票；没密码的号先用当前有效票自动设密并落盘。
+	TokenRenewEnabled bool
+	// TokenRenewDays 提前多少天续期（<=0 用默认 3 天，最大 29 天）。
+	TokenRenewDays int
 }
 
 // Scheduler 是周期任务执行器。
@@ -100,6 +105,12 @@ type Scheduler struct {
 	// 最近一次执行结果（面板展示）。
 	resultMu sync.RWMutex
 	results  map[string]JobResult
+
+	// renewMu 保护临期续期的进程内状态：单号互斥与失败退避（避免同一账号
+	// 被并发重登，或拿着错误密码每小时撞一次上游）。
+	renewMu   sync.Mutex
+	renewBusy map[string]bool
+	renewNext map[string]time.Time
 }
 
 // JobResult 是一次任务执行的汇总。
@@ -123,6 +134,8 @@ func New(p *pool.Pool, up *upstream.Client, cfg Config) *Scheduler {
 		dailyProgress:  map[string]*dailyClaimProgress{},
 		claimBusy:      map[string]bool{},
 		results:        map[string]JobResult{},
+		renewBusy:      map[string]bool{},
+		renewNext:      map[string]time.Time{},
 	}
 }
 
@@ -141,6 +154,12 @@ func normalize(cfg Config) Config {
 	}
 	if len(cfg.WinterCheckinHours) == 0 {
 		cfg.WinterCheckinHours = []int{9, 15}
+	}
+	if cfg.TokenRenewDays <= 0 {
+		cfg.TokenRenewDays = defaultTokenRenewDays
+	}
+	if cfg.TokenRenewDays > maxTokenRenewDays {
+		cfg.TokenRenewDays = maxTokenRenewDays
 	}
 	return cfg
 }
@@ -1029,10 +1048,16 @@ func (s *Scheduler) WinterCheckinOne(ctx context.Context, uid string) (WinterOut
 // 保活
 
 // keepaliveAll 给所有账号做一次「临期就续期」。
+//
+// 两条续期通道按账号有没有 refresh_token 分流：
+//   - 有 refresh_token：走原有 RefreshTokenIfNeeded（桌面端授权号）；
+//   - 无 refresh_token（短信/密码登录的 IAM 票）：走 RenewAccountToken，
+//     临期时密码重登换新票，没密码的先自动设密并落盘。
 func (s *Scheduler) keepaliveAll(ctx context.Context) JobResult {
 	started := time.Now()
 	result := JobResult{Job: "keepalive", StartedAt: started}
 	cfg := s.Config()
+	passwordRenewed, passwordSet := 0, 0
 	for _, uid := range s.pool.UIDs() {
 		if ctx.Err() != nil {
 			break
@@ -1041,13 +1066,44 @@ func (s *Scheduler) keepaliveAll(ctx context.Context) JobResult {
 		if !ok {
 			continue
 		}
-		if entry.Disabled && !cfg.IncludeDisabled {
+		// 自动禁用（登录态连续失效）的号即使没开 IncludeDisabled 也要尝试续期：
+		// 续期成功正是它唯一的自动恢复路径；人工禁用仍按原规则跳过。
+		allowAutoDisabled := cfg.TokenRenewEnabled && entry.AutoDisabled
+		if entry.Disabled && !cfg.IncludeDisabled && !allowAutoDisabled {
 			result.Skipped++
 			continue
 		}
 		a := s.pool.AuthByUID(uid)
-		if a == nil || !a.CanRefresh() {
+		if a == nil {
 			result.Skipped++
+			continue
+		}
+		if !a.CanRefresh() {
+			if !cfg.TokenRenewEnabled {
+				result.Skipped++
+				continue
+			}
+			oc := s.RenewAccountToken(ctx, a)
+			switch oc.Status {
+			case "renewed", "renewed_password_set":
+				result.OK++
+				passwordRenewed++
+				if oc.Status == "renewed_password_set" {
+					passwordSet++
+				}
+				who := orDefaultText(oc.Nickname, uid)
+				result.Details = append(result.Details,
+					fmt.Sprintf("%s(%s): %s（新到期 %s）", who, uid, oc.Message, formatExpiry(oc.ExpiresAt)))
+				log.Printf("[scheduler] 账号 %s(%s) %s，新到期 %s", who, uid, oc.Message, formatExpiry(oc.ExpiresAt))
+			case "failed":
+				result.Failed++
+				who := orDefaultText(oc.Nickname, uid)
+				result.Details = append(result.Details,
+					fmt.Sprintf("%s(%s): %s", who, uid, oc.Message))
+				log.Printf("[scheduler] 账号 %s(%s) 临期续期失败：%s", who, uid, oc.Message)
+			default:
+				result.Skipped++
+			}
 			continue
 		}
 		// 窗口 6h，而调度按小时检查（见 runDueJobs）：窗口必须大于间隔，
@@ -1068,7 +1124,8 @@ func (s *Scheduler) keepaliveAll(ctx context.Context) JobResult {
 	result.EndedAt = time.Now()
 	s.recordResult(result)
 	if result.OK > 0 || result.Failed > 0 {
-		log.Printf("[scheduler] 保活完成：续期 %d / 跳过 %d / 失败 %d", result.OK, result.Skipped, result.Failed)
+		log.Printf("[scheduler] 保活完成：续期 %d（密码重登 %d，其中自动设密 %d）/ 跳过 %d / 失败 %d",
+			result.OK, passwordRenewed, passwordSet, result.Skipped, result.Failed)
 	}
 	return result
 }

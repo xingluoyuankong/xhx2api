@@ -96,6 +96,35 @@ func TestDefaults(t *testing.T) {
 	if cfg.SessionSticky.Enabled {
 		t.Fatal("会话粘性默认应为关闭")
 	}
+	// IAM 票（30 天、无 refresh_token）默认开启临期自动续期，提前 3 天。
+	if !cfg.Schedule.TokenRenewEnabled || cfg.Schedule.TokenRenewDays != 3 {
+		t.Fatalf("默认临期续期 = enabled:%v days:%d，应为 true/3",
+			cfg.Schedule.TokenRenewEnabled, cfg.Schedule.TokenRenewDays)
+	}
+}
+
+// 临期续期的开关可显式关闭，提前天数越界（>=30 天票期）必须报错。
+func TestTokenRenewConfig(t *testing.T) {
+	off, err := ParseConfig([]byte(`{"schedule":{"token_renew_enabled":false,"token_renew_days":7}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if off.Schedule.TokenRenewEnabled || off.Schedule.TokenRenewDays != 7 {
+		t.Fatalf("显式关闭/自定义天数没生效: %+v", off.Schedule)
+	}
+	for _, raw := range []string{
+		`{"schedule":{"token_renew_days":30}}`,
+		`{"schedule":{"token_renew_days":99}}`,
+	} {
+		if _, err := ParseConfig([]byte(raw)); err == nil {
+			t.Fatalf("越界天数应报错: %s", raw)
+		}
+	}
+	// 0/负数是「未配置」：回落默认 3 天。
+	zero, err := ParseConfig([]byte(`{"schedule":{"token_renew_days":0}}`))
+	if err != nil || zero.Schedule.TokenRenewDays != 3 {
+		t.Fatalf("0 天应回落默认 3: %v %d", err, zero.Schedule.TokenRenewDays)
+	}
 }
 
 // TestSessionStickySwitch 守卫「默认关闭但开关仍有效」：显式 enabled=true 必须生效，

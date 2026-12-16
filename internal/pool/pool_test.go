@@ -669,3 +669,52 @@ func TestPoolChangeHookFires(t *testing.T) {
 		t.Fatalf("最后一次 uid 快照 = %v，应为 [b]", last)
 	}
 }
+
+// 登录态连续失效（3 次）自动禁用要打 AutoDisabled 标记；密码重登成功换票后
+// 只恢复这种自动禁用与 session_dead 计数，人工禁用绝不能被自动续期悄悄解开。
+func TestNoteTokenRenewedClearsOnlyAutoDisable(t *testing.T) {
+	p := New(Config{StateFile: t.TempDir() + "/state.json"})
+	a := &auth.Auth{Data: auth.Data{UID: "a", Nickname: "a", AccessToken: "tok", Phone: "16500000001", Password: "Pwd!12345"}}
+	b := &auth.Auth{Data: auth.Data{UID: "b", Nickname: "b", AccessToken: "tok"}}
+	p.SyncToDir([]*auth.Auth{a, b})
+
+	p.mu.Lock()
+	st := p.states["a"]
+	for i := 0; i < 3; i++ {
+		p.applyPenaltyLocked(st, "session_dead", time.Now())
+	}
+	p.mu.Unlock()
+	stA, _ := p.Get("a")
+	if !stA.Disabled || !stA.AutoDisabled || stA.SessionDead != 3 {
+		t.Fatalf("3 次登录态失效应自动禁用并打标: %+v", stA)
+	}
+
+	// 人工禁用 + 残留 session_dead 计数：续期只清计数，不解除禁用。
+	p.mu.Lock()
+	stB := p.states["b"]
+	stB.Disabled = true
+	stB.SessionDead = 2
+	stB.CooldownKind = "session_dead"
+	p.mu.Unlock()
+
+	p.NoteTokenRenewed("a")
+	p.NoteTokenRenewed("b")
+	gotA, _ := p.Get("a")
+	if gotA.Disabled || gotA.AutoDisabled || gotA.SessionDead != 0 || gotA.CooldownKind != "" {
+		t.Fatalf("自动禁用的号续期成功后应恢复可用: %+v", gotA)
+	}
+	gotB, _ := p.Get("b")
+	if !gotB.Disabled || gotB.SessionDead != 0 || gotB.CooldownKind != "" {
+		t.Fatalf("人工禁用的号续期后仍应禁用，只清登录态计数: %+v", gotB)
+	}
+
+	// 面板视图带 has_password / has_phone（布尔，不回显凭据）。
+	for _, e := range p.List() {
+		if e.UID == "a" && (!e.HasPassword || !e.HasPhone) {
+			t.Fatalf("有手机号密码的号应标记 has_password/has_phone: %+v", e)
+		}
+		if e.UID == "b" && (e.HasPassword || e.HasPhone) {
+			t.Fatalf("无手机号密码的号不应标记: %+v", e)
+		}
+	}
+}

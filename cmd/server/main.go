@@ -192,6 +192,8 @@ func main() {
 		BrowserPath:          cfg.Schedule.BrowserPath,
 		WinterCheckinEnabled: cfg.Schedule.WinterCheckinEnabled,
 		WinterCheckinHours:   cfg.Schedule.WinterCheckinHours,
+		TokenRenewEnabled:    cfg.Schedule.TokenRenewEnabled,
+		TokenRenewDays:       cfg.Schedule.TokenRenewDays,
 	})
 
 	// 面板。
@@ -446,6 +448,10 @@ func applyHotConfig(c *Config, live *livecfg.Holder, p *pool.Pool, up *upstream.
 			sc.WinterCheckinEnabled = c.Schedule.WinterCheckinEnabled
 			if len(c.Schedule.WinterCheckinHours) > 0 {
 				sc.WinterCheckinHours = c.Schedule.WinterCheckinHours
+			}
+			sc.TokenRenewEnabled = c.Schedule.TokenRenewEnabled
+			if c.Schedule.TokenRenewDays > 0 {
+				sc.TokenRenewDays = c.Schedule.TokenRenewDays
 			}
 		})
 	}

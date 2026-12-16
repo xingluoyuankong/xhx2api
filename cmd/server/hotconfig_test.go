@@ -40,6 +40,8 @@ func TestApplyHotConfigPushesSchedule(t *testing.T) {
 	c.Schedule.Concurrency = 6
 	c.Schedule.NewAccountGraceDays = 7
 	c.Schedule.IncludeDisabledInTasks = true
+	c.Schedule.TokenRenewEnabled = false
+	c.Schedule.TokenRenewDays = 7
 
 	applyHotConfig(c, live, p, up, rec, requestLog, sch)
 
@@ -64,6 +66,9 @@ func TestApplyHotConfigPushesSchedule(t *testing.T) {
 	}
 	if got.NewAccountGraceDays != 7 || !got.IncludeDisabled {
 		t.Errorf("静默期/含已禁用没热更新: %d %v", got.NewAccountGraceDays, got.IncludeDisabled)
+	}
+	if got.TokenRenewEnabled || got.TokenRenewDays != 7 {
+		t.Errorf("临期续期开关/提前天数没热更新: %v %d", got.TokenRenewEnabled, got.TokenRenewDays)
 	}
 }
 

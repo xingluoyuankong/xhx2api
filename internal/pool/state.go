@@ -22,7 +22,10 @@ type State struct {
 	Priority int `json:"priority,omitempty"`
 
 	Disabled bool `json:"disabled,omitempty"`
-	Paused   bool `json:"paused,omitempty"`
+	// AutoDisabled 标记「因登录态连续失效被系统自动禁用」。与人工禁用分开：
+	// 自动续期成功后可以只恢复这一种（人工禁用必须由人点「启用」）。
+	AutoDisabled bool `json:"auto_disabled,omitempty"`
+	Paused       bool `json:"paused,omitempty"`
 
 	// CooldownUntil 是冷却截止（unix 秒）。软冷却/额度冷却/登录失效共用这个字段，
 	// 具体原因放在 CooldownKind 里。

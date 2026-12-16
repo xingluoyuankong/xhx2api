@@ -19,6 +19,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/rsfree/xhx2api/internal/auth"
 	"github.com/rsfree/xhx2api/internal/clientdir"
 	"github.com/rsfree/xhx2api/internal/upstream"
 )
@@ -275,54 +276,14 @@ func (p *Panel) smsLogin(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// normalizeCredentialPhone 把面板输入的区号+手机号归一成账号文件里的存储形态：
-// 大陆号（86）存 11 位数字、境外号存 "+区号+号码"（如 +852…），与历史文件一致。
+// normalizeCredentialPhone / credentialLoginParts 是 auth 包同名导出口径的面板侧
+// 别名：面板与调度器（自动续期）必须共用同一套号码归一，避免两边漂移。
 func normalizeCredentialPhone(nation, phone string) (storePhone, storeNation string) {
-	n := strings.TrimPrefix(strings.TrimSpace(nation), "+")
-	if n == "" {
-		n = "86"
-	}
-	p := strings.NewReplacer(" ", "", "-", "", "\t", "").Replace(strings.TrimSpace(phone))
-	p = strings.TrimPrefix(p, "+")
-	if n == "86" {
-		if len(p) > 11 && strings.HasPrefix(p, "86") {
-			p = p[2:]
-		}
-		return p, n
-	}
-	if !strings.HasPrefix(p, n) {
-		p = n + p
-	}
-	return "+" + p, n
+	return auth.NormalizeCredentialPhone(nation, phone)
 }
 
-// credentialLoginParts 把存储形态的手机号拆成密码登录要的 (区号, 本地号)。
 func credentialLoginParts(phone, nation string) (string, string, bool) {
-	p := strings.TrimSpace(phone)
-	if p == "" {
-		return "", "", false
-	}
-	n := strings.TrimPrefix(strings.TrimSpace(nation), "+")
-	if strings.HasPrefix(p, "+") {
-		digits := strings.TrimPrefix(p, "+")
-		if n == "" {
-			// 老文件只有 phone 没有 nation：按已知区号前缀认（目前只有 852）。
-			for _, cc := range []string{"852", "853", "886"} {
-				if strings.HasPrefix(digits, cc) {
-					return cc, digits[len(cc):], true
-				}
-			}
-			return "", "", false
-		}
-		if strings.HasPrefix(digits, n) {
-			return n, digits[len(n):], true
-		}
-		return n, digits, true
-	}
-	if n == "" {
-		n = "86"
-	}
-	return n, p, true
+	return auth.CredentialLoginParts(phone, nation)
 }
 
 // passwordLogin 用手机号 + 密码登录并入池（免验证码）。

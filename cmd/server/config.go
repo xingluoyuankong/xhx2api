@@ -154,6 +154,11 @@ type Config struct {
 		WinterCheckinEnabled bool `json:"winter_checkin_enabled"`
 		// WinterCheckinHours 冬季打卡检查小时（逗号分隔；默认 9,15）。
 		WinterCheckinHours []int `json:"winter_checkin_hours"`
+		// TokenRenewEnabled 开启 IAM 票（无 refresh_token）临期自动续期：
+		// 密码重登换新票；没密码的号用当前有效票自动设密并落盘。
+		TokenRenewEnabled bool `json:"token_renew_enabled"`
+		// TokenRenewDays 提前多少天续期（默认 3，上限 29）。
+		TokenRenewDays int `json:"token_renew_days"`
 	} `json:"schedule"`
 
 	SessionSticky struct {
@@ -417,6 +422,8 @@ func defaults() *Config {
 	c.Schedule.DailyClaimEnabled = true
 	c.Schedule.WinterCheckinEnabled = true
 	c.Schedule.WinterCheckinHours = []int{9, 15}
+	c.Schedule.TokenRenewEnabled = true
+	c.Schedule.TokenRenewDays = 3
 	// 会话粘性默认关闭：它是风控取舍开关，不是缓存必需品——模型目录缓存
 	// 本来就跨账号共享，不经过会话路由。需要压低同会话跨号特征时再显式打开。
 	c.SessionSticky.Enabled = false
@@ -749,6 +756,9 @@ func applyDefaults(c *Config) {
 	if len(c.Schedule.WinterCheckinHours) == 0 {
 		c.Schedule.WinterCheckinHours = d.Schedule.WinterCheckinHours
 	}
+	if c.Schedule.TokenRenewDays <= 0 {
+		c.Schedule.TokenRenewDays = d.Schedule.TokenRenewDays
+	}
 	if c.SessionSticky.TTL == "" {
 		c.SessionSticky.TTL = d.SessionSticky.TTL
 	}
@@ -834,6 +844,9 @@ func (c *Config) validate() error {
 		if h < 0 || h > 23 {
 			return fmt.Errorf("schedule 小时必须在 0-23 之间（当前 %d）", h)
 		}
+	}
+	if c.Schedule.TokenRenewDays < 1 || c.Schedule.TokenRenewDays > 29 {
+		return fmt.Errorf("schedule.token_renew_days 必须在 1-29 之间（当前 %d）", c.Schedule.TokenRenewDays)
 	}
 	if c.Prompt.Mode != "" && c.Prompt.Mode != "passthrough" && c.Prompt.Mode != "custom" {
 		return fmt.Errorf("prompt.mode 只能是 passthrough 或 custom（当前 %q）", c.Prompt.Mode)

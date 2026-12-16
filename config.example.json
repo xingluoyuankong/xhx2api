@@ -76,7 +76,9 @@
     "daily_claim_enabled": true,
     "browser_path": "",
     "winter_checkin_enabled": true,
-    "winter_checkin_hours": [9, 15]
+    "winter_checkin_hours": [9, 15],
+    "token_renew_enabled": true,
+    "token_renew_days": 3
   },
   "session_sticky": {
     "enabled": false,

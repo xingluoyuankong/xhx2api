@@ -211,6 +211,34 @@ function dur(sec) {
   const h = Math.floor(sec / 3600), m = Math.floor(sec % 3600 / 60), s = sec % 60;
   return h ? h + '时' + String(m).padStart(2, '0') + '分' : m ? m + '分' + String(s).padStart(2, '0') + '秒' : s + '秒';
 }
+/* Token 到期：后端 expires_at 为 Unix 毫秒（0 = 未知）。
+   剩余天数按自然日向上取整；列签名用「到期日 + 剩余天数」两段，
+   跨天时才会触发这一行重绘（不把秒级变化塞进签名）。 */
+function expInfo(ts) {
+  const n = Number(ts) || 0;
+  if (n <= 0) return null;
+  const ms = n < 1e12 ? n * 1000 : n;
+  if (!Number.isFinite(ms)) return null;
+  return { ms, days: Math.ceil((ms - Date.now()) / 86400000) };
+}
+function expSig(ts) {
+  const e = expInfo(ts);
+  return e ? Math.floor(e.ms / 86400000) + ':' + e.days : '-';
+}
+function expiryCell(ts) {
+  const e = expInfo(ts);
+  if (!e) return '<span style="color:var(--ink-3)" title="未知（凭证里没有到期时间）">—</span>';
+  const d = new Date(e.ms);
+  const p = n => String(n).padStart(2, '0');
+  const dateStr = d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate());
+  const tag = e.days <= 0
+    ? '<span class="tag bad">已过期</span>'
+    : e.days <= 3
+      ? '<span class="tag warn">剩 ' + e.days + ' 天</span>'
+      : '<span class="tag mute">剩 ' + e.days + ' 天</span>';
+  return '<div title="到期 ' + esc(fmtLocalDateTime(e.ms)) + '">' + dateStr + '</div>' +
+    '<div class="hint">' + tag + '</div>';
+}
 function todayStr() {
   const d = new Date();
   const p = x => String(x).padStart(2, '0');
@@ -381,6 +409,7 @@ function accRowSig(s, maxCred) {
     s.cooldown_note || '', s.last_error || '', s.in_flight || 0,
     total, s.success || 0, errOf(s), s.avg_latency_ms || 0, rate,
     agoBucket(s.last_used), s.session_dead || 0,
+    expSig(s.expires_at), s.has_password ? 1 : 0, s.has_phone ? 1 : 0,
   ].join('\u0001');
 }
 function accRowHtml(s, maxCred) {
@@ -430,10 +459,16 @@ function accRowHtml(s, maxCred) {
   }
   acts.push('<button class="xs ghost danger" data-a="remove" data-u="' + esc(s.uid) + '">移除</button>');
   const credTitle = '剩余 ' + fmtNum(s.credits || 0) + '（池内最高 ' + fmtNum(maxCred) + '）';
+  const renewHint = s.has_refresh ? ''
+    : (!s.has_phone ? ' · 无续期令牌'
+      : (s.has_password ? ' · 密码续期' : ' · 自动设密'));
+  const renewTitle = s.has_refresh ? ''
+    : (!s.has_phone ? '无手机号，到期后需重新登录或验证码登录'
+      : (s.has_password ? '到期前自动用手机号+密码重登换新票' : '到期前自动设置登录密码（落盘固化）并密码重登换新票'));
   return '<tr class="' + cls + '" data-uid="' + esc(s.uid) + '" title="uid: ' + esc(s.uid) + (s.file ? ' · ' + esc(s.file) : '') + '">' +
     '<td class="mark" aria-hidden="true"><i></i></td>' +
     '<td class="who"><div class="nm">' + (s.nickname ? esc(s.nickname) : '<span style="color:var(--ink-3)">未命名</span>') + '</div>' +
-      '<div class="id">' + esc(s.uid) + (s.has_refresh ? '' : ' · 无续期令牌') + '</div></td>' +
+      '<div class="id" title="' + esc(renewTitle) + '">' + esc(s.uid) + renewHint + '</div></td>' +
     '<td>' + tag + (extra.length ? ' ' + extra.join(' ') : '') + noteHtml + '</td>' +
     '<td>' + checkin + '</td>' +
     '<td class="cred" title="' + esc(credTitle) + '"><div class="n">' + fmtNum(s.credits || 0) + '</div>' +
@@ -446,6 +481,7 @@ function accRowHtml(s, maxCred) {
       '<span class="usage-item usage-rate"><b>' + rate + '</b></span>' +
     '</span></td>' +
     '<td class="num" style="color:var(--ink-3)" title="' + (s.last_used ? esc(fmtLocalDateTime(s.last_used * 1000)) : '还没使用过') + '">' + agoSec(s.last_used) + '</td>' +
+    '<td class="num exp-cell">' + expiryCell(s.expires_at) + '</td>' +
     '<td class="acts">' + acts.join('') + '</td>' +
     '</tr>';
 }
@@ -544,7 +580,7 @@ function markZeroStats() {
 }
 const ACC_SEP_KEY = '__sep__';
 function accSepHtml(n) {
-  return '<tr class="acc-sep" data-uid="' + ACC_SEP_KEY + '"><td colspan="10">其余 ' + n + ' 个号</td></tr>';
+  return '<tr class="acc-sep" data-uid="' + ACC_SEP_KEY + '"><td colspan="11">其余 ' + n + ' 个号</td></tr>';
 }
 function renderAccounts(list) {
   linkStatFilters();
@@ -571,10 +607,10 @@ function renderAccounts(list) {
   if (!pageRows.length) {
     accRows.clear();
     tb.innerHTML = all.length
-      ? '<tr><td colspan="10"><div class="empty"><div class="big">没有匹配的账号</div>' +
+      ? '<tr><td colspan="11"><div class="empty"><div class="big">没有匹配的账号</div>' +
         '当前筛选下 ' + all.length + ' 个号里没有命中的。' +
         ' <button class="xs ghost" data-filter="all" type="button">清除全部筛选</button></div></td></tr>'
-      : '<tr><td colspan="10"><div class="empty"><div class="big">账号池是空的</div>' +
+      : '<tr><td colspan="11"><div class="empty"><div class="big">账号池是空的</div>' +
         '点右上角「添加账号」导入凭证，或用「客户端目录」「手机号」登录。' +
         '<div class="empty-act"><button class="xs primary" data-add-acc="1" type="button">添加账号</button></div></div></td></tr>';
     return;
@@ -739,12 +775,15 @@ function renderScheduler(sc, sess) {
   const cfg = sc.config || {}, res = sc.results || {};
   const hours = arr => (arr || []).map(h => String(h).padStart(2, '0') + ':00').join(' / ') || '—';
   const keepalive = (cfg.KeepaliveHours || []).length >= 24 ? '每小时' : hours(cfg.KeepaliveHours);
+  const renewText = cfg.TokenRenewEnabled === false
+    ? ' · 密码续期已关闭'
+    : ' · 密码续期：到期前 ' + (Number(cfg.TokenRenewDays) || 3) + ' 天';
   const rows = [
     ['签到', (cfg.CheckinEnabled ? '开启 · ' + hours(cfg.CheckinHours) : '已关闭') +
       ' · 自动领每日 300：' + (cfg.DailyClaimEnabled === false ? '关（仅观测流水）' : '开（每小时自动补领/重试）'), res.checkin],
     ['自动领积分', cfg.DailyClaimEnabled === false ? '新人礼自动补领' : '每小时自动补领每日 300 + 新人礼', res.points],
     ['冬季打卡', cfg.WinterCheckinEnabled ? '开启 · ' + hours(cfg.WinterCheckinHours) : '已关闭', res.winter],
-    ['保活续期', cfg.KeepaliveEnabled ? '开启 · ' + keepalive : '已关闭', res.keepalive],
+    ['保活续期', (cfg.KeepaliveEnabled ? '开启 · ' + keepalive : '已关闭') + renewText, res.keepalive],
     ['余额刷新', cfg.BalanceRefreshEnabled === false ? '已关闭' : '每 ' + (Number(cfg.BalanceRefreshMinutes) || 5) + ' 分钟', res.balance],
   ];
   tb.innerHTML = rows.map(([name, cfgText, r]) => {
@@ -1666,6 +1705,9 @@ const CONFIG_SCHEMA = [
     { path: 'schedule.daily_claim_enabled', label: '自动领每日积分', type: 'bool', hint: '每日 300 由无头浏览器自动过阿里云滑块领取并跨时段重试；关掉只观测流水' },
     { path: 'schedule.winter_checkin_enabled', label: '自动冬季打卡', type: 'bool', hint: '每天自动跑活动案例并结算打卡' },
     { path: 'schedule.keepalive_enabled', label: '开启保活', type: 'bool' },
+    { path: 'schedule.token_renew_enabled', label: '临期自动续期（密码重登）', type: 'bool', defaultTrue: true,
+      hint: '无 refresh_token 的 IAM 票（30 天）临期时用手机号+密码重登换新票；没密码的号先用当前有效票自动设密并把密码落盘（账号文件 0600）' },
+    { path: 'schedule.token_renew_days', label: '续期提前天数', type: 'number', hint: '到期前多少天触发续期（默认 3，1-29）；保活按小时检查，窗口远大于检查间隔' },
     { path: 'schedule.balance_refresh_enabled', label: '定时刷余额', type: 'bool' },
     { path: 'schedule.checkin_hours', label: '签到小时', type: 'list', hint: '逗号分隔，如 9' },
     { path: 'schedule.winter_checkin_hours', label: '冬季打卡小时', type: 'list', hint: '逗号分隔，默认 9,15（失败了下午还能补一次）' },
