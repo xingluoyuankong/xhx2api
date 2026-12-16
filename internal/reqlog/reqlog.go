@@ -2,18 +2,24 @@
 //
 // 两层：
 //
-//   - 内存环形缓冲（最近 N 条）：面板「最近请求」直接读，重启即清；
+//   - 内存环形缓冲（最近 N 条）：面板「最近请求」直接读；
 //   - JSONL 归档（按日文件）：排障时能回看一周前的请求，按总量上限自动清理。
+//
+// 错误分布与最近请求是归档的聚合视图，启动时由归档重放重建（重启不丢）：
+// 归档是每条请求发生时同步落盘的事实源，不再单独写一份会与归档漂移的快照。
 //
 // 记录的内容**不含请求正文**：正文里有用户的代码与对话，落盘等于把隐私写进
 // 运维目录。只留元数据（模型、账号、状态、耗时、token、来源）足够定位问题。
 package reqlog
 
 import (
+	"bufio"
+	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"log"
 	"math"
 	"os"
 	"path/filepath"
@@ -180,6 +186,7 @@ type Recorder struct {
 	next                      int
 	filled                    bool
 	metrics                   Metrics
+	errorTotal                int64
 	errorKinds                map[string]int64
 	errorStatus               map[int]int64
 	errorGroups               map[string]*errorBucket
@@ -203,7 +210,7 @@ func New(cfg Config) *Recorder {
 	if cfg.MaxMB <= 0 {
 		cfg.MaxMB = 100
 	}
-	return &Recorder{
+	r := &Recorder{
 		cfg:         cfg,
 		ring:        make([]Event, cfg.RingSize),
 		metrics:     Metrics{Since: time.Now(), ByStatus: map[int]int64{}, ByProtocol: map[string]int64{}, ByModel: map[string]*ModelMetric{}},
@@ -211,6 +218,10 @@ func New(cfg Config) *Recorder {
 		errorStatus: map[int]int64{},
 		errorGroups: map[string]*errorBucket{},
 	}
+	if cfg.ArchiveDir != "" {
+		r.restoreFromArchive()
+	}
+	return r
 }
 
 // Begin 标记一个请求进入处理（在途 +1）。
@@ -282,13 +293,18 @@ func (r *Recorder) Record(ev Event) {
 			r.latencyCount++
 		}
 	}
+	r.putRingLocked(ev)
+	r.mu.Unlock()
+	r.archive(ev)
+}
+
+// putRingLocked 把事件放进环形缓冲（调用方已持 r.mu；实时记录与归档重放共用）。
+func (r *Recorder) putRingLocked(ev Event) {
 	r.ring[r.next] = ev
 	r.next = (r.next + 1) % len(r.ring)
 	if r.next == 0 {
 		r.filled = true
 	}
-	r.mu.Unlock()
-	r.archive(ev)
 }
 
 // Recent 返回最近 n 条（新的在前）。
@@ -357,12 +373,17 @@ func (r *Recorder) Metrics() Metrics {
 }
 
 // Reset 清零指标（不清归档）。
+//
+// 同时写入重置时间标记：错误分布与最近请求重启时会从归档重放，没有这个标记
+// 已重置的错误会在下次重启后又冒出来。
 func (r *Recorder) Reset() {
 	if r == nil {
 		return
 	}
+	now := time.Now()
 	r.mu.Lock()
 	r.metrics = Metrics{Since: time.Now(), ByStatus: map[int]int64{}, ByProtocol: map[string]int64{}, ByModel: map[string]*ModelMetric{}}
+	r.errorTotal = 0
 	r.errorKinds = map[string]int64{}
 	r.errorStatus = map[int]int64{}
 	r.errorGroups = map[string]*errorBucket{}
@@ -370,11 +391,14 @@ func (r *Recorder) Reset() {
 	r.ring = make([]Event, r.cfg.RingSize)
 	r.next, r.filled = 0, false
 	r.mu.Unlock()
+	r.writeResetMarker(now)
 }
 
 // ErrorStats 返回错误分布快照（按失败次数降序取前 top 条，top<=0 = 全部）。
 //
-// 与 Metrics 同口径：进程启动或上次 Reset 以来的累计，不清归档。
+// 口径：保留期归档内的失败（重启后由归档重放恢复，Reset 之前的失败不算）。
+// 总失败数用独立的 errorTotal 而不是 metrics.Failure——后者只统计本次进程，
+// 重启后从归档恢复的错误分布不能被它拉回 0。
 func (r *Recorder) ErrorStats(top int) ErrorSnapshot {
 	out := ErrorSnapshot{
 		ByKind:   map[string]int64{},
@@ -386,7 +410,7 @@ func (r *Recorder) ErrorStats(top int) ErrorSnapshot {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	out.TotalFailures = r.metrics.Failure
+	out.TotalFailures = r.errorTotal
 	out.Distinct = len(r.errorGroups)
 	out.ByKind = copyMapStr(r.errorKinds)
 	out.ByStatus = copyMapInt(r.errorStatus)
@@ -428,6 +452,7 @@ func (r *Recorder) ErrorStats(top int) ErrorSnapshot {
 
 // recordErrorLocked 把一次失败请求计进错误分布（调用方已持 r.mu）。
 func (r *Recorder) recordErrorLocked(ev Event) {
+	r.errorTotal++
 	kind := strings.TrimSpace(ev.ErrorKind)
 	if kind == "" {
 		if ev.Status > 0 {
@@ -609,6 +634,115 @@ func (r *Recorder) pruneLocked() {
 		if err := os.Remove(f.path); err == nil {
 			total -= f.size
 		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// 重启恢复（归档重放）
+
+const errorResetFile = "error-reset.json"
+
+type errorResetState struct {
+	ResetAt time.Time `json:"reset_at"`
+}
+
+// restoreFromArchive 启动时从归档重放，重建错误分布与最近请求。
+//
+// 归档是每条事件发生时同步落盘的事实源，错误分布只是它的聚合视图。重放而不是
+// 定期写聚合快照：快照会有写窗口（进程被 kill 就丢最后一段），且 sample 保留
+// 完整上游原文，每次写整份文件在错误风暴时会放大磁盘 IO。模板归一化与分组
+// 上限复用 recordErrorLocked，重启前后的口径保持一致。
+func (r *Recorder) restoreFromArchive() {
+	r.writeMu.Lock()
+	r.pruneLocked()
+	r.writeMu.Unlock()
+
+	resetAt := readResetMarker(r.cfg.ArchiveDir)
+	entries, err := os.ReadDir(r.cfg.ArchiveDir)
+	if err != nil {
+		return
+	}
+	names := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || !strings.HasPrefix(name, "requests-") || !strings.HasSuffix(name, ".jsonl") {
+			continue
+		}
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	var restored, failures int
+	r.mu.Lock()
+	for _, name := range names {
+		f, ferr := os.Open(filepath.Join(r.cfg.ArchiveDir, name))
+		if ferr != nil {
+			continue
+		}
+		br := bufio.NewReaderSize(f, 256*1024)
+		for {
+			line, rerr := br.ReadBytes('\n')
+			line = bytes.TrimSpace(line)
+			if len(line) > 0 {
+				var ev Event
+				// 坏行（半截写入 / 旧格式）跳过：一行解析失败不该让整份历史丢失。
+				if json.Unmarshal(line, &ev) == nil && (resetAt.IsZero() || ev.Time.After(resetAt)) {
+					if ev.Status >= 400 || ev.ErrorKind != "" {
+						r.recordErrorLocked(ev)
+						failures++
+					}
+					r.putRingLocked(ev)
+					restored++
+				}
+			}
+			if rerr != nil {
+				break
+			}
+		}
+		_ = f.Close()
+	}
+	distinct := len(r.errorGroups)
+	r.mu.Unlock()
+	if restored > 0 {
+		log.Printf("已从请求归档恢复：重放 %d 条事件（失败 %d 条 · %d 个错误模板）", restored, failures, distinct)
+	}
+}
+
+func readResetMarker(dir string) time.Time {
+	raw, err := os.ReadFile(filepath.Join(dir, errorResetFile))
+	if err != nil {
+		return time.Time{}
+	}
+	var st errorResetState
+	if json.Unmarshal(raw, &st) != nil {
+		return time.Time{}
+	}
+	return st.ResetAt
+}
+
+// writeResetMarker 记录重置时刻（原子写：.tmp → rename）。
+//
+// 用 reset 时刻而不是删归档：归档同时是请求记录的事实源，重置面板统计不该把
+// 排障用的历史一起删掉。
+func (r *Recorder) writeResetMarker(at time.Time) {
+	if r == nil || r.cfg.ArchiveDir == "" {
+		return
+	}
+	raw, err := json.Marshal(errorResetState{ResetAt: at})
+	if err != nil {
+		return
+	}
+	if err := os.MkdirAll(r.cfg.ArchiveDir, 0o700); err != nil {
+		log.Printf("WARN: 写入错误统计重置标记失败: %v", err)
+		return
+	}
+	tmp := filepath.Join(r.cfg.ArchiveDir, errorResetFile+".tmp")
+	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+		log.Printf("WARN: 写入错误统计重置标记失败: %v", err)
+		return
+	}
+	if err := os.Rename(tmp, filepath.Join(r.cfg.ArchiveDir, errorResetFile)); err != nil {
+		log.Printf("WARN: 写入错误统计重置标记失败: %v", err)
 	}
 }
 

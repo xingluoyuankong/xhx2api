@@ -102,6 +102,18 @@ tag 与 `latest`（默认分支）。版本号注入（面板侧栏/顶栏显示
   指标必须复用该函数，别在 handler 里再写一份解析。测试
   `TestUsageCacheTokens`、`TestRequestLogAndUsageRecordCacheTokens`、
   `TestMessagesAndResponsesExposeCacheTokens`；
+- **错误分布（`/panel/api/errors`）与「最近请求」重启不丢**：二者是请求归档的聚合视图，
+  `reqlog.New` 在配置了 `ArchiveDir` 时启动重放 `requests-*.jsonl` 重建——失败事件进
+  `errorGroups`/`errorTotal`（`ErrorSnapshot.TotalFailures` 用独立 `errorTotal`，不再借
+  `metrics.Failure`：后者只统计本次进程，重启会把恢复的错误分布拉回 0），所有事件回填最近
+  `RingSize` 条 ring（请求记录不再重启清空，错误模板的 `last_request_id` 重启后仍能点开）；
+  不另写聚合快照（每条事件发生时已同步落盘，重放无写窗口，75MB/15 万条约 0.4s）。
+  重置写 `requests/` 下的 `error-reset.json`（`reset_at`，原子写；重置不清归档——
+  归档同时用于排障），重放只取 `ev.Time > reset_at` 的事件，否则已重置的错误重启又冒出来。
+  坏行跳过（一行解析失败不丢整份历史）；启动先按保留策略 prune 再重放，避免旧文件被重放。
+  归档关闭（`logging.request_archive_enabled=false`）时不写也不重放，错误分布照旧随重启清空。
+  测试 `TestArchiveRestoresErrorStatsAndRecentAcrossRestart`、`TestArchiveRestoreRingKeepsNewestAndRespectsRingSize`、
+  `TestResetMarkerPersistsAcrossRestart`、`TestArchiveReplaySkipsCorruptLines`；
 - 配置/凭证/池状态的落盘统一是「写 `.tmp` → rename」：**配置只能目录挂载**
   （`./conf:/app/conf` + `-config /app/conf/config.json`）。挂成单文件
   `./config.json:/app/config.json` 时，`rename` 的目标是 bind mount 的 mountpoint，

@@ -1644,7 +1644,7 @@ async function resetStats() {
 }
 if ($('btnUsageReset')) $('btnUsageReset').onclick = resetStats;
 /* ── 错误分布 / 高频错误（独立「错误分布」页）────────────────────── */
-// 错误聚合来自 reqlog 的进程内累计（与请求指标同口径，Reset 清空），
+// 错误聚合由 reqlog 从请求归档重放重建（重启不丢，Reset 后按重置时刻清空），
 // 模板已把 request id / uuid / 长随机串替换成 <id>；这里只做展示与筛选。
 // 页面层级自上而下：概览 KPI → 类型占比条 / 类型筛选 → 高频模板表，
 // 先回答「失败了多少、主要集中在哪类」，再下钻到具体模板与请求。
@@ -1704,7 +1704,7 @@ function renderErrors() {
     statsEl.innerHTML = [
       usKpi(fmtNum(total), '失败总数', total ? 'c-bad' : 'c-mute',
         total ? '涉及 ' + models.size + ' 个模型' : '暂无失败请求', '',
-        '自进程启动或上次重置以来的失败请求数'),
+        '保留期内归档重建的失败请求数（重启不丢，重置后清空）'),
       usKpi(fmtNum(distinct), '错误模板', 'c-mute',
         distinct ? '最频模板占 ' + topShare : '暂无错误模板', '',
         '归一化 request id / uuid / 长随机串后合并的模板数'),

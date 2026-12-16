@@ -153,13 +153,16 @@ func main() {
 	rec := usage.New(usagePath)
 	rec.StartFlusher(flushCtx.Done(), time.Minute)
 	archiveDir := stateSibling(cfg.StateFile, "requests")
-	requestLog := reqlog.New(reqlog.Config{
-		RingSize: 500, ArchiveDir: archiveDir, RetentionDays: cfg.Logging.RequestRetentionDays,
-		MaxMB: cfg.Logging.RequestArchiveMaxMB, ClientInfo: cfg.Logging.RequestClientInfo,
-	})
-	defer requestLog.Close()
-	if !cfg.Logging.RequestArchiveEnabled {
-		// 关闭归档：把目录清空后置空，避免继续写盘。
+	var requestLog *reqlog.Recorder
+	if cfg.Logging.RequestArchiveEnabled {
+		// 归档开启时错误分布与最近请求从归档重放恢复（重启不丢）。
+		requestLog = reqlog.New(reqlog.Config{
+			RingSize: 500, ArchiveDir: archiveDir, RetentionDays: cfg.Logging.RequestRetentionDays,
+			MaxMB: cfg.Logging.RequestArchiveMaxMB, ClientInfo: cfg.Logging.RequestClientInfo,
+		})
+		defer requestLog.Close()
+	} else {
+		// 关闭归档：不写盘也不重放（错误分布随重启清空），避免继续写盘。
 		requestLog = reqlog.New(reqlog.Config{RingSize: 500, ClientInfo: cfg.Logging.RequestClientInfo})
 	}
 

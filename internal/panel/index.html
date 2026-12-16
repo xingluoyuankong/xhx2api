@@ -220,7 +220,7 @@
     <section class="view" id="view-errors" hidden>
       <div class="box">
         <header>
-          <h3>错误分布 <span class="hint">按错误类型与归一化错误模板聚合 · 自进程启动或上次重置</span></h3>
+          <h3>错误分布 <span class="hint">按错误类型与归一化错误模板聚合 · 保留期内归档重建，重启不丢（重置清空）</span></h3>
           <span class="grow"></span>
           <span class="note" id="usErrNote">—</span>
           <button class="xs" id="btnErrReload">刷新</button>
@@ -259,7 +259,7 @@
             <tbody id="usErrBody"></tbody>
           </table>
         </div>
-        <div class="pad hint">错误模板只抹掉 request id / uuid / 长随机串等动态值，保留模型名、错误码与参数区间；点类型标签可筛选，点「复制原文」拿到最近一条完整错误文案，点请求 ID 跳到请求记录定位具体请求。</div>
+        <div class="pad hint">错误模板只抹掉 request id / uuid / 长随机串等动态值，保留模型名、错误码与参数区间；点类型标签可筛选，点「复制原文」拿到最近一条完整错误文案，点请求 ID 跳到请求记录定位具体请求。统计来自请求归档（保留期内），进程重启后自动重建；点「重置」清空并从当前时刻重新累计。</div>
       </div>
     </section>
 
@@ -388,7 +388,7 @@
     <section class="view" id="view-logs" hidden>
       <div class="box">
         <header>
-          <h3>请求记录 <span class="hint">筛选与搜索均在已拉取条目上做，不发新请求</span></h3>
+          <h3>请求记录 <span class="hint">筛选与搜索均在已拉取条目上做，不发新请求；重启后最近 500 条从归档恢复，顶部指标自本次进程启动起算</span></h3>
           <span class="grow"></span>
           <span class="note" id="reqSummary">—</span>
           <span class="note" id="reqNote">—</span>
