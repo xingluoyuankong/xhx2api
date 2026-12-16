@@ -66,8 +66,9 @@ const (
 	// AliasModel 是「客户端写了通用模型名」时的落点。
 	AliasModel = "raccoon-chat-ml-5-5"
 
-	// DefaultClientVersion 是出站 x-client-version 的内置值（v1.1.0 抓包）。
-	DefaultClientVersion = "v1.1.0"
+	// DefaultClientVersion 是出站 x-client-version 的内置值（对齐官方 1.3.2 桌面端，
+	// 2026-12-15 抓包）。此前内置的 v1.1.0 落后两个大版本，与「非官方客户端」风险信号一致。
+	DefaultClientVersion = "v1.3.2"
 
 	// BillsQuery 是「全部流水」查询串（含消费行），只用于对账 RecentBills。
 	//
@@ -594,13 +595,25 @@ func (c *Client) currentVersion() string {
 }
 
 // currentUA 返回出站 User-Agent。
+//
+// 默认值复刻官方 1.3.2 桌面端（Electron 41 / Chrome 146）的 UA，版本号跟随
+// x-client-version（2026-12-15 从官方客户端抓包，见 winter.go）。旧默认值
+// "xhx2api/1.0" 是自报家门的第三方 UA，与 200109 风控文案「非官方客户端访问」
+// 直接对应（2026-12-16 线上 sn-minimax-m4/sn-kimi-k3-1-pro 风控锁复盘）。
+// 平台段与 clientIDHeaders 的 desktop-windows-x64 保持同一身份（Windows 10）。
 func (c *Client) currentUA() string {
 	c.identMu.RLock()
-	defer c.identMu.RUnlock()
-	if c.userAgent != "" {
-		return c.userAgent
+	ua, ver := c.userAgent, c.clientVersion
+	c.identMu.RUnlock()
+	if ua != "" {
+		return ua
 	}
-	return "xhx2api/1.0"
+	if ver == "" {
+		ver = DefaultClientVersion
+	}
+	return "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) raccoon-work/" +
+		strings.TrimPrefix(ver, "v") +
+		" Chrome/146.7680.72 Electron/41.0.1 Safari/537.36"
 }
 
 // SetAgentHosts 覆盖推理网关与鉴权基址。
@@ -1207,6 +1220,14 @@ func (c *Client) chatStreamAt(ctx context.Context, a *auth.Auth, url string, bod
 	for key, value := range c.clientIDHeaders() {
 		req.Header.Set(key, value)
 	}
+	// 官方桌面端所有 API 请求都带 X-Client-Device-ID / X-Request-Id（1.3.2 客户端
+	// 的请求封装层统一注入，见 app.asar 的 requestHeaders / accountCredentials）。
+	// 绑过设备的号在 bind 时已生成并持久化 client_device_id（与绑定/心跳同一份），
+	// 对话请求缺了它，在上游风控眼里就是「绑了设备、但请求不带设备身份」的客户端。
+	if id := strings.TrimSpace(a.ClientDeviceID); id != "" {
+		req.Header.Set("X-Client-Device-ID", id)
+	}
+	req.Header.Set("X-Request-Id", newClientDeviceID())
 	req.Header.Set("User-Agent", c.currentUA())
 	if title := strings.TrimSpace(turnTitle); title != "" {
 		req.Header.Set("X-RACCOON-Title", title)
@@ -1387,7 +1408,7 @@ func (b *idleBody) Close() error {
 // 一个统一落点，不必在每个 handler 里各插一段。
 func PrepareBody(src []byte) []byte { return src }
 
-// clientIDHeaders 复刻 v1.1.0 桌面客户端的识别头（抓包实测）。
+// clientIDHeaders 复刻桌面客户端的识别头（抓包实测；版本号默认对齐 1.3.2）。
 // 上游网关按客户端渠道做风控，缺了这些头虽能过，但带上最贴近真实流量。
 func (c *Client) clientIDHeaders() map[string]string {
 	return map[string]string{

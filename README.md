@@ -75,8 +75,8 @@ origin https://xiaohuanxiong.com
 ```
 
 出站带桌面客户端识别头（`x-client-name: @raccoon/office-desktop`、
-`x-client-version: v1.1.0` 等）。官方升版本后可用 `upstream.client_version` 覆盖，
-不必重新编译。
+`x-client-version: v1.3.2`、官方 Electron UA、绑过设备的号带 `X-Client-Device-ID`/`X-Request-Id` 等）。
+官方升版本后可用 `upstream.client_version` 覆盖（UA 版本随之联动），不必重新编译。
 
 ---
 

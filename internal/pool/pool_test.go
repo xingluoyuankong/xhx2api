@@ -429,6 +429,70 @@ func TestRiskLockLongCooldownAndBackoff(t *testing.T) {
 	}
 }
 
+// TestConcurrentSuccessDoesNotClearActiveRiskLock 守 2026-12-16 线上回归：
+// 账号被 200109 风控锁冷却后，锁定前就在途的另一次请求成功返回，
+// ReleaseSuccess 不能把 risk_lock 冷却与退避等级清零——否则 30 秒后锁定号
+// 又被选号撞出第二次 200109，退避永远回到第 1 级。
+func TestConcurrentSuccessDoesNotClearActiveRiskLock(t *testing.T) {
+	p := newTestPool(t, "a")
+	inflight, err := p.Pick(nil, 0) // 锁定前就在途的请求
+	if err != nil {
+		t.Fatal(err)
+	}
+	locked, err := p.Pick(nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kind := "risk_lock"
+	locked.Release(&kind, "200109", 0)
+
+	inflight.ReleaseSuccess(time.Millisecond) // 晚到的成功不能清冷却
+	st, _ := p.Get("a")
+	if st.CooldownKind != "risk_lock" || st.RiskLockLevel != 1 || st.CooldownUntil == 0 {
+		t.Fatalf("晚到的成功把风控冷却清零了: %+v", st)
+	}
+	if _, err := p.Pick(nil, 0); err != ErrNoAccount {
+		t.Fatalf("风控锁冷却期内不该还能选到该号，err=%v", err)
+	}
+
+	// 冷却到期后再撞一次 200109 必须升级到第 2 级（1h），而不是从 30m 重新开始。
+	p.Update("a", func(s *State) { s.CooldownUntil = 0 })
+	lease, err := p.Pick(nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease.Release(&kind, "200109", 0)
+	st, _ = p.Get("a")
+	if st.RiskLockLevel != 2 {
+		t.Fatalf("第二次风控退避应累加到 2 级，got %d", st.RiskLockLevel)
+	}
+	if left := time.Until(time.Unix(st.CooldownUntil, 0)); left < riskLockBase*2-5*time.Second {
+		t.Fatalf("第 2 级风控冷却应约 %s，实际 %s", riskLockBase*2, left)
+	}
+}
+
+// TestConcurrentSuccessDoesNotClearActivePlanCooldown 同守 plan_limit / plan_low：
+// 早于欠费拒绝就在途的小额请求成功，不能把额度冷却清掉让号立刻再撞 1000007。
+func TestConcurrentSuccessDoesNotClearActivePlanCooldown(t *testing.T) {
+	p := newTestPool(t, "a")
+	p.Update("a", func(s *State) { s.Credits = 100 })
+	inflight, err := p.Pick(nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rejected, err := p.Pick(nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kind := "plan_limit"
+	rejected.Release(&kind, "1000007", 0)
+	inflight.ReleaseSuccess(time.Millisecond)
+	st, _ := p.Get("a")
+	if st.CooldownKind == "" || st.CooldownUntil == 0 {
+		t.Fatalf("晚到的成功把额度冷却清零了: %+v", st)
+	}
+}
+
 func TestSessionDeadDisablesAfterThree(t *testing.T) {
 	p := newTestPool(t, "a")
 	p.Configure(func(c *Config) { c.SoftRateBase = time.Second })

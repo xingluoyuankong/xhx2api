@@ -699,6 +699,45 @@ func TestChatStreamRoutesNonStreamToV1(t *testing.T) {
 	}
 }
 
+// TestChatSendsOfficialDesktopIdentity 守出站对话请求的客户端身份：
+// UA / x-client-version 对齐官方 1.3.2 桌面端，绑过设备的号附带与绑定同一份
+// X-Client-Device-ID 与每次唯一的 X-Request-Id。200109 风控文案是「异常调用或
+// 非官方客户端访问」，自报家门（xhx2api/1.0、v1.1.0）或缺设备身份都是风险信号。
+func TestChatSendsOfficialDesktopIdentity(t *testing.T) {
+	var got http.Header
+	mux := http.NewServeMux()
+	mux.HandleFunc("/llm/v1/chat/completions", func(w http.ResponseWriter, r *http.Request) {
+		got = r.Header.Clone()
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"id":"c1","object":"chat.completion","model":"sn-test","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`)
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	c := New()
+	c.SetAgentHosts(srv.URL+"/llm/v2", srv.URL+"/auth")
+	a := &auth.Auth{Data: auth.Data{UID: "u", AccessToken: "tok", ClientDeviceID: "dev-client-uuid"}}
+	stream, _, _, err := c.ChatStream(context.Background(), a, []byte(`{"model":"m"}`), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, stream)
+	_ = stream.Close()
+
+	ua := got.Get("User-Agent")
+	if !strings.Contains(ua, "raccoon-work/1.3.2") || strings.Contains(ua, "xhx2api") || !strings.Contains(ua, "Electron/") {
+		t.Fatalf("User-Agent 应形似官方 1.3.2 桌面端，got %q", ua)
+	}
+	if v := got.Get("x-client-version"); v != "v1.3.2" {
+		t.Fatalf("x-client-version = %q，want v1.3.2", v)
+	}
+	if id := got.Get("X-Client-Device-ID"); id != "dev-client-uuid" {
+		t.Fatalf("X-Client-Device-ID = %q，应带上绑定时持久化的 client_device_id", id)
+	}
+	if got.Get("X-Request-Id") == "" {
+		t.Fatal("X-Request-Id 为空：官方每个请求都带唯一请求 id")
+	}
+}
+
 func TestChatStreamFirstFrameError(t *testing.T) {
 	c, _ := fakeUpstream(t, map[string]http.HandlerFunc{
 		"/llm/chat/completions": func(w http.ResponseWriter, r *http.Request) {

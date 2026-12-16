@@ -53,7 +53,7 @@ type Config struct {
 		IdleTimeoutSeconds int `json:"idle_timeout_seconds"`
 		// UserAgent 出站 UA（空 = 内置）。
 		UserAgent string `json:"user_agent"`
-		// ClientVersion 出站 x-client-version（空 = 内置 v1.1.0，可跟官方升级）。
+		// ClientVersion 出站 x-client-version（空 = 内置 v1.3.2，可跟官方升级；UA 版本随之联动）。
 		ClientVersion string `json:"client_version"`
 		// CatalogCacheFile 模型目录持久化缓存（上游不可达时兜底）。
 		CatalogCacheFile string `json:"catalog_cache_file"`

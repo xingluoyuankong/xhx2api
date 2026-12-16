@@ -727,13 +727,25 @@ func (p *Pool) release(uid string, kind *ErrKind, message string, latency time.D
 		st.FailCount = 0
 		st.SessionDead = 0
 		st.LastSuccess = now.Unix()
-		st.LastError = ""
-		st.SoftRateLevel = 0
-		st.RiskLockLevel = 0
-		st.CooldownUntil = 0
-		st.CooldownKind = ""
-		st.CooldownNote = ""
-		st.PlanBaseline = 0
+		// 并发在途的另一次成功不能抹掉仍在生效的账号级硬冷却。
+		//
+		// 2026-12-16 线上实测（uid 8098992）：16:10:38 被 200109 风控锁写 30m 冷却，
+		// 而 16:10:13 就在途的同号请求 16:10:49 成功返回，旧逻辑在 ReleaseSuccess
+		// 里把 CooldownUntil / RiskLockLevel 一起清零，30 秒后锁定的号又被选中、
+		// 撞出第二次 200109，退避等级也永远回到第 1 级（永远只冷却 30m）。
+		// plan_limit / plan_low 同理：早于锁定发出的请求成功，不能证明余额已够付
+		// 被拒的那一笔。只保留惩罚字段，成功统计照常记。
+		hardActive := st.CooldownUntil > now.Unix() &&
+			(st.CooldownKind == "risk_lock" || st.CooldownKind == "plan_limit" || st.CooldownKind == "plan_low")
+		if !hardActive {
+			st.LastError = ""
+			st.SoftRateLevel = 0
+			st.RiskLockLevel = 0
+			st.CooldownUntil = 0
+			st.CooldownKind = ""
+			st.CooldownNote = ""
+			st.PlanBaseline = 0
+		}
 		st.BreakerUntil = 0
 		st.DegradeUntil = 0
 		p.markDirtyLocked()
