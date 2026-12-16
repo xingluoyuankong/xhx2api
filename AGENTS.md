@@ -11,11 +11,14 @@ push 到 `main` 即自动发版（`.github/workflows/release.yml`）：
    防止「bump → 新 push → 再发版」无限循环。
 
 镜像由 `.github/workflows/docker-ghcr.yml` 推 `ghcr.io/<owner>/xhx2api`，
-tag 与 `latest`（默认分支）。镜像构建注入的 `VERSION` 与非 tag 构建的版本号解析：
-tag ref 直接用 tag；`[skip release]` 的 bump 提交读 `internal/version/version.go`；
-普通 main 提交取「当前可达最新 `v*` tag 的 patch+1」（与同一 push 上 release.yml 发的
-版本一致，checkout 必须 `fetch-depth: 0` 才看得到 tag）——面板侧栏/顶栏才显示 `v0.1.x`
-而不是 `dev-<sha>`；取不到才回落 `dev-<sha>`。
+tag 与 `latest`（默认分支）。版本号注入（面板侧栏/顶栏显示 `v0.1.x`）：
+- tag ref → `VERSION=<tag>`；
+- `[skip release]` 的 bump 提交 → 读 `internal/version/version.go`（已是刚发布的版本号）；
+- 普通 main 提交 → `dev-<sha>`；同一 push 的 release 完成后，release.yml 末尾用
+  GitHub API **dispatch docker 工作流在 tag ref 上构建**（GITHUB_TOKEN 推的 tag 不会
+  触发 `on.push.tags`），该次构建以 `vX.Y.Z` 与 `sha-<commit>` 推送，**覆盖**此前 main
+  push 产出的 `sha-<commit>` 镜像——部署按 sha 拉到的就带正式版本号。release.yml 因此
+  需要 `permissions: actions: write`，dispatch 放最后且失败不影响 tag/Release。
 
 补发某个版本：`workflow_dispatch` 时填 `tag`（须已存在）。
 

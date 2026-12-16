@@ -22,6 +22,8 @@ on:
 
 permissions:
   contents: write
+  # 打完 tag 后要 dispatch docker 工作流（GITHUB_TOKEN 推的 tag 不会触发 on.push.tags）
+  actions: write
 
 # 同分支串行：并发发版会各自读到同一个 tag 再各自自增，必然撞版本。
 concurrency:
@@ -184,3 +186,22 @@ jobs:
           name: ${{ steps.ver.outputs.tag }}
           body: ${{ steps.notes.outputs.body }}
           files: dist/*
+
+      # GITHUB_TOKEN 推送的 tag 不会触发 docker-ghcr.yml 的 on.push.tags，
+      # 这里显式 dispatch 一次「在 tag ref 上」构建：镜像会注入正式 VERSION=vX.Y.Z，
+      # 并以 vX.Y.Z 与 sha-<commit> 两个 tag 推送（覆盖此前 main push 的 dev-<sha> 镜像），
+      # 部署按 sha-<commit> 拉到的就是带正式版本号的镜像，面板侧栏/顶栏显示 v0.1.x。
+      # 放最后且 || true：镜像构建失败不影响已完成的 tag 与 Release。
+      - name: Trigger docker image for release tag
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.ver.outputs.tag }}"
+          curl -fsS -X POST \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/${{ github.repository }}/actions/workflows/docker-ghcr.yml/dispatches" \
+            -d "{\"ref\":\"$TAG\"}"
+          echo "已 dispatch docker 构建：$TAG"
