@@ -909,6 +909,32 @@ func (h *Handler) imageAliases() []string {
 	return upstream.EffectiveImageAliases(nil)
 }
 
+// nonstreamViaStream 报告该上游模型是否配置了「非流式改走上游流式并聚合」。
+func (h *Handler) nonstreamViaStream(model string) bool {
+	if h.cfg.Live == nil {
+		return false
+	}
+	for _, m := range h.cfg.Live.Load().NonstreamViaStream {
+		if strings.TrimSpace(m) == model {
+			return true
+		}
+	}
+	return false
+}
+
+// withStreamTrue 返回一份把 stream 置为 true 的请求体副本（原 body 不动）。
+//
+// 只用于 nonstream_via_stream：客户端发的是 stream:false/缺省，网关需要让
+// 上游按 SSE 逐块返回（否则等响应头就是等整段生成完），客户端侧仍收普通 JSON。
+func withStreamTrue(body []byte) ([]byte, error) {
+	var payload map[string]json.RawMessage
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return nil, err
+	}
+	payload["stream"] = json.RawMessage("true")
+	return json.Marshal(payload)
+}
+
 // defaultModel 取「请求未给 model」时用的名字：热配置优先。
 func (h *Handler) defaultModel() string {
 	if h.cfg.Live != nil {
@@ -989,11 +1015,18 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			lastStreamKey = key
 		}
 	}
+	// viaStream：非流式客户端请求，但模型在 nonstream_via_stream 名单里。
+	// 上游对非流式要整段生成完才回响应头，长思考输出（32k 约 400s+）会超过
+	// header_timeout_seconds 变成 504；改发上游 v2 SSE（stream:true）再在网关
+	// 内聚合，首帧几秒到、生成多久都不受等响应头超时约束（见 livecfg 字段注释）。
+	// upstreamStream 是「上游实际是否走流式」，选号/预算/并发都按它判定。
+	viaStream := !outboundStream && h.nonstreamViaStream(model)
+	upstreamStream := outboundStream || viaStream
 	// 选号时按预估消耗跳过付不起的残值号：把大请求导给余额富足的号，
 	// 残值留给小额请求（余额耗尽前继续发挥）。流式另有 v2 最低余额门槛；
 	// 目录未加载/模型不在目录时按 x1 保守估计。
 	mi, modelKnown := h.cfg.Upstream.ResolveModel(model)
-	needCredits := requestMinCredits(body, mi.Credits, modelKnown, outboundStream)
+	needCredits := requestMinCredits(body, mi.Credits, modelKnown, upstreamStream)
 	// max_tokens 严格透传客户端值后，很小的额度会让思考型模型一帧不吐
 	// （空流）。空流要按「预算不足」处理，不能当账号/上游故障去换号、罚号
 	// （2026-12-16 实测：mt=16 的请求把 3 个无辜账号各打了一次 server 失败，
@@ -1030,7 +1063,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		if tr != nil {
 			tr.attempts = attempt + 1 + bodyFixes
 		}
-		lease, perr := h.pickForRequest(r.Context(), sessionKey, excluded, needCredits, outboundStream)
+		lease, perr := h.pickForRequest(r.Context(), sessionKey, excluded, needCredits, upstreamStream)
 		if perr != nil {
 			// 已经有过上游错误时不要用「没有可用账号」盖掉它：单账号部署下，
 			// 第一次 5xx 会把唯一的号排除，第二次 Pick 必然 no_account，
@@ -1061,14 +1094,24 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		}
 		// callStart 只量「本次调上游」：选号排队与 token 续期不算——否则 TTFB
 		// 会把排队读成「上游慢」，短请求尤其失真。
+		sendBody := body
+		if viaStream {
+			fixed, ferr := withStreamTrue(body)
+			if ferr != nil {
+				lease.ReleaseSuccess(0)
+				writeOpenAIError(w, http.StatusBadRequest, "invalid_request", "invalid JSON: "+ferr.Error())
+				return
+			}
+			sendBody = fixed
+		}
 		callStart := time.Now()
-		stream, status, rawErr, cerr := h.cfg.Upstream.ChatStreamMode(r.Context(), a, body, req.TurnTitle, outboundStream)
+		stream, status, rawErr, cerr := h.cfg.Upstream.ChatStreamMode(r.Context(), a, sendBody, req.TurnTitle, upstreamStream)
 		latency := time.Since(callStart)
 		// v2 预算：先按请求体估算预扣（让并发的选号立刻看得到这次消耗），
-		// 拿到 usage 后在 serveStream 里按「实际 - 估算」回补。v1 非流式不在
-		// 风控面上，不扣——扣它只会白白挤掉流式容量。
-		estTokens := estimateTokens(body)
-		if outboundStream {
+		// 拿到 usage 后在 serveStream / 非流式聚合收尾里按「实际 - 估算」回补。
+		// 不走 v2 的请求（v1 非流式）不扣——扣它只会白白挤掉流式容量。
+		estTokens := estimateTokens(sendBody)
+		if upstreamStream {
 			lease.ChargeV2(estTokens)
 			if lease.OverBudget() {
 				h.logV2Budget("WARN: [chat] uid=%s model=%s 全池 v2 预算已耗尽，软回退放行（本次预估 %d token）",
@@ -1078,7 +1121,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		if cerr != nil {
 			// 这次没有真正消耗 v2 容量：退还预扣的预算（否则客户端连发参数错
 			// 就能把所有号的 v2 预算白白耗光）。失败分类之后照常按「失败」处理。
-			if outboundStream && estTokens > 0 {
+			if upstreamStream && estTokens > 0 {
 				lease.ChargeV2(-estTokens)
 			}
 			kind := classifyErr(cerr, status, string(rawErr))
@@ -1241,6 +1284,11 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		obj, aerr := upstream.Aggregate(stream, clientModel)
 		_ = stream.Close()
 		if aerr != nil {
+			// 聚合失败（空流/流内错误/上游中断）：没有拿到 usage，把预扣的
+			// v2 预算原样退还，否则连续失败会把该号预算白白耗光。
+			if upstreamStream && estTokens > 0 {
+				lease.ChargeV2(-estTokens)
+			}
 			// 客户端把 max_tokens 压到安全下限以下后，思考型模型会一个帧都不吐
 			// （空流）。这是预算不足不是账号/上游故障：不罚号、不换号，按
 			// reasoning_exhausted 回 400 让客户端调大额度。
@@ -1286,6 +1334,11 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		// 不把 max_tokens 放大到 8192——输出 token 必须对得上输入 max_tokens。
 		promptTokens, completionTokens, total := tokenCounts(obj["usage"])
 		cacheHit, cacheMiss := usageCacheCounts(obj["usage"], true)
+		// 上游走的是 v2 流式（原生流式或非流式改走流式）：按真实 usage 对齐
+		// 预扣的 v2 预算，再记当天用量与成功。
+		if upstreamStream && estTokens > 0 && total > 0 {
+			lease.ChargeV2(total - estTokens)
+		}
 		lease.NoteUsage(total)
 		lease.ReleaseSuccess(time.Since(callStart))
 		if tr != nil {

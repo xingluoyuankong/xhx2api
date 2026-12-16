@@ -90,3 +90,24 @@ func TestApplyHotConfigKeepsHoursWhenCleared(t *testing.T) {
 		t.Errorf("空列表应保留原值 9，实得 %v", got.CheckinHours)
 	}
 }
+
+// TestApplyHotConfigPushesNonstreamViaStream 守「非流式改走上游流式」名单随配置
+// 热更新进 livecfg 快照：保存配置后下一个请求即生效，不必重启。
+func TestApplyHotConfigPushesNonstreamViaStream(t *testing.T) {
+	live := livecfg.New(livecfg.Snapshot{})
+	p := pool.New(pool.Config{})
+	up := upstream.New()
+	c := &Config{}
+	c.Upstream.NonstreamViaStream = []string{"sn-minimax-m4"}
+	applyHotConfig(c, live, p, up, usage.New(""), reqlog.New(reqlog.Config{}), nil)
+	got := live.Load().NonstreamViaStream
+	if len(got) != 1 || got[0] != "sn-minimax-m4" {
+		t.Fatalf("nonstream_via_stream 未热更新到快照: %v", got)
+	}
+	// 清空名单也要生效（快照整体替换，不能保留旧名单）。
+	c.Upstream.NonstreamViaStream = nil
+	applyHotConfig(c, live, p, up, usage.New(""), reqlog.New(reqlog.Config{}), nil)
+	if got := live.Load().NonstreamViaStream; len(got) != 0 {
+		t.Fatalf("清空名单后快照应同步清空: %v", got)
+	}
+}

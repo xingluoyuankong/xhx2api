@@ -6031,3 +6031,119 @@ func TestTruncatedNonStreamRetriesOnce(t *testing.T) {
 		t.Fatalf("截断应当只重试一次（共 2 次上游调用），实际 %d 次：每次重试都要计费", got)
 	}
 }
+
+// TestNonstreamViaStreamAggregatesUpstreamSSE 守「非流式改走上游流式并聚合」：
+//
+// 名单里的模型收到 stream=false 的请求时，网关要改发上游 v2 SSE（body 里
+// stream 置 true），把流式帧聚合成普通 chat.completion JSON 回给客户端；
+// 客户端侧协议不变（object=chat.completion、model 回显、usage 正确），
+// 选号/预算按 v2 流式口径走（V2 预算被按真实 total 扣减）。
+func TestNonstreamViaStreamAggregatesUpstreamSSE(t *testing.T) {
+	var mu sync.Mutex
+	var gotPath string
+	var gotStream bool
+	var gotModel string
+	env := setupEnv(t, func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var p map[string]any
+		_ = json.Unmarshal(raw, &p)
+		mu.Lock()
+		gotPath = r.URL.Path
+		gotStream, _ = p["stream"].(bool)
+		gotModel, _ = p["model"].(string)
+		mu.Unlock()
+		sseChat("raccoon-8c4485", "你好", "，世界")(w, r)
+	})
+	env.pool.Configure(func(c *pool.Config) {
+		c.V2TokensPerMin = 100000
+		c.V2BudgetReject = true
+	})
+	env.handler.cfg.Live.Store(livecfg.Snapshot{NonstreamViaStream: []string{"raccoon-8c4485"}})
+
+	resp := env.post(t, "/v1/chat/completions", map[string]any{
+		"model":    "raccoon-8c4485",
+		"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+	})
+	if resp.StatusCode != 200 {
+		raw, _ := io.ReadAll(resp.Body)
+		t.Fatalf("HTTP %d: %s", resp.StatusCode, raw)
+	}
+	obj := readJSON(t, resp)
+	if obj["object"] != "chat.completion" {
+		t.Fatalf("客户端仍应收到非流式 chat.completion，得到 object=%v", obj["object"])
+	}
+	choices := obj["choices"].([]any)
+	msg := choices[0].(map[string]any)["message"].(map[string]any)
+	if msg["content"] != "你好，世界" {
+		t.Fatalf("聚合正文 = %q", msg["content"])
+	}
+	if obj["model"] != "raccoon-8c4485" {
+		t.Fatalf("model 应回显客户端模型名，得到 %v", obj["model"])
+	}
+	if usage := obj["usage"].(map[string]any); usage["total_tokens"].(float64) != 19 {
+		t.Fatalf("usage = %v", usage)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if env.chatV2Hits.Load() != 1 || env.chatV1Hits.Load() != 0 {
+		t.Fatalf("改走流式后应只打 v2：v1=%d v2=%d", env.chatV1Hits.Load(), env.chatV2Hits.Load())
+	}
+	if !strings.Contains(gotPath, "/llm/v2/") {
+		t.Fatalf("上游路径应为 v2，得到 %q", gotPath)
+	}
+	if !gotStream {
+		t.Fatal("发往上游的 body 应把 stream 置为 true")
+	}
+	if gotModel != "raccoon-8c4485" {
+		t.Fatalf("发往上游的 model 应解析为上游 id，得到 %q", gotModel)
+	}
+	// 聚合收尾按真实 usage(19) 对齐了预算：桶初始 100000，剩约 99981（令牌桶
+	// 按秒回填，允许毫秒级误差）。
+	if avail := env.pool.V2Avail("1001"); avail < 100000-19-1 || avail > 100000-19+1 {
+		t.Fatalf("v2 预算应按聚合后的真实 usage 扣减，剩余 %v（期望约 %d）", avail, 100000-19)
+	}
+}
+
+// TestNonstreamViaStreamOffByDefault 守默认关闭：名单为空时非流式仍走 v1
+// 普通 JSON（不进 v2 风控面、不扣积分），行为与改造前一致。
+func TestNonstreamViaStreamOffByDefault(t *testing.T) {
+	var mu sync.Mutex
+	var gotPath string
+	var gotStream bool
+	env := setupEnv(t, func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var p map[string]any
+		_ = json.Unmarshal(raw, &p)
+		mu.Lock()
+		gotPath = r.URL.Path
+		gotStream, _ = p["stream"].(bool)
+		mu.Unlock()
+		writeJSON(w, 200, map[string]any{
+			"id": "chatcmpl-json", "object": "chat.completion", "created": 1, "model": "raccoon-8c4485",
+			"choices": []any{map[string]any{"index": 0,
+				"message":       map[string]any{"role": "assistant", "content": "直接 JSON"},
+				"finish_reason": "stop"}},
+			"usage": map[string]any{"prompt_tokens": 5, "completion_tokens": 3, "total_tokens": 8},
+		})
+	})
+	resp := env.post(t, "/v1/chat/completions", map[string]any{
+		"model":    "raccoon-8c4485",
+		"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+	})
+	if resp.StatusCode != 200 {
+		raw, _ := io.ReadAll(resp.Body)
+		t.Fatalf("HTTP %d: %s", resp.StatusCode, raw)
+	}
+	obj := readJSON(t, resp)
+	if obj["object"] != "chat.completion" {
+		t.Fatalf("object = %v", obj["object"])
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if env.chatV1Hits.Load() != 1 || env.chatV2Hits.Load() != 0 {
+		t.Fatalf("默认应仍走 v1：v1=%d v2=%d", env.chatV1Hits.Load(), env.chatV2Hits.Load())
+	}
+	if strings.Contains(gotPath, "/llm/v2/") || gotStream {
+		t.Fatalf("默认不应改走 v2 流式：path=%q stream=%v", gotPath, gotStream)
+	}
+}

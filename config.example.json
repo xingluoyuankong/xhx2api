@@ -30,6 +30,7 @@
     "user_agent": "",
     "client_version": "",
     "catalog_cache_file": "./data/model_catalog.json",
+    "nonstream_via_stream": [],
     "proxy": {
       "enabled": false,
       "template": "socks5h://poolclient-{account}:<password>@pool.livetest.cn:2090",

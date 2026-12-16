@@ -37,6 +37,14 @@ type Snapshot struct {
 	// 放进快照的理由同上：面板改 images.aliases 后应该立刻反映在 /v1/models
 	// 与对话接口的指路文案里，不该逼用户重启。
 	ImageAliases []string
+	// NonstreamViaStream 是「非流式请求改走上游流式并聚合」的模型（上游 id）名单。
+	//
+	// 解决的是长输出非流式请求的等响应头超时：非流式时上游要整段生成完才回
+	// 响应头，32k 思考输出按 ~75 token/s 要 400s+，超过 header_timeout 就是 504；
+	// 改走上游 SSE 后首帧几秒到达，网关聚合完再按普通 JSON 回给客户端。
+	// 名单为空 = 关闭（默认），按模型粒度开启以把「进入 v2 流式面」的影响面
+	// 限制在确实需要长输出的模型上。
+	NonstreamViaStream []string
 }
 
 // Holder 是原子快照容器。

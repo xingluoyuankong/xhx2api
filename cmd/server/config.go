@@ -57,6 +57,13 @@ type Config struct {
 		ClientVersion string `json:"client_version"`
 		// CatalogCacheFile 模型目录持久化缓存（上游不可达时兜底）。
 		CatalogCacheFile string `json:"catalog_cache_file"`
+		// NonstreamViaStream 是「非流式请求改走上游流式并聚合」的模型（上游 id）名单。
+		//
+		// 默认空 = 关闭。非流式时上游要整段生成完才回响应头，长思考输出
+		// （sn-minimax-m4 32k 约 400s+）必然超过 header_timeout_seconds 变成 504；
+		// 名单里的模型改走上游 v2 SSE、聚合后仍按普通 JSON 返回客户端。
+		// 代价是该模型非流式请求进入 v2 流式面（风控/预算/单号并发约束随之生效）。
+		NonstreamViaStream []string `json:"nonstream_via_stream"`
 
 		// Proxy 是「按账号粘性出口」的 SOCKS5 代理。
 		//

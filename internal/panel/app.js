@@ -1872,6 +1872,7 @@ const CONFIG_SCHEMA = [
     { path: 'upstream.timeout_seconds', label: '短请求超时（秒）', type: 'number', restart: true },
     { path: 'upstream.header_timeout_seconds', label: '等响应头超时（秒）', type: 'number', restart: true },
     { path: 'upstream.idle_timeout_seconds', label: '流内空闲上限（秒）', type: 'number', restart: true },
+    { path: 'upstream.nonstream_via_stream', label: '非流式改走上游流式（模型）', type: 'list', hint: '逗号分隔的上游 id（如 sn-minimax-m4）：这些模型的非流式请求改走上游 SSE 再聚合返回，避免长输出等响应头超时 504；留空 = 关闭' },
     { path: 'upstream.user_agent', label: 'User-Agent', restart: true, hint: '空 = 内置' },
     { path: 'upstream.client_version', label: '客户端版本', restart: true, hint: '空 = 内置' },
     { path: 'upstream.llm_base', label: 'LLM 基址', restart: true, hint: '空 = 官方' },

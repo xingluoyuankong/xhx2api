@@ -287,6 +287,7 @@ wire_api = "responses"
 | `default_model` | `raccoon-090dd3` | 请求未给 model 时使用（上游目录的默认 chat 模型；改名/下线后请在面板更新） |
 | `aliases` | `gpt-4o → raccoon-090dd3`、`sn-kimi-k3 → sn-kimi-k3-1-pro` 等 | 通用名映射（与 `models.redirect` 合并，冲突时 redirect 优先；热改生效）。上游下线/改名旧模型后，旧名可在这里映射到新 id 兼容写死的客户端 |
 | `upstream.*` | 见上表 | 四个基址 + 三档超时 + 客户端版本 |
+| `upstream.nonstream_via_stream` | `[]` | 模型（上游 id）名单：这些模型的非流式请求由网关改走上游 v2 流式（`stream:true`）再聚合成普通 `chat.completion` JSON 返回，客户端协议不变。解决非流式长思考输出等响应头超过 `header_timeout_seconds` 变 504 的问题（`sn-minimax-m4` 32k 输出约 400s+）；该模型非流式随之进入 v2 流式面（200109 风控冷却/预算/`v2_max_in_flight` 随之生效），按模型粒度开启。热改生效 |
 | `cooldown.plan_credit` | `12h` | 额度不足冷却（`0` = 到次日 04:00） |
 | `cooldown.soft_rate` / `soft_rate_max` | `60s` / `2h` | 限流软冷却基数与封顶 |
 | `pool.strategy` | `round_robin` | `round_robin` / `priority` / `weighted_random` / `least_inflight` |

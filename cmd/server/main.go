@@ -172,15 +172,16 @@ func main() {
 
 	// 热配置：面板保存后立即生效的那部分。
 	live := livecfg.New(livecfg.Snapshot{
-		APIKey:           cfg.APIKey,
-		SoftCooldown:     int64(cfg.softRateDur),
-		HiddenModels:     livecfg.NormalizeHiddenModels(cfg.Models.Hidden),
-		RecordClientInfo: cfg.Logging.RequestClientInfo,
-		PromptMode:       prompt.Normalize(cfg.Prompt.Mode),
-		PromptText:       promptText,
-		Aliases:          livecfg.MergeAliases(cfg.Aliases, cfg.Models.Redirect),
-		DefaultModel:     cfg.DefaultModel,
-		ImageAliases:     cfg.Images.Aliases,
+		APIKey:             cfg.APIKey,
+		SoftCooldown:       int64(cfg.softRateDur),
+		HiddenModels:       livecfg.NormalizeHiddenModels(cfg.Models.Hidden),
+		RecordClientInfo:   cfg.Logging.RequestClientInfo,
+		PromptMode:         prompt.Normalize(cfg.Prompt.Mode),
+		PromptText:         promptText,
+		Aliases:            livecfg.MergeAliases(cfg.Aliases, cfg.Models.Redirect),
+		DefaultModel:       cfg.DefaultModel,
+		ImageAliases:       cfg.Images.Aliases,
+		NonstreamViaStream: cfg.Upstream.NonstreamViaStream,
 	})
 
 	// 调度器（只依赖池与上游，先建好再交给面板）。
@@ -401,7 +402,7 @@ func applyHotConfig(c *Config, live *livecfg.Holder, p *pool.Pool, up *upstream.
 		RecordClientInfo: c.Logging.RequestClientInfo,
 		PromptMode:       prompt.Normalize(c.Prompt.Mode), PromptText: text,
 		Aliases: livecfg.MergeAliases(c.Aliases, c.Models.Redirect), DefaultModel: c.DefaultModel,
-		ImageAliases: c.Images.Aliases,
+		ImageAliases: c.Images.Aliases, NonstreamViaStream: c.Upstream.NonstreamViaStream,
 	})
 	strategy, err := pool.ParseStrategy(c.Pool.Strategy)
 	if err != nil {
