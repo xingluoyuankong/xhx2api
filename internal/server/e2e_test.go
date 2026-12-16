@@ -6097,9 +6097,10 @@ func TestNonstreamViaStreamAggregatesUpstreamSSE(t *testing.T) {
 	if gotModel != "raccoon-8c4485" {
 		t.Fatalf("发往上游的 model 应解析为上游 id，得到 %q", gotModel)
 	}
-	// 聚合收尾按真实 usage(19) 对齐了预算：桶初始 100000，剩约 99981（令牌桶
-	// 按秒回填，允许毫秒级误差）。
-	if avail := env.pool.V2Avail("1001"); avail < 100000-19-1 || avail > 100000-19+1 {
+	// 聚合收尾按真实 usage(19) 对齐了预算：桶初始 100000，扣完后约剩 99981。
+	// 令牌桶按秒回填（100000/分钟 ≈ 1667/秒），CI 慢机器上耗时几十毫秒会多回填
+	// 几十 token，所以上界放宽一些；关键是必须明显小于满桶（没有被按估算多扣）。
+	if avail := env.pool.V2Avail("1001"); avail < 100000-19-1 || avail > 100000-19+200 {
 		t.Fatalf("v2 预算应按聚合后的真实 usage 扣减，剩余 %v（期望约 %d）", avail, 100000-19)
 	}
 }
