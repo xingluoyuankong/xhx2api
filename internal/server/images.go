@@ -922,7 +922,7 @@ func (h *Handler) serveImage(w http.ResponseWriter, r *http.Request, started tim
 		if tr != nil {
 			tr.attempts = attempt + 1
 		}
-		lease, perr := h.pickForRequest(r.Context(), "", excluded)
+		lease, perr := h.pickForRequest(r.Context(), "", excluded, imageRequestCredits)
 		if perr != nil {
 			if lastErr == nil {
 				lastErr = perr

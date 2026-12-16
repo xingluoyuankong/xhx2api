@@ -470,7 +470,10 @@ func (p *Pool) pickLocked(exclude map[string]bool, minCredits int64, requireUnde
 			continue
 		}
 		st := p.states[uid]
-		if minCredits > 0 && st.Credits > 0 && st.Credits < minCredits {
+		// 已知余额（刷新过余额，或余额为正）低于本次预估消耗的号先跳过：
+		// 大请求不再落到只剩几十分的号上撞 1000007。从没刷过余额的号
+		// （Credits=0 且无 CreditAt）视为未知，不因过滤被排除。
+		if minCredits > 0 && (st.Credits > 0 || st.CreditAt != "") && st.Credits < minCredits {
 			continue
 		}
 		inflight[uid] = st.InFlight
@@ -719,11 +722,36 @@ const (
 	riskLockMax  = 8 * time.Hour
 )
 
+// 残值额度的处置（2026-12-16 实测余额 15~99 分的账号发「收到」仍 HTTP 200）：
+// 余额高于最低单次扣费（2 分）时，plan_limit 只说明本次请求的预估消耗超出
+// 余额，不是账号没额度；短冷却让本次换号并等一轮余额刷新，账号仍可承接
+// 选号阶段判定为「付得起」的小额请求。低于该阈值才按 12h 额度冷却处理。
+const (
+	residualCreditFloor = 2
+	planResidualCool    = 5 * time.Minute
+)
+
 func (p *Pool) applyPenaltyLocked(st *State, kind ErrKind, now time.Time) {
 	switch ErrKind(kind) {
 	case "plan_limit":
+		// 1000007 的真实含义是「本次请求预估消耗 > 余额」，不等于余额耗尽：
+		// 实测余额只剩 15~99 分的账号发小额请求依然 200。余额还有残值时只做
+		// 短冷却让本次换号（选号阶段会用 minCredits 过滤大请求），
+		// 余额低于最低扣费（2 分）或未知时才按旧的 12h 额度冷却。
+		if st.Credits > residualCreditFloor {
+			st.PlanBaseline = 0
+			st.CooldownUntil = cooldownUntil(now, planResidualCool)
+			st.CooldownKind = "plan_low"
+			st.CooldownNote = fmt.Sprintf("余额仅剩 %d，仅够小额请求（短冷却）", st.Credits)
+			return
+		}
 		// 记下冷却时的余额基线：自动解冻只认「余额比它高」，不认「余额 > 0」。
+		// 基线至少记 1：余额恰好 0 时基线 0 会让「先记基线、下次才解冻」的
+		// 判定永远卡在第一次刷新上（刷新到 300 被当成基线写死）。
 		st.PlanBaseline = st.Credits
+		if st.PlanBaseline <= 0 {
+			st.PlanBaseline = 1
+		}
 		cool := p.cfg.PlanCool
 		if cool <= 0 {
 			st.CooldownUntil = NextPlanReset(now).Unix()

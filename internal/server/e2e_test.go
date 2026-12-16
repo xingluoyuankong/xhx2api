@@ -4706,6 +4706,112 @@ func TestSmallMaxTokensResponseMatchesRequest(t *testing.T) {
 	}
 }
 
+// TestChatRoutesAroundLowCreditAccounts 守「残值号不被大请求打死」：
+// 余额只剩 10 分的号遇到预估消耗远超余额的请求时跳过，让余额富足的号承接；
+// 小额请求（预估 3 分）仍然会轮转到它，积分耗尽前继续发挥。
+func TestChatRoutesAroundLowCreditAccounts(t *testing.T) {
+	var mu sync.Mutex
+	var seen []string
+	env := setupEnv(t, func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seen = append(seen, r.Header.Get("Authorization"))
+		mu.Unlock()
+		sseChat("raccoon-8c4485", "ok")(w, r)
+	}, "1001", "1002")
+	env.pool.NoteCredits("1001", 10)
+	env.pool.Update("1001", func(st *pool.State) { st.CreditAt = "2026-12-16T14:30:00+08:00" })
+	env.pool.NoteCredits("1002", 5000)
+	env.pool.Update("1002", func(st *pool.State) { st.CreditAt = "2026-12-16T14:30:00+08:00" })
+
+	takeSeen := func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		out := seen
+		seen = nil
+		return out
+	}
+	send := func(content string) {
+		resp := env.post(t, "/v1/chat/completions", map[string]any{
+			"model": "raccoon-8c4485", "max_completion_tokens": 16,
+			"messages": []any{map[string]any{"role": "user", "content": content}},
+		})
+		if resp.StatusCode != 200 {
+			raw, _ := io.ReadAll(resp.Body)
+			t.Fatalf("HTTP %d: %s", resp.StatusCode, raw)
+		}
+		_ = readJSON(t, resp)
+	}
+
+	// 大请求（6 万中文字 ≈ 30 分 + 余量）：10 分的号付不起，必须直接落到 1002。
+	send(strings.Repeat("测", 60000))
+	for _, auth := range takeSeen() {
+		if auth != "Bearer tok-1002" {
+			t.Fatalf("大请求不该落到余额 10 分的号上: %s", auth)
+		}
+	}
+
+	// 小额请求：预估 3 分 <= 10 分，轮转应当同时用到 1001 与 1002。
+	used := map[string]bool{}
+	for i := 0; i < 4; i++ {
+		send("hi")
+		for _, auth := range takeSeen() {
+			used[auth] = true
+		}
+	}
+	if !used["Bearer tok-1001"] || !used["Bearer tok-1002"] {
+		t.Fatalf("小额请求应继续用残值号 1001 与 1002，实际: %v", used)
+	}
+}
+
+// TestResidualPlanLimitUsesShortCooldown 守「残值号遇 1000007 不再锁 12h」：
+// 余额 95 分的号触发 plan_limit 只进 5 分钟短冷却（plan_low），本次请求换到
+// 余额富足的号成功返回。
+func TestResidualPlanLimitUsesShortCooldown(t *testing.T) {
+	var mu sync.Mutex
+	var first = true
+	env := setupEnv(t, func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		isFirst := first
+		first = false
+		mu.Unlock()
+		if isFirst {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"code":1000007,"message":"积分余额不足，请充值后重试","param":null,"type":"invalid_request_error"}}`))
+			return
+		}
+		sseChat("raccoon-8c4485", "ok")(w, r)
+	}, "1001", "1002")
+	env.pool.NoteCredits("1001", 95)
+	env.pool.Update("1001", func(st *pool.State) { st.CreditAt = "2026-12-16T14:30:00+08:00" })
+	env.pool.NoteCredits("1002", 5000)
+	env.pool.Update("1002", func(st *pool.State) { st.CreditAt = "2026-12-16T14:30:00+08:00" })
+
+	resp := env.post(t, "/v1/chat/completions", map[string]any{
+		"model": "raccoon-8c4485", "max_completion_tokens": 16,
+		"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+	})
+	if resp.StatusCode != 200 {
+		raw, _ := io.ReadAll(resp.Body)
+		t.Fatalf("换号后应成功，HTTP %d: %s", resp.StatusCode, raw)
+	}
+	_ = readJSON(t, resp)
+	st, _ := env.pool.Get("1001")
+	if st.CooldownKind != "plan_low" {
+		t.Fatalf("残值号 plan_limit 应进 plan_low 短冷却，得到 %q（note=%q）", st.CooldownKind, st.CooldownNote)
+	}
+	rest := st.CooldownUntil - time.Now().Unix()
+	if rest <= 0 || rest > 310 {
+		t.Fatalf("短冷却应约 5 分钟，实际剩 %ds", rest)
+	}
+	if st.PlanBaseline != 0 {
+		t.Fatalf("短冷却不该记 12h 冷却的余额基线: %+v", st)
+	}
+	if st.Credits != 95 {
+		t.Fatalf("余额快照应保持 95: %d", st.Credits)
+	}
+}
+
 // TestMaxCompletionTokensTakesEffectAcrossEntrypoints 守「max_completion_tokens
 // 也生效」：OpenAI 新客户端用 max_completion_tokens 而不是 max_tokens。
 //   - chat 入口：原样透传（上游实测两种字段等价、同时出现时 mct 优先）；

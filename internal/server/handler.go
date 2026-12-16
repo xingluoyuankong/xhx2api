@@ -952,6 +952,12 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	body = upstream.PrepareBody(body)
+	// 选号时按预估消耗跳过付不起的残值号：把大请求导给余额富足的号，
+	// 残值留给小额请求（余额耗尽前继续发挥）。免费模型 / 目录外模型保守处理。
+	needCredits := int64(0)
+	if mi, ok := h.cfg.Upstream.ResolveModel(model); ok {
+		needCredits = estimateRequestCredits(body, mi.Credits)
+	}
 	// max_tokens 严格透传客户端值后，很小的额度会让思考型模型一帧不吐
 	// （空流）。空流要按「预算不足」处理，不能当账号/上游故障去换号、罚号
 	// （2026-12-16 实测：mt=16 的请求把 3 个无辜账号各打了一次 server 失败，
@@ -998,7 +1004,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		if tr != nil {
 			tr.attempts = attempt + 1 + bodyFixes
 		}
-		lease, perr := h.pickForRequest(r.Context(), sessionKey, excluded)
+		lease, perr := h.pickForRequest(r.Context(), sessionKey, excluded, needCredits)
 		if perr != nil {
 			// 已经有过上游错误时不要用「没有可用账号」盖掉它：单账号部署下，
 			// 第一次 5xx 会把唯一的号排除，第二次 Pick 必然 no_account，
@@ -1225,20 +1231,45 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	writeOpenAIError(w, status, code, msg)
 }
 
-// pickForRequest 选号：优先复用会话已绑定的账号（若仍可用）。
+// pickForRequest 选号：优先复用会话已绑定的账号（若仍可用且余额够付）。
+//
+// minCredits > 0 时先跳过已知余额低于预估消耗的号（残值号只接小额请求）；
+// 若过滤后没有任何可用号，退回不限余额的老行为让池里仅剩的号也去试，
+// 不因过滤直接把请求拒掉。
 //
 // 全部账号在途满时会最多等 QueueWait（默认 2s）——上游单号并发超过 10-12
 // 就回 429，等一个正在返回的请求比撞限流划算。
-func (h *Handler) pickForRequest(ctx context.Context, sessionKey string, excluded map[string]bool) (*pool.Lease, error) {
+func (h *Handler) pickForRequest(ctx context.Context, sessionKey string, excluded map[string]bool, minCredits int64) (*pool.Lease, error) {
 	if h.cfg.Session != nil && sessionKey != "" {
 		if uid, ok := h.cfg.Session.Lookup(sessionKey); ok && !excluded[uid] {
-			if lease, err := h.cfg.Pool.PickUID(uid); err == nil {
-				return lease, nil
+			if affordable(h.cfg.Pool, uid, minCredits) {
+				if lease, err := h.cfg.Pool.PickUID(uid); err == nil {
+					return lease, nil
+				}
+				h.cfg.Session.Forget(sessionKey)
 			}
-			h.cfg.Session.Forget(sessionKey)
 		}
 	}
-	return h.cfg.Pool.PickWait(ctx, excluded, 0, h.cfg.QueueWait)
+	lease, err := h.cfg.Pool.PickWait(ctx, excluded, minCredits, h.cfg.QueueWait)
+	if err != nil && minCredits > 0 && errors.Is(err, pool.ErrNoAccount) {
+		return h.cfg.Pool.PickWait(ctx, excluded, 0, h.cfg.QueueWait)
+	}
+	return lease, err
+}
+
+// affordable 报告账号余额是否够覆盖本次预估消耗（余额未知视为够）。
+func affordable(p *pool.Pool, uid string, minCredits int64) bool {
+	if minCredits <= 0 || p == nil {
+		return true
+	}
+	st, ok := p.Get(uid)
+	if !ok {
+		return false
+	}
+	if st.Credits <= 0 && st.CreditAt == "" {
+		return true
+	}
+	return st.Credits >= minCredits
 }
 
 // serveStream 把上游流写给客户端。

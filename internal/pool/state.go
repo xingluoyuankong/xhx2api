@@ -124,10 +124,18 @@ func (p *Pool) Restore(path string) (int, error) {
 				st.CheckedInAt = snapAuth.CheckedIn
 			}
 		}
+		// 旧版对残值余额也锁 12h plan_limit：现在残值号改由短冷却 + 选号过滤
+		// 处理，重启时把「仍有可用残值」的旧额度冷却直接放出来（2026-12-16）。
+		if st.CooldownKind == "plan_limit" && st.CooldownUntil > now && st.Credits > residualCreditFloor {
+			st.CooldownUntil, st.CooldownKind, st.CooldownNote, st.PlanBaseline = 0, "", "", 0
+		}
 		// 老状态没有 PlanBaseline：把已知余额当作基线落盘，避免升级后第一次
 		// 余额刷新把「余额 > 0」的冷却号全部误放出来（同上）。必须放在积分覆盖之后。
-		if st.CooldownKind == "plan_limit" && st.CooldownUntil > now && st.PlanBaseline <= 0 && st.Credits > 0 {
+		if st.CooldownKind == "plan_limit" && st.CooldownUntil > now && st.PlanBaseline <= 0 {
 			st.PlanBaseline = st.Credits
+			if st.PlanBaseline <= 0 {
+				st.PlanBaseline = 1
+			}
 		}
 		restored++
 	}

@@ -245,7 +245,7 @@ func TestDeviceStateCachedBetweenRuns(t *testing.T) {
 // 冷却 12h；且自动解冻不得动人工暂停。
 func TestRefreshBalancesRevivesPlanLimitOnlyAfterCreditIncrease(t *testing.T) {
 	var balance atomic.Int64
-	balance.Store(95)
+	balance.Store(2)
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/web/points/v1/balance", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]any{"code": 0, "data": map[string]any{
@@ -263,7 +263,9 @@ func TestRefreshBalancesRevivesPlanLimitOnlyAfterCreditIncrease(t *testing.T) {
 	s, p := schedulerFor(t, up, "7001", "7002")
 	kind := "plan_limit"
 	for _, uid := range []string{"7001", "7002"} {
-		p.NoteCredits(uid, 95)
+		// 余额见底（<=2 分）才进入 12h plan_limit 冷却；残值号走短冷却不依赖基线解冻。
+		p.NoteCredits(uid, 2)
+		p.Update(uid, func(st *pool.State) { st.CreditAt = "2026-12-16T14:30:00+08:00" })
 		lease, err := p.PickUID(uid)
 		if err != nil {
 			t.Fatalf("PickUID(%s): %v", uid, err)
@@ -276,16 +278,16 @@ func TestRefreshBalancesRevivesPlanLimitOnlyAfterCreditIncrease(t *testing.T) {
 	// 1) 余额仍为 95（等于基线）：不能解冻。
 	s.RefreshBalances(context.Background())
 	st, _ := p.Get("7001")
-	if st.CooldownKind != "plan_limit" || st.PlanBaseline != 95 {
+	if st.CooldownKind != "plan_limit" || st.PlanBaseline != 2 {
 		t.Fatalf("余额未增长不应解冻，且基线应保留: %+v", st)
 	}
 
-	// 2) 每日 300 到账 → 395 > 95：解冻 7001，但不动 7002。
-	balance.Store(395)
+	// 2) 每日 300 到账 → 302 > 2：解冻 7001，但不动 7002。
+	balance.Store(302)
 	s.RefreshBalances(context.Background())
 	st1, _ := p.Get("7001")
 	if st1.CooldownKind != "" || st1.CooldownUntil != 0 || st1.PlanBaseline != 0 {
-		t.Fatalf("余额增至 395 应解除额度冷却: %+v", st1)
+		t.Fatalf("余额增至 302 应解除额度冷却: %+v", st1)
 	}
 	st2, _ := p.Get("7002")
 	if st2.CooldownKind != "plan_limit" || !st2.Paused {

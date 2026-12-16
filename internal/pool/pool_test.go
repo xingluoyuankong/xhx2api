@@ -91,12 +91,14 @@ func TestPlanLimitCooldownThenRevive(t *testing.T) {
 	}
 }
 
-// TestPlanLimitBaselineAndRevivePlanLimit 守「额度冷却记录余额基线、自动解冻只清
-// 额度冷却自身」：plan_limit 的号余额往往仍为正数，只有余额相对基线增加后才能
-// 自动解冻；且自动解冻不能顺手把人工暂停/禁用改掉。
-func TestPlanLimitBaselineAndRevivePlanLimit(t *testing.T) {
+// TestPlanLimitResidualBalanceShortsCooldown 守「积分还没用完不锁 12h」：
+// plan_limit（1000007）是「本次请求预估消耗 > 余额」，不是账号没额度。
+// 余额仍有残值（> 最低单次扣费 2 分）时只做短冷却（plan_low），让本次换号、
+// 等余额刷新；账号短冷却到期后仍可承接选号判定付得起的小额请求。
+func TestPlanLimitResidualBalanceShortsCooldown(t *testing.T) {
 	p := newTestPool(t, "a")
-	p.NoteCredits("a", 95)
+	p.NoteCredits("a", 15)
+	p.Update("a", func(st *State) { st.CreditAt = "2026-12-16T14:30:00+08:00" })
 	lease, err := p.PickUID("a")
 	if err != nil {
 		t.Fatal(err)
@@ -105,8 +107,39 @@ func TestPlanLimitBaselineAndRevivePlanLimit(t *testing.T) {
 	lease.Release(&kind, "额度不足", time.Second)
 
 	st, _ := p.Get("a")
-	if st.CooldownKind != "plan_limit" || st.PlanBaseline != 95 {
-		t.Fatalf("额度冷却应记录余额基线 95: %+v", st)
+	if st.CooldownKind != "plan_low" {
+		t.Fatalf("残值号应进 plan_low 短冷却，得到 %q（note=%q）", st.CooldownKind, st.CooldownNote)
+	}
+	if st.PlanBaseline != 0 {
+		t.Fatalf("短冷却不该记额度冷却基线: %+v", st)
+	}
+	rest := st.CooldownUntil - time.Now().Unix()
+	if rest <= 0 || rest > int64(planResidualCool.Seconds())+5 {
+		t.Fatalf("短冷却时长应约 %s，实际剩 %ds", planResidualCool, rest)
+	}
+	// 短冷却到期后账号重新可选（不像 12h 冷却那样整半天退出）。
+	p.Update("a", func(st *State) { st.CooldownUntil = 0 })
+	if _, err := p.PickUID("a"); err != nil {
+		t.Fatalf("短冷却结束后应可选: %v", err)
+	}
+}
+
+// TestPlanLimitLowBalanceLongCooldownAndRevive 守「余额 <= 最低扣费才按 12h 冷却，
+// 自动解冻只清额度冷却自身、不动人工暂停」。
+func TestPlanLimitLowBalanceLongCooldownAndRevive(t *testing.T) {
+	p := newTestPool(t, "a")
+	p.NoteCredits("a", 2)
+	p.Update("a", func(st *State) { st.CreditAt = "2026-12-16T14:30:00+08:00" })
+	lease, err := p.PickUID("a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	kind := "plan_limit"
+	lease.Release(&kind, "额度不足", time.Second)
+
+	st, _ := p.Get("a")
+	if st.CooldownKind != "plan_limit" || st.PlanBaseline != 2 {
+		t.Fatalf("余额见底应走 12h plan_limit 并记录基线 2: %+v", st)
 	}
 	p.SetPaused("a", true)
 	if !p.RevivePlanLimit("a") {
@@ -126,10 +159,16 @@ func TestPlanLimitBaselineAndRevivePlanLimit(t *testing.T) {
 	if _, err := p.PickUID("a"); err != nil {
 		t.Fatalf("取消暂停后应可选: %v", err)
 	}
-	// 人工 Revive 仍保持全量清理语义（含基线）。
-	p.NoteCredits("a", 80)
+
+	// 余额恰好 0：基线不能记 0（否则首次刷新到 300 会被当成基线写死）。
+	p.NoteCredits("a", 0)
 	lease, _ = p.PickUID("a")
 	lease.Release(&kind, "额度不足", time.Second)
+	st, _ = p.Get("a")
+	if st.CooldownKind != "plan_limit" || st.PlanBaseline != 1 {
+		t.Fatalf("零余额冷却的基线应兜底为 1: %+v", st)
+	}
+	// 人工 Revive 仍保持全量清理语义（含基线）。
 	p.Revive("a")
 	st, _ = p.Get("a")
 	if st.PlanBaseline != 0 || st.CooldownKind != "" {
@@ -137,14 +176,59 @@ func TestPlanLimitBaselineAndRevivePlanLimit(t *testing.T) {
 	}
 }
 
-// TestRestoreLegacyPlanLimitRecordsBaseline 守老 state.json（没有 plan_baseline）
-// 升级后不会在首次余额刷新就被「余额 > 0」误放出来。
-func TestRestoreLegacyPlanLimitRecordsBaseline(t *testing.T) {
+// TestPickSkipsAccountsWithInsufficientCredits 守选号余额过滤：
+// 已知余额低于 minCredits 的号（含余额 0 但刷新过的号）跳过；余额未知
+// （从没刷过余额）不因过滤被排除；没有符合条件的号时返回 ErrNoAccount。
+func TestPickSkipsAccountsWithInsufficientCredits(t *testing.T) {
+	p := newTestPool(t, "low", "high", "zero", "unknown")
+	p.NoteCredits("low", 10)
+	p.Update("low", func(st *State) { st.CreditAt = "2026-12-16T14:30:00+08:00" })
+	p.NoteCredits("high", 500)
+	p.Update("high", func(st *State) { st.CreditAt = "2026-12-16T14:30:00+08:00" })
+	p.Update("zero", func(st *State) { st.CreditAt = "2026-12-16T14:30:00+08:00" })
+
+	// 需要 100 分：只有 high（500）够；low(10) 与 known-zero 被跳过；
+	// unknown（Credits=0 且无 CreditAt）视为未知，也保留在候选。
+	lease, err := p.Pick(nil, 100)
+	if err != nil {
+		t.Fatalf("应选到 high/unknown: %v", err)
+	}
+	got := map[string]bool{}
+	if lease.UID != "high" && lease.UID != "unknown" {
+		t.Fatalf("选到付不起的号: %s", lease.UID)
+	}
+	got[lease.UID] = true
+	lease.ReleaseSuccess(0)
+	for i := 0; i < 3; i++ {
+		lease, err := p.Pick(nil, 100)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if lease.UID == "low" || lease.UID == "zero" {
+			t.Fatalf("余额不足的号不该被选中: %s", lease.UID)
+		}
+		lease.ReleaseSuccess(0)
+	}
+
+	// 把 high 与 unknown 都排除后，过滤条件下无可用号 → ErrNoAccount（调用方会退回不限余额）。
+	if _, err := p.Pick(map[string]bool{"high": true, "unknown": true}, 100); err != ErrNoAccount {
+		t.Fatalf("无付得起的号应返回 ErrNoAccount, got %v", err)
+	}
+	// 小额请求（需要 3 分）：low(10) 可用。
+	if _, err := p.Pick(map[string]bool{"high": true, "unknown": true, "zero": true}, 3); err != nil {
+		t.Fatalf("low 余额 10 应付得起 3 分: %v", err)
+	}
+}
+
+// TestRestoreReleasesResidualPlanLimit 守重启时释放旧版「残值也锁 12h」的额度冷却：
+// 旧代码对余额 95 分的号也锁 12h；新版残值号走 plan_low 短冷却 + 选号过滤，
+// 重启恢复时应把这类残值冷却直接放出来（余额耗尽前继续承接小额请求）。
+func TestRestoreReleasesResidualPlanLimit(t *testing.T) {
 	dir := t.TempDir()
 	path := dir + "/state.json"
 	until := time.Now().Add(12 * time.Hour).Unix()
 	raw := `{"saved_at":"2026-12-15T22:00:00+08:00","pool":[{"uid":"a","cooldown_until":` +
-		itoa(until) + `,"cooldown_kind":"plan_limit","cooldown_note":"额度不足","credits":95,"total":5,"fail":5}]}`
+		itoa(until) + `,"cooldown_kind":"plan_limit","cooldown_note":"额度不足","credits":95,"credit_at":"2026-12-16T14:30:00+08:00","total":5,"fail":5}]}`
 	if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -154,8 +238,33 @@ func TestRestoreLegacyPlanLimitRecordsBaseline(t *testing.T) {
 		t.Fatal(err)
 	}
 	st, ok := p.Get("a")
-	if !ok || st.CooldownKind != "plan_limit" || st.PlanBaseline != 95 {
-		t.Fatalf("老状态应把已知余额 95 记为基线: %+v", st)
+	if !ok || st.CooldownKind != "" || st.CooldownUntil != 0 || st.PlanBaseline != 0 {
+		t.Fatalf("残值 95 的旧 plan_limit 冷却应被释放: %+v", st)
+	}
+	if st.Credits != 95 {
+		t.Fatalf("余额应保留 95: %d", st.Credits)
+	}
+}
+
+// TestRestoreLegacyPlanLimitRecordsBaseline 守余额见底的旧 plan_limit（credits=1）
+// 仍保留冷却，且老状态没有 plan_baseline 时把已知余额记为基线。
+func TestRestoreLegacyPlanLimitRecordsBaseline(t *testing.T) {
+	dir := t.TempDir()
+	path := dir + "/state.json"
+	until := time.Now().Add(12 * time.Hour).Unix()
+	raw := `{"saved_at":"2026-12-15T22:00:00+08:00","pool":[{"uid":"a","cooldown_until":` +
+		itoa(until) + `,"cooldown_kind":"plan_limit","cooldown_note":"额度不足","credits":1,"total":5,"fail":5}]}`
+	if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p := New(Config{StateFile: path})
+	p.SyncToDir([]*auth.Auth{{Data: auth.Data{UID: "a", AccessToken: "tok"}}})
+	if _, err := p.Restore(path); err != nil {
+		t.Fatal(err)
+	}
+	st, ok := p.Get("a")
+	if !ok || st.CooldownKind != "plan_limit" || st.PlanBaseline != 1 {
+		t.Fatalf("余额见底的老状态应保留冷却并记基线 1: %+v", st)
 	}
 }
 
@@ -320,7 +429,9 @@ func TestStatePersistRoundTrip(t *testing.T) {
 	lease, _ := p.Pick(nil, 0)
 	kind := "plan_limit"
 	lease.Release(&kind, "欠费", time.Second)
-	p.NoteCredits("a", 42)
+	// 余额见底（2 分）才保留 12h plan_limit 冷却；残值 >2 分的旧冷却在 Restore
+	// 时会被释放（见 TestRestoreReleasesResidualPlanLimit）。
+	p.NoteCredits("a", 2)
 	if err := p.Flush(); err != nil {
 		t.Fatal(err)
 	}
@@ -335,7 +446,7 @@ func TestStatePersistRoundTrip(t *testing.T) {
 		t.Fatalf("恢复数量 = %d", restored)
 	}
 	st, ok := p2.Get("a")
-	if !ok || st.CooldownKind != "plan_limit" || st.Credits != 42 {
+	if !ok || st.CooldownKind != "plan_limit" || st.Credits != 2 {
 		t.Fatalf("状态没恢复: %+v", st)
 	}
 	if st.InFlight != 0 {
