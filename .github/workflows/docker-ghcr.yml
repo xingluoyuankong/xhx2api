@@ -12,8 +12,10 @@ permissions:
   contents: read
   packages: write
 
+# 同一提交的「push main 构建」与「release 打的 tag 触发构建」共用一组：后者会取消前者，
+# 保证 push 出来的 dev-<sha> 镜像不会在 tag 构建（带正式 VERSION）之后把它覆盖掉。
 concurrency:
-  group: docker-${{ github.ref }}
+  group: docker-${{ github.sha }}
   cancel-in-progress: true
 
 jobs:
@@ -62,7 +64,8 @@ jobs:
             type=ref,event=branch
             type=ref,event=tag
             type=sha,prefix=sha-
-            type=raw,value=latest,enable={{is_default_branch}}
+            type=raw,value=latest,enable=${{ github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main' }}
+            type=raw,value=main,enable=${{ github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main' }}
 
       - uses: docker/build-push-action@v6
         with:
