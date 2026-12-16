@@ -20,16 +20,42 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
+      # 取完整历史 + tag：普通 push 也要解析出与 release.yml 一致的正式版本号（面板侧栏/顶栏展示）。
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Resolve version
         id: ver
         run: |
+          set -euo pipefail
           if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
             echo "version=${GITHUB_REF#refs/tags/}" >> "$GITHUB_OUTPUT"
           else
-            echo "version=dev-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+            # 非 tag 构建也要带上正式版本号（否则线上面板只显示 dev-<sha>，看不出发的哪个版本）：
+            #  - release 工作流随后推的 bump 提交带 [skip release]，此时 version.go 已是新版本，直接取；
+            #  - 普通 main 提交取当前可达最新 v* tag 的 patch+1 —— 同一 push 上 release.yml 会打这个 tag；
+            #  - 取不到（无 tag / 非 push 触发）回落 dev-<sha>。
+            VERSION=""
+            MSG="$(git log -1 --pretty=%B)"
+            if [[ "$MSG" == *"[skip release]"* ]]; then
+              VERSION="$(sed -n 's/^var Version = "\(.*\)"/\1/p' internal/version/version.go | head -n1 || true)"
+            fi
+            if [[ -z "$VERSION" || "$VERSION" != v* ]]; then
+              LAST=$(git tag --list 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -n1 || true)
+              if [[ -n "$LAST" ]]; then
+                base="${LAST#v}"
+                IFS='.' read -r major minor patch <<< "$base"
+                patch="${patch%%[-+]*}" # 剥掉 -rc.1 之类后缀，否则 $(( )) 报错
+                VERSION="v${major}.${minor}.$((patch + 1))"
+              fi
+            fi
+            if [[ -z "$VERSION" || "$VERSION" == "v" ]]; then
+              VERSION="dev-${GITHUB_SHA::7}"
+            fi
+            echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           fi
+          echo "resolved: $(tail -n1 "$GITHUB_OUTPUT" | sed 's/^version=//')"
 
       - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3

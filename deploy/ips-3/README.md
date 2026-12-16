@@ -99,7 +99,7 @@ sed -i 's/^XHX2API_IMAGE_TAG=.*/XHX2API_IMAGE_TAG=sha-02d21d1/' .env
 docker compose pull && docker compose up -d
 ```
 
-版本号会体现在面板顶部（镜像构建时注入 `VERSION`，非 tag 构建为 `dev-<sha>`）。
+版本号会体现在面板顶部与侧栏（镜像构建时注入 `VERSION`：普通 main 构建按「最新 tag 的 patch+1」解析，与 release 的正式版本号一致，如 `v0.1.95`；只有解析不到 tag 时才回落 `dev-<sha>`）。
 
 ## 证书
 
