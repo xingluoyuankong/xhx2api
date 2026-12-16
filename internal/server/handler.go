@@ -994,8 +994,13 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	escalated := false
 	// clamped 表示已经为「max_tokens 超上限」收过一次，避免同一份 body 反复撞。
 	clamped := false
-	// topPFixed 表示已经按上游 400 文案修过一次 top_p，同样只修一次。
-	topPFixed := false
+	// bodyFixes 记录不消耗换号预算的出站体修正次数。这类修正（额度收进区间、
+	// 采样参数按报错改成允许值/删字段）是确定性的、与账号无关：一次请求可能
+	// 依次撞上多个约束（Kimi 同时管 top_p / presence_penalty / frequency_penalty），
+	// 让它们挤占 MaxRotate 的换号次数会平白少一次容错。上限只是防死循环的保险：
+	// 修正函数在「已合规/字段不存在」时都返回 changed=false，天然收敛。
+	const maxBodyFixRetries = 6
+	bodyFixes := 0
 	// truncated 表示已经为「上游截断」换过一次号。
 	//
 	// 截断本身不额外花钱（那次生成上游已经跑过、照价扣了），但**重试**是一次
@@ -1007,7 +1012,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	taskTried := map[string]bool{}
 	for attempt := 0; attempt < h.cfg.MaxRotate; attempt++ {
 		if tr != nil {
-			tr.attempts = attempt + 1
+			tr.attempts = attempt + 1 + bodyFixes
 		}
 		lease, perr := h.pickForRequest(r.Context(), sessionKey, excluded)
 		if perr != nil {
@@ -1068,11 +1073,13 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// 输出额度超出上游区间：报错里给了 [lo, hi]，收进区间再重试。
 			// 只收不发明额度，同号重试、不吃惩罚——这是客户端填大了或填了
 			// 负数（当「不限」用），不是账号有问题。
-			if kind == "client" && !clamped {
+			if kind == "client" && !clamped && bodyFixes < maxBodyFixRetries {
 				if lo, hi := maxTokensRangeFromError(msg); hi > 0 {
 					if fixed, changed := clampMaxTokens(body, lo, hi); changed {
 						clamped = true
 						body = fixed
+						bodyFixes++
+						attempt--
 						lease.ReleaseSuccess(latency)
 						if tr != nil {
 							tr.rotations++
@@ -1082,17 +1089,20 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 					}
 				}
 			}
-			// top_p 被上游拒绝（思考型模型只允许固定档位或不支持该参数）：
-			// 文案里写明了约束，按报错修一次 body 同号重试，不罚号。
-			if kind == "client" && !topPFixed {
-				if fixed, changed := fixTopPFromError(body, msg); changed {
-					topPFixed = true
+			// 采样参数被上游按模型约束拒绝（top_p / presence_penalty /
+			// frequency_penalty）：文案写明了允许值或「不支持」，按报错修 body
+			// 重试，不罚号。Kimi 会连续报多个参数，所以允许多次，靠 changed=false
+			// 收敛；不消耗换号预算（attempt--），否则修完参数就没机会换号了。
+			if kind == "client" && bodyFixes < maxBodyFixRetries {
+				if fixed, changed := fixSamplingParamFromError(body, msg); changed {
 					body = fixed
+					bodyFixes++
+					attempt--
 					lease.ReleaseSuccess(latency)
 					if tr != nil {
 						tr.rotations++
 					}
-					log.Printf("INFO: [chat] uid=%s model=%s top_p 不被上游接受，修正后重试", a.UID, model)
+					log.Printf("INFO: [chat] uid=%s model=%s 采样参数不被上游接受，按报错修正后重试", a.UID, model)
 					continue
 				}
 			}

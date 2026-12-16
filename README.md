@@ -811,6 +811,12 @@ go run ./cmd/livecheck -base ... -key ... -all-models
   `invalid temperature: only 1 is allowed for this model`（2026-11-02 线上，这一条
   占了当天失败的 57%）。温度对思考型模型本来不生效，网关统一摘掉字段、让上游用
   自己的默认值；代价是 `raccoon-*` 这类支持温度的模型也退回默认温度。
+- **采样参数被模型约束拒绝时自动修正重试**：`sn-kimi-k3-1-pro` 要求 `top_p=0.95`、
+  `presence_penalty=0`、`frequency_penalty=0`，客户端带默认值会逐个吃 400
+  （`top_p must be 0.95 …` / `presence_penalty is fixed to 0 …, got 0.3` /
+  `` `frequency_penalty` only 0 is allowed … `` 等）。网关按 400 文案把对应字段改成
+  允许值（或对 `is not supported` 删字段）后重试，不换号不罚号；只处理这三个白名单
+  参数，修正重试不占用换号次数上限。
 - **`max_tokens` 非法值两端都修**：客户端常拿 `-1` 表示「不限」，上游直接 400
   （文案有英文 `Range of max_tokens should be [1, 131072]`、中文
   `max_tokens参数非法：限制数值范围[1,131072]`、以及不带区间的

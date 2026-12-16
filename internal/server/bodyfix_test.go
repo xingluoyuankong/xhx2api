@@ -349,27 +349,45 @@ func TestPrepareChatBodyPreservesLargeInteger(t *testing.T) {
 	}
 }
 
-// TestFixTopPFromError 覆盖 2026-12-15 线上 sn-kimi-k3-1-pro 的两种 top_p 400 文案。
-func TestFixTopPFromError(t *testing.T) {
+// TestFixSamplingParamFromError 覆盖 2026-12-15/16 线上 sn-kimi-k3-1-pro 的
+// top_p / presence_penalty / frequency_penalty 400 文案（含外层 JSON 包装）。
+func TestFixSamplingParamFromError(t *testing.T) {
 	notSupported := `upstream client (http 400): {"error":{"code":"400","message":"Parameter 'top_p'=1.0 is not supported for kimi-k3 model.","param":null,"type":"invalid_request_error"}}`
 	onlyAllowed := "upstream client (http 400): {\"error\":{\"code\":\"400\",\"message\":\"`top_p` only 0.95 is allowed for this model Request id: 02179733478739745323167f444566161ccbd236f48bec5c37018\"}}"
+	topPMustBe := `upstream client (http 400): {"error":{"code":"400","message":"top_p must be 0.95 for this Kimi model   (type: invalid_request_error) (request_id: chatcmpl-4c01bab1b4c54c30b4dde5331d7213e9)","param":null,"type":"invalid_request_error"}}`
+	topPMustBeTrace := `upstream client (http 400): {"error":{"message":"msg: top_p must be 0.95 for kimi-k3.1-pro trace_id: ed2f2c91cf77edad5dd5d3d54846a490 (type: invalid_request_error)"}}`
+	presenceFixed := `upstream client (http 400): {"error":{"code":"400","message":"presence_penalty is fixed to 0 for this model, got 0.3  x-request-id: 20261216131024-ee961744-b419-412c-8639-53f68638c78a (type: invalid_request_error)"}}`
+	presenceMustBe := `upstream client (http 400): {"error":{"code":"400","message":"presence_penalty must be 0 for Kimi-K3.1-Pro (type: invalid_request_error) (request_id: chatcmpl-5aa9a902bd734ba2953add72dc66fa9a)"}}`
+	presenceOnly := `upstream client (http 400): {"error":{"code":"400","message":"invalid presence_penalty: only 0 is allowed for this model (type: invalid_request_error)"}}`
+	presenceUnsupported := `upstream client (http 400): {"error":{"code":"400","message":"Parameter 'presence_penalty'=0.2999999999999998 is not supported for kimi-k3 model.","param":null,"type":"invalid_request_error"}}`
+	frequencyOnly := "upstream client (http 400): {\"error\":{\"code\":\"400\",\"message\":\"`frequency_penalty` only 0 is allowed for this model Request id: 02179733478739745323167f444566161ccbd236f48bec5c37018 (type: BadRequest)\"}}"
 
 	cases := []struct {
 		name, body, msg, want string
 		changed               bool
 	}{
-		{"不支持则删掉", `{"model":"m","top_p":1.0,"messages":[]}`, notSupported, `{"messages":[],"model":"m"}`, true},
-		{"只允许 0.95 则改成 0.95", `{"model":"m","top_p":0.8,"messages":[]}`, onlyAllowed, `{"messages":[],"model":"m","top_p":0.95}`, true},
+		{"top_p 不支持则删掉", `{"model":"m","top_p":1.0,"messages":[]}`, notSupported, `{"messages":[],"model":"m"}`, true},
+		{"top_p 只允许 0.95 则改成 0.95", `{"model":"m","top_p":0.8,"messages":[]}`, onlyAllowed, `{"messages":[],"model":"m","top_p":0.95}`, true},
+		{"top_p must be 0.95", `{"model":"m","top_p":0.8,"messages":[]}`, topPMustBe, `{"messages":[],"model":"m","top_p":0.95}`, true},
+		{"top_p must be 0.95（trace_id 前缀）", `{"model":"m","top_p":0.8}`, topPMustBeTrace, `{"model":"m","top_p":0.95}`, true},
+		{"presence_penalty fixed to 0", `{"model":"m","presence_penalty":0.3,"messages":[]}`, presenceFixed, `{"messages":[],"model":"m","presence_penalty":0}`, true},
+		{"presence_penalty must be 0", `{"model":"m","presence_penalty":0.3}`, presenceMustBe, `{"model":"m","presence_penalty":0}`, true},
+		{"presence_penalty only 0 is allowed", `{"model":"m","presence_penalty":0.3}`, presenceOnly, `{"model":"m","presence_penalty":0}`, true},
+		{"presence_penalty 不支持则删掉", `{"model":"m","presence_penalty":0.3,"messages":[]}`, presenceUnsupported, `{"messages":[],"model":"m"}`, true},
+		{"frequency_penalty only 0 is allowed", `{"model":"m","frequency_penalty":0.3,"messages":[]}`, frequencyOnly, `{"messages":[],"model":"m","frequency_penalty":0}`, true},
 		{"已是允许值不重试", `{"model":"m","top_p":0.95}`, onlyAllowed, ``, false},
+		{"presence_penalty 已是 0 不重试", `{"model":"m","presence_penalty":0}`, presenceFixed, ``, false},
 		{"body 没有 top_p 不重试", `{"model":"m","messages":[]}`, notSupported, ``, false},
+		{"body 没有 presence_penalty 不重试", `{"model":"m","messages":[]}`, presenceMustBe, ``, false},
 		{"无关报错不动", `{"model":"m","top_p":1.0}`, `{"error":{"message":"missing model field"}}`, ``, false},
 		{"top_p 非数字不动", `{"model":"m","top_p":"1.0"}`, onlyAllowed, ``, false},
+		{"白名单之外的参数不动", `{"model":"m","stop":["x"]}`, `stop sequences are not supported for this model`, ``, false},
 		{"非法 body 不动", `not json`, notSupported, ``, false},
 		{"大小写不敏感", `{"top_p":1}`, `Parameter 'TOP_P'=1.0 is not supported`, `{}`, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			out, changed := fixTopPFromError([]byte(tc.body), tc.msg)
+			out, changed := fixSamplingParamFromError([]byte(tc.body), tc.msg)
 			if changed != tc.changed {
 				t.Fatalf("changed = %v, want %v（输出 %s）", changed, tc.changed, out)
 			}

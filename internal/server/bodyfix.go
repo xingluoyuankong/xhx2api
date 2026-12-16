@@ -235,52 +235,87 @@ func clampMaxTokens(body []byte, lo, hi int) (out []byte, changed bool) {
 	return raw, true
 }
 
-// topPOnlyRe 从上游报错里取 top_p 唯一允许值。
+// samplingParamValueRe 从上游 400 文案里取采样参数的允许值。
 //
-// 2026-12-15 线上原文（sn-kimi-k3-1-pro）：
+// 只认白名单里的三个数值型采样参数（top_p / presence_penalty /
+// frequency_penalty）：错误文案里出现的其它字段要么有专门处理（max_tokens），
+// 要么网关不该猜一个值塞回去。
+//
+// 2026-12-15/16 线上原文（sn-kimi-k3-1-pro）：
 //
 //	`top_p` only 0.95 is allowed for this model Request id: ...
-var topPOnlyRe = regexp.MustCompile(`top_p[^0-9]{0,24}only\s+([0-9]+(?:\.[0-9]+)?)\s+is allowed`)
+//	top_p must be 0.95 for this Kimi model
+//	presence_penalty must be 0 for Kimi-K3.1-Pro
+//	presence_penalty is fixed to 0 for this model, got 0.3
+//	invalid presence_penalty: only 0 is allowed for this model
+//	`frequency_penalty` only 0 is allowed for this model Request id: ...
+//
+// 参数名与约束词之间不含数字的惰性匹配跨过引号/冒号/等号/句子前缀；
+// 约束词后紧跟的才是值（0.95 / 0），不会被 `got 0.3` 之类的尾注干扰。
+var samplingParamValueRe = regexp.MustCompile(`\b(top_p|presence_penalty|frequency_penalty)\b[^0-9]{0,32}?(?:must be|is fixed to|only)\s+(-?[0-9]+(?:\.[0-9]+)?)`)
 
-// fixTopPFromError 按上游 400 文案修正出站 body 里的 top_p，返回是否改动。
+// samplingParamUnsupportedRe 认「该字段不被支持」→ 删掉字段、用上游默认。
 //
-// 为什么不在出站前一律摘掉（对比 temperature）：top_p 对普通模型仍生效，
-// 摘掉会改变非思考模型的采样分布。上游对 top_p 的约束只出现在 400 文案里
-// （2026-12-15 线上实测 sn-kimi-k3-1-pro 两种写法）：
+// 2026-12-15 原文：
 //
-//	Parameter 'top_p'=1.0 is not supported for kimi-k3 model. → 删掉字段，用上游默认
-//	`top_p` only 0.95 is allowed for this model               → 改成 0.95
+//	Parameter 'top_p'=1.0 is not supported for kimi-k3 model.
+//	Parameter 'presence_penalty'=0.2999999999999998 is not supported for kimi-k3 model.
+var samplingParamUnsupportedRe = regexp.MustCompile(`\b(top_p|presence_penalty|frequency_penalty)\b[^;]{0,48}?(?:is|are)\s+not\s+supported`)
+
+// fixSamplingParamFromError 按上游 400 文案修正出站 body 里的采样参数，返回是否改动。
 //
-// 与 clampMaxTokens 同策：只在 kind=client 的拒绝路径上修一次 body、同号重试，
-// 不换号不罚号。body 里没有 top_p、或当前值已是允许值时返回 changed=false，
-// 避免拿同一份 body 反复撞同一条 400（调用方据此不再重试）。
-func fixTopPFromError(body []byte, msg string) ([]byte, bool) {
+// 为什么不在出站前一律摘掉（对比 temperature）：top_p / presence_penalty /
+// frequency_penalty 对普通模型仍生效，摘掉会改变非思考模型的采样分布；上游对
+// 它们的约束只出现在 400 文案里（2026-12-16 线上实测 sn-kimi-k3-1-pro 要求
+// top_p=0.95、presence_penalty=0、frequency_penalty=0，客户端带默认值直接 400，
+// 12:00-13:20 共 71 条失败全砸在这上面）。
+//
+// 与 clampMaxTokens 同策：只在 kind=client 的拒绝路径上修 body、重试，不换号
+// 不罚号。body 里没有该字段、已是允许值、或非数字时返回 changed=false，调用方
+// 据此不再重试（避免拿同一份 body 反复撞同一条 400）。
+func fixSamplingParamFromError(body []byte, msg string) ([]byte, bool) {
 	lower := strings.ToLower(msg)
-	if !strings.Contains(lower, "top_p") {
-		return body, false
+	want := map[string]string{}
+	for _, m := range samplingParamValueRe.FindAllStringSubmatch(lower, -1) {
+		if _, ok := want[m[1]]; !ok {
+			want[m[1]] = m[2]
+		}
 	}
-	m := topPOnlyRe.FindStringSubmatch(lower)
-	hasOnly := len(m) == 2
-	if !hasOnly && !strings.Contains(lower, "not supported") {
+	del := map[string]bool{}
+	for _, m := range samplingParamUnsupportedRe.FindAllStringSubmatch(lower, -1) {
+		if _, ok := want[m[1]]; !ok {
+			del[m[1]] = true
+		}
+	}
+	if len(want) == 0 && len(del) == 0 {
 		return body, false
 	}
 	var obj map[string]json.RawMessage
 	if err := json.Unmarshal(body, &obj); err != nil {
 		return body, false
 	}
-	raw, ok := obj["top_p"]
-	if !ok {
-		return body, false
-	}
-	if hasOnly {
-		var cur float64
-		want, perr := strconv.ParseFloat(m[1], 64)
-		if json.Unmarshal(raw, &cur) != nil || perr != nil || cur == want {
-			return body, false
+	changed := false
+	for key, val := range want {
+		raw, ok := obj[key]
+		if !ok {
+			continue
 		}
-		obj["top_p"] = json.RawMessage(m[1])
-	} else {
-		delete(obj, "top_p")
+		var cur float64
+		w, perr := strconv.ParseFloat(val, 64)
+		if json.Unmarshal(raw, &cur) != nil || perr != nil || cur == w {
+			continue
+		}
+		obj[key] = json.RawMessage(val)
+		changed = true
+	}
+	for key := range del {
+		if _, ok := obj[key]; ok {
+			delete(obj, key)
+			changed = true
+		}
+	}
+	if !changed {
+		return body, false
 	}
 	out, err := json.Marshal(obj)
 	if err != nil {

@@ -3893,6 +3893,68 @@ func TestChatFixesTopPOnlyAllowedAndRetries(t *testing.T) {
 	}
 }
 
+// TestChatFixesSamplingParamsSequentially 守「依次撞上多个采样参数约束时全部修完，
+// 且不挤占 MaxRotate 的换号预算」。
+//
+// 2026-12-16 线上 sn-kimi-k3-1-pro：客户端同时带 top_p / presence_penalty /
+// frequency_penalty，上游按顺序逐条 400。MaxRotate=3，三条约束修完已经是第 4 次
+// 上游调用：若修正重试消耗换号次数，根本走不到成功那次。
+func TestChatFixesSamplingParamsSequentially(t *testing.T) {
+	var mu sync.Mutex
+	var bodies []map[string]any
+	replies := []string{
+		`{"error":{"message":"top_p must be 0.95 for this Kimi model","type":"invalid_request_error"}}`,
+		`{"error":{"message":"presence_penalty is fixed to 0 for this model, got 0.3","type":"invalid_request_error"}}`,
+		"{\"error\":{\"message\":\"`frequency_penalty` only 0 is allowed for this model Request id: 123\"}}",
+	}
+	env := setupEnv(t, func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var obj map[string]any
+		_ = json.Unmarshal(raw, &obj)
+		mu.Lock()
+		n := len(bodies)
+		bodies = append(bodies, obj)
+		mu.Unlock()
+		if n < len(replies) {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(replies[n]))
+			return
+		}
+		sseChat("raccoon-8c4485", "ok")(w, r)
+	}, "1001")
+
+	resp := env.post(t, "/v1/chat/completions", map[string]any{
+		"model": "raccoon-8c4485", "top_p": 0.8,
+		"presence_penalty": 0.3, "frequency_penalty": 0.3, "stream": true,
+		"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+	})
+	if resp.StatusCode != 200 {
+		raw, _ := io.ReadAll(resp.Body)
+		t.Fatalf("依次修正采样参数后应当成功，HTTP %d: %s", resp.StatusCode, raw)
+	}
+	_ = readSSE(t, resp)
+	if n := env.chatHits.Load(); n != 4 {
+		t.Fatalf("应重试三次（上游命中 4 次），实际 %d", n)
+	}
+	mu.Lock()
+	last := bodies[len(bodies)-1]
+	mu.Unlock()
+	if v, _ := last["top_p"].(float64); v != 0.95 {
+		t.Fatalf("重试 body 的 top_p = %v, want 0.95", last["top_p"])
+	}
+	if v, _ := last["presence_penalty"].(float64); v != 0 {
+		t.Fatalf("重试 body 的 presence_penalty = %v, want 0", last["presence_penalty"])
+	}
+	if v, _ := last["frequency_penalty"].(float64); v != 0 {
+		t.Fatalf("重试 body 的 frequency_penalty = %v, want 0", last["frequency_penalty"])
+	}
+	for _, e := range env.pool.List() {
+		if e.Fail != 0 || e.FailCount != 0 || e.CooldownUntil != 0 {
+			t.Fatalf("模型侧参数约束不该记到账号头上: %+v", e)
+		}
+	}
+}
+
 // TestChatLiftsNonPositiveMaxTokens 守「负数/0 在出站前就修掉」。
 //
 // 客户端常拿 -1 表示「不限」，上游直接 400（中文报范围、英文报 invalid or
