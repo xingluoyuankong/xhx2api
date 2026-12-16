@@ -147,6 +147,13 @@ func (p *Pool) Restore(path string) (int, error) {
 		if st.CooldownKind != "risk_lock" {
 			st.RiskLockAll = false
 		}
+		// 旧版本按 30m 基数算的 risk_lock 冷却（2026-12-16 之前）剩余时长往往
+		// 远短于实测约 7h 的锁期：启动时把仍生效的风控冷却补足到至少 6h，
+		// 否则重启后十几分钟又把仍在上游锁期的号放回 v2 重撞、等级再升。
+		if st.CooldownKind == "risk_lock" && st.CooldownUntil > now && st.CooldownUntil-now < int64(riskLockBase/time.Second) {
+			st.CooldownUntil = now + int64(riskLockBase/time.Second)
+			st.CooldownNote = "风控锁定（200109），重启时按 6h 基数补足冷却"
+		}
 		if st.BreakerUntil <= now {
 			st.BreakerUntil = 0
 		}

@@ -1155,3 +1155,45 @@ func TestV2MaxInFlightDoesNotBlockV1(t *testing.T) {
 	v1b.ReleaseSuccess(0)
 	v2.ReleaseSuccess(0)
 }
+
+// TestRestoreExtendsShortLegacyRiskLock 守升级迁移：旧版按 30m 基数写的
+// risk_lock 冷却剩余不足 6h，重启恢复时补足到 6h，避免马上回到 v2 重撞。
+func TestRestoreExtendsShortLegacyRiskLock(t *testing.T) {
+	dir := t.TempDir()
+	path := dir + "/state.json"
+	now := time.Now()
+	shortUntil := now.Add(15 * time.Minute).Unix()
+	raw := `{"saved_at":"2026-01-01T00:00:00Z","pool":[{"uid":"a","cooldown_until":` +
+		itoa64(shortUntil) + `,"cooldown_kind":"risk_lock","cooldown_note":"风控锁定（200109），冷却 30m（第 1 级退避）","risk_lock_level":1}]}`
+	if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p := newTestPool(t, "a")
+	p.Configure(func(c *Config) { c.StateFile = path })
+	if _, err := p.Restore(path); err != nil {
+		t.Fatal(err)
+	}
+	st, _ := p.Get("a")
+	if st.CooldownKind != "risk_lock" || st.RiskLockLevel != 1 {
+		t.Fatalf("风控冷却类型/等级应保留: %+v", st)
+	}
+	if left := time.Until(time.Unix(st.CooldownUntil, 0)); left < riskLockBase-5*time.Second || left > riskLockBase+5*time.Second {
+		t.Fatalf("剩余不足 6h 的旧风控冷却应补足到约 %s，实际 %s", riskLockBase, left)
+	}
+	// 剩余已 ≥6h 的不该被改动。
+	longUntil := now.Add(10 * time.Hour).Unix()
+	raw2 := `{"saved_at":"2026-01-01T00:00:00Z","pool":[{"uid":"a","cooldown_until":` +
+		itoa64(longUntil) + `,"cooldown_kind":"risk_lock","risk_lock_level":2}]}`
+	if err := os.WriteFile(path, []byte(raw2), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.Restore(path); err != nil {
+		t.Fatal(err)
+	}
+	st, _ = p.Get("a")
+	if st.CooldownUntil != longUntil {
+		t.Fatalf("剩余 ≥6h 的风控冷却不应被改: got %d want %d", st.CooldownUntil, longUntil)
+	}
+}
+
+func itoa64(n int64) string { return strconv.FormatInt(n, 10) }
