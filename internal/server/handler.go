@@ -1173,6 +1173,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			hb.Start()
 		}
 		stream, status, rawErr, cerr := h.cfg.Upstream.ChatStreamMode(r.Context(), a, sendBody, req.TurnTitle, upstreamStream)
+		log.Printf("PROBE chat uid=%s stream=%v cerr=%v latency=%s", a.UID, req.Stream, cerr, time.Since(callStart))
 		latency := time.Since(callStart)
 		// v2 预算：先按请求体估算预扣（让并发的选号立刻看得到这次消耗），
 		// 拿到 usage 后在 serveStream / 非流式聚合收尾里按「实际 - 估算」回补。

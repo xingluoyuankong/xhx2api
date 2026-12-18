@@ -192,6 +192,9 @@ func writePrefillStreamError(w http.ResponseWriter, err error, kind pool.ErrKind
 }
 
 // streamWriteTap 记录 serveStream 阶段是否真正写出过字节（不含心跳）。
+// Flush 必须显式转发：内嵌接口的提升断言在 http.Flusher 检查时成立，
+// 但 httptest 的 http2/flush 语义下不转发会吞掉 flush（2026-12-18 实测
+// 首帧写成功却到不了客户端，正是这里吞了）。
 type streamWriteTap struct {
 	http.ResponseWriter
 	wrote bool
@@ -203,4 +206,10 @@ func (t *streamWriteTap) Write(p []byte) (int, error) {
 		t.wrote = true
 	}
 	return n, err
+}
+
+func (t *streamWriteTap) Flush() {
+	if f, ok := t.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
 }
