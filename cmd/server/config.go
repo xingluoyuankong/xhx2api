@@ -219,6 +219,13 @@ type Config struct {
 		// 路径本就是 token 失效前的最后一道兜底；窗口与调度器保活统一成 6h，
 		// 两处口径才不会互相打脸。
 		RefreshSkewSeconds int `json:"refresh_skew_seconds"`
+		// PrefillHeartbeatSeconds 是流式请求「上游首包到达前」向客户端发 SSE
+		// 注释心跳（": keep-alive"）的间隔（秒；默认 15，0 = 关闭）。
+		//
+		// 经 new-api 等中转时，思考型模型几十秒的 prefill 期间链路没有字节，
+		// 中间层会按空闲超时掐流（2026-12-17 用户反馈"经 newapi 会断"）。
+		// 心跳让链路持续有数据；开始时机为 10 秒无首包（快请求不受影响）。
+		PrefillHeartbeatSeconds int `json:"prefill_heartbeat_seconds"`
 	} `json:"server"`
 
 	Panel struct {
@@ -484,6 +491,7 @@ func defaults() *Config {
 	c.Logging.RequestClientInfo = true
 	c.Server.ReadTimeout = "300s"
 	c.Server.RefreshSkewSeconds = 21600
+	c.Server.PrefillHeartbeatSeconds = 15
 	c.Panel.Title = "小浣熊网关"
 	c.Login.Enabled = true
 	c.Login.AppName = "办公小浣熊客户端"
@@ -862,6 +870,9 @@ func (c *Config) validate() error {
 	}
 	if c.Images.URLFetchTimeoutSeconds < 0 {
 		return fmt.Errorf("images.url_fetch_timeout_seconds 不能为负（0 = 默认 30 秒）")
+	}
+	if c.Server.PrefillHeartbeatSeconds < 0 {
+		return fmt.Errorf("server.prefill_heartbeat_seconds 不能为负（0 = 关闭首包心跳）")
 	}
 	switch strings.ToLower(strings.TrimSpace(c.Upstream.Egress.Mode)) {
 	case "", "off", "local":

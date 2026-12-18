@@ -102,7 +102,8 @@
     "request_client_info": true
   },
   "server": {
-    "read_timeout": "300s"
+    "read_timeout": "300s",
+    "prefill_heartbeat_seconds": 15
   },
   "panel": {
     "title": "小浣熊网关"

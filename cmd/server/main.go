@@ -285,6 +285,7 @@ func main() {
 		ImageUploader:         imageUploader,
 		QueueWait:             cfg.queueWait,
 		RefreshSkew:           time.Duration(cfg.Server.RefreshSkewSeconds) * time.Second,
+		PrefillHeartbeat:      time.Duration(cfg.Server.PrefillHeartbeatSeconds) * time.Second,
 		// URL 垫图：开关翻成「禁用」（handler 零值 = 允许），预算与白名单原样传。
 		ImageGenerationsAcceptsImage: cfg.Images.GenerationsAcceptsImage,
 		DisableImageURLInput:         !cfg.ImageURLInputEnabled(),

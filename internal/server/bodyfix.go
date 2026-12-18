@@ -178,6 +178,62 @@ var samplingParamValueRe = regexp.MustCompile(`\b(top_p|presence_penalty|frequen
 //	Parameter 'presence_penalty'=0.2999999999999998 is not supported for kimi-k3 model.
 var samplingParamUnsupportedRe = regexp.MustCompile(`\b(top_p|presence_penalty|frequency_penalty)\b[^;]{0,48}?(?:is|are)\s+not\s+supported`)
 
+// samplingConstraintsByModel 是「按模型固定的采样参数」。
+//
+// 上游对 Kimi-K3 家族要求 top_p 恒为 0.95、presence_penalty / frequency_penalty
+// 恒为 0；客户端带 OpenAI 风格默认值（top_p=1、penalty 非 0）会被 400 拒绝。
+// 与 fixSamplingParamFromError 的「按报错修」互补：这里在出站前就把已知约束
+// 改对，省掉一次 400 往返（经 new-api 中转时，那次 400 还可能被中间层按渠道
+// 错误重试放大，日志里全是红字）。
+func samplingConstraintsByModel(model string) map[string]float64 {
+	m := strings.ToLower(strings.TrimSpace(model))
+	switch {
+	case strings.Contains(m, "kimi-k3"), strings.Contains(m, "kimi_k3"):
+		return map[string]float64{
+			"top_p":             0.95,
+			"presence_penalty":  0,
+			"frequency_penalty": 0,
+		}
+	}
+	return nil
+}
+
+// normalizeSamplingParams 在出站前按模型约束修正采样参数，返回是否改动。
+//
+// 只改「body 里确实带了且值不合法」的字段：客户端没传就不注入，避免把上游
+// 的默认采样行为改掉；null/非数字也不动（由上游自己判）。
+func normalizeSamplingParams(body []byte, model string) ([]byte, bool) {
+	want := samplingConstraintsByModel(model)
+	if len(want) == 0 {
+		return body, false
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(body, &obj); err != nil {
+		return body, false
+	}
+	changed := false
+	for key, w := range want {
+		raw, ok := obj[key]
+		if !ok {
+			continue
+		}
+		var cur float64
+		if json.Unmarshal(raw, &cur) != nil || cur == w {
+			continue
+		}
+		obj[key] = json.RawMessage(strconv.FormatFloat(w, 'f', -1, 64))
+		changed = true
+	}
+	if !changed {
+		return body, false
+	}
+	out, err := json.Marshal(obj)
+	if err != nil {
+		return body, false
+	}
+	return out, true
+}
+
 // fixSamplingParamFromError 按上游 400 文案修正出站 body 里的采样参数，返回是否改动。
 //
 // 为什么不在出站前一律摘掉（对比 temperature）：top_p / presence_penalty /

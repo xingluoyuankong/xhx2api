@@ -656,6 +656,10 @@ func newMessagesWriter(w http.ResponseWriter, stream bool, model string) *messag
 	return &messagesWriter{ResponseWriter: w, stream: stream, model: model}
 }
 
+// bridgedSSE 标记协议桥包装器：注释心跳帧会被按行解析丢弃，且错误出口由
+// 桥自己翻译，所以 prefill 心跳对该入口关闭（见 heartbeat.go 的 bridgedSSE）。
+func (*messagesWriter) bridgedSSE() {}
+
 func (w *messagesWriter) WriteHeader(code int) {
 	// 不立即写：错误体要转换成 Anthropic 形状，流式要先补 message_start。
 	w.status = code

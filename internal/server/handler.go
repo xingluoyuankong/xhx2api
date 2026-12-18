@@ -68,6 +68,12 @@ type Config struct {
 	RefreshSkew time.Duration
 	// Version 版本号（/status 展示）。
 	Version string
+	// PrefillHeartbeat 是上游首包前向客户端发 SSE 注释心跳的间隔（0 = 关闭）。
+	//
+	// 经 new-api 等中转时，思考型模型几十秒的 prefill 期间链路没有任何字节，
+	// 中间层会按空闲超时把流掐断；心跳让连接持续有数据。只对客户端流式生效，
+	// 协议桥（/v1/messages、/v1/responses）不启用。
+	PrefillHeartbeat time.Duration
 	// MaxBodyBytes 入站请求体上限（默认 32MiB）。
 	MaxBodyBytes int64
 	// ExcludeUpstreamHidden 让 /v1/models 只列「上游 visible=true」的模型。
@@ -397,10 +403,13 @@ type responseObserver struct {
 }
 
 func (o *responseObserver) WriteHeader(code int) {
-	if !o.wrote {
-		o.status = code
-		o.wrote = true
+	if o.wrote {
+		// 心跳已经写过 200 + SSE 头：后续 WriteHeader 会被 net/http 记
+		// "superfluous" 日志，这里直接吞掉（状态只认第一次）。
+		return
 	}
+	o.status = code
+	o.wrote = true
 	o.ResponseWriter.WriteHeader(code)
 }
 
@@ -1017,6 +1026,14 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	body = upstream.PrepareBody(body)
+	// 出站前按已知模型约束先修正采样参数（Kimi-K3：top_p=0.95、两个罚则=0）。
+	// 客户端带 OpenAI 默认 top_p=1 会被上游 400；按报错修的兜底仍在重试循环里，
+	// 这里只是把确定性的约束提前改对，省一次 400 往返（经 new-api 时那次失败
+	// 还会被中间层当成渠道错误重试）。
+	if fixed, changed := normalizeSamplingParams(body, model); changed {
+		body = fixed
+		log.Printf("INFO: [chat] model=%s 出站采样参数按模型约束修正（top_p/presence_penalty/frequency_penalty）", model)
+	}
 	// The old route probe read the normalized object in sorted key order.
 	outboundStream := false
 	lastStreamKey := ""
@@ -1036,6 +1053,10 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// 非流式主流量会把预算打穿、连 429 自己（2026-12-16 23:28 线上实测）。
 	viaStream := !outboundStream && h.nonstreamViaStream(model)
 	upstreamStream := outboundStream || viaStream
+	// 首包前心跳：只给客户端流式；由第一次真正调上游时启动（选号/排队失败
+	// 仍保持正常 HTTP 错误语义）。
+	hb := prefillHeartbeatFor(w, outboundStream, h.cfg.PrefillHeartbeat)
+	defer hb.Stop()
 	// 选号时按预估消耗跳过付不起的残值号：把大请求导给余额富足的号，
 	// 残值留给小额请求（余额耗尽前继续发挥）。流式另有 v2 最低余额门槛；
 	// 目录未加载/模型不在目录时按 x1 保守估计。
@@ -1099,6 +1120,8 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	excluded := map[string]bool{}
 	// taskTried 记录已经尝试过 task 流式兜底的账号（每个账号每次请求只兜一次）。
 	taskTried := map[string]bool{}
+	// upstreamTried 保证心跳只在真正开始调上游后计时（见上方 hb 注释）。
+	upstreamTried := false
 	for attempt := 0; attempt < h.cfg.MaxRotate; attempt++ {
 		if tr != nil {
 			tr.attempts = attempt + 1 + bodyFixes
@@ -1145,6 +1168,10 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			sendBody = fixed
 		}
 		callStart := time.Now()
+		if !upstreamTried {
+			upstreamTried = true
+			hb.Start()
+		}
 		stream, status, rawErr, cerr := h.cfg.Upstream.ChatStreamMode(r.Context(), a, sendBody, req.TurnTitle, upstreamStream)
 		latency := time.Since(callStart)
 		// v2 预算：先按请求体估算预扣（让并发的选号立刻看得到这次消耗），
@@ -1185,7 +1212,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				tstream, tstatus, _, terr := h.cfg.Upstream.TaskStream(r.Context(), a, body, req.TurnTitle)
 				if terr == nil {
 					log.Printf("INFO: [chat] uid=%s model=%s v2 流式失败（%s），已回退 task SSE", a.UID, model, kind)
-					h.serveStream(w, r, tstream, clientModel, model, lease, time.Since(callStart), tr, tinyBudget, 0)
+					h.serveStream(w, r, tstream, clientModel, model, lease, time.Since(callStart), tr, tinyBudget, 0, hb)
 					return
 				}
 				log.Printf("WARN: [chat] uid=%s model=%s v2 流式失败（%s），task 兜底也失败(http %d): %v", a.UID, model, kind, tstatus, terr)
@@ -1287,7 +1314,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				select {
 				case <-time.After(chatRateRetryDelay):
 				case <-r.Context().Done():
-					writeOpenAIError(w, http.StatusRequestTimeout, "client_closed", "客户端已断开")
+					if !hb.Engaged() {
+						writeOpenAIError(w, http.StatusRequestTimeout, "client_closed", "客户端已断开")
+					}
 					return
 				}
 				continue
@@ -1317,7 +1346,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			h.cfg.Session.Bind(sessionKey, a.UID)
 		}
 		if req.Stream {
-			h.serveStream(w, r, stream, clientModel, model, lease, latency, tr, tinyBudget, estTokens)
+			h.serveStream(w, r, stream, clientModel, model, lease, latency, tr, tinyBudget, estTokens, hb)
 			return
 		}
 		// 非流式：在循环内聚合，让「空流 / 流内错误」也能换号重试——
@@ -1403,6 +1432,12 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		tr.errKind = kind
 		tr.errMsg = lastErr.Error()
 	}
+	// 心跳已经把 200 + SSE 头写出去了：只能用流内错误帧收尾，不能再写
+	// HTTP 状态码（那会变成追加在 SSE 流后面的 JSON 垃圾）。
+	if hb.Stop() {
+		writePrefillStreamError(w, lastErr, kind, h.cfg.Pool.Counts())
+		return
+	}
 	status, code, msg := errorResponse(lastErr, kind, h.cfg.Pool.Counts())
 	writeOpenAIError(w, status, code, msg)
 }
@@ -1466,20 +1501,28 @@ func (h *Handler) pickForRequest(ctx context.Context, sessionKey string, exclude
 // estTokens 是发请求时预扣的 v2 预算估算值（0 = 本次不涉及 v2 预算，如 task
 // 兜底）：拿到上游 usage 后按「实际 - 估算」回补，预算才跟真实消耗对齐。
 func (h *Handler) serveStream(w http.ResponseWriter, r *http.Request, stream io.ReadCloser,
-	clientModel, upstreamModel string, lease *pool.Lease, upstreamLatency time.Duration, tr *requestTrace, tinyBudget bool, estTokens int64) {
+	clientModel, upstreamModel string, lease *pool.Lease, upstreamLatency time.Duration, tr *requestTrace, tinyBudget bool, estTokens int64, hb *prefillHeartbeat) {
 	started := time.Now()
 	defer stream.Close()
 	if tr != nil {
 		tr.ttfbMS = upstreamLatency.Milliseconds()
 	}
+	// 先停心跳再接管写：engaged=true 表示 200 + SSE 头与注释帧已经写出，
+	// 后面任何错误都只能走流内错误帧（不能再回 HTTP 状态码）。
+	engaged := hb.Stop()
 	obs := &responseObserver{ResponseWriter: w}
+	if engaged {
+		obs.wrote = true
+		obs.status = http.StatusOK
+	}
 	onErr := func(se *upstream.StreamError) {
 		if tr != nil {
 			tr.errKind = se.Kind().String()
 			tr.errMsg = se.Msg
 		}
 	}
-	usageMap, err := upstream.StreamWithError(obs, stream, onErr, clientModel)
+	tap := &streamWriteTap{ResponseWriter: obs}
+	usageMap, err := upstream.StreamWithError(tap, stream, onErr, clientModel)
 	if err != nil {
 		// 同非流式：额度低于安全下限导致的空流是预算不足，不罚号、不换号，
 		// 回 400 reasoning_exhausted 让客户端调大 max_tokens。
@@ -1488,9 +1531,13 @@ func (h *Handler) serveStream(w http.ResponseWriter, r *http.Request, stream io.
 			if tr != nil {
 				tr.errKind, tr.errMsg = "reasoning_exhausted", err.Error()
 			}
-			if !obs.wrote {
-				status, code, msg := errorResponse(upstream.ErrReasoningExhausted, "client", h.cfg.Pool.Counts())
-				writeOpenAIError(w, status, code, msg)
+			if !tap.wrote {
+				if engaged {
+					writePrefillStreamError(w, upstream.ErrReasoningExhausted, "client", h.cfg.Pool.Counts())
+				} else {
+					status, code, msg := errorResponse(upstream.ErrReasoningExhausted, "client", h.cfg.Pool.Counts())
+					writeOpenAIError(w, status, code, msg)
+				}
 			}
 			return
 		}
@@ -1501,9 +1548,13 @@ func (h *Handler) serveStream(w http.ResponseWriter, r *http.Request, stream io.
 			tr.errMsg = err.Error()
 		}
 		// 还没写任何字节：可以给客户端一个明确的错误（已经写过就只能截流）。
-		if !obs.wrote {
-			status, code, msg := errorResponse(err, kind, h.cfg.Pool.Counts())
-			writeOpenAIError(w, status, code, msg)
+		if !tap.wrote {
+			if engaged {
+				writePrefillStreamError(w, err, kind, h.cfg.Pool.Counts())
+			} else {
+				status, code, msg := errorResponse(err, kind, h.cfg.Pool.Counts())
+				writeOpenAIError(w, status, code, msg)
+			}
 		}
 		return
 	}

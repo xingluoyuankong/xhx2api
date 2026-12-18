@@ -6212,3 +6212,90 @@ func TestNonstreamViaStreamOffByDefault(t *testing.T) {
 		t.Fatalf("默认不应改走 v2 流式：path=%q stream=%v", gotPath, gotStream)
 	}
 }
+
+// TestPrefillHeartbeatKeepsClientAlive 验证：上游 prefill 慢（首帧晚于心跳起点）
+// 时，客户端先收到 ": keep-alive" 注释帧而不是一直空等（经 new-api 不再被掐）。
+func TestPrefillHeartbeatKeepsClientAlive(t *testing.T) {
+	release := make(chan struct{})
+	env := setupEnv(t, func(w http.ResponseWriter, r *http.Request) {
+		<-release
+		sseChat("raccoon-8c4485", "你")(w, r)
+	})
+	env.handler.cfg.PrefillHeartbeat = 200 * time.Millisecond
+
+	req, _ := http.NewRequest("POST", env.gateway.URL+"/v1/chat/completions", strings.NewReader(
+		`{"model":"raccoon-8c4485","stream":true,"messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("Authorization", "Bearer test")
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := env.gateway.Client().Do(req)
+	if err != nil {
+		t.Fatalf("do: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status=%d", resp.StatusCode)
+	}
+	br := bufio.NewReader(resp.Body)
+	line, err := br.ReadString('\n')
+	if err != nil {
+		t.Fatalf("read first line: %v", err)
+	}
+	if !strings.HasPrefix(line, ": keep-alive") {
+		t.Fatalf("first line = %q, want keep-alive comment", line)
+	}
+	// 放行上游，读余下流：内容必须完整到达。
+	close(release)
+	rest, err := io.ReadAll(br)
+	if err != nil {
+		t.Fatalf("read rest: %v", err)
+	}
+	if !strings.Contains(string(rest), `"finish_reason":"stop"`) {
+		t.Fatalf("stream incomplete: %s", rest)
+	}
+	if strings.Contains(string(rest), "error") {
+		t.Fatalf("unexpected error frame: %s", rest)
+	}
+}
+
+// TestChatNormalizesKimiSamplingParamsBeforeUpstream 验证：出站前按模型约束
+// 修正 Kimi 的 top_p/罚则（上游直接收到合法值，不再 400 往返）。
+func TestChatNormalizesKimiSamplingParamsBeforeUpstream(t *testing.T) {
+	var gotBody map[string]any
+	env := setupEnv(t, func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(raw, &gotBody)
+		writeJSON(w, 200, map[string]any{
+			"id": "chatcmpl-x", "object": "chat.completion", "created": 1, "model": "sn-kimi-k3-1-pro",
+			"choices": []any{map[string]any{"index": 0, "message": map[string]any{"role": "assistant", "content": "好"}, "finish_reason": "stop"}},
+			"usage":   map[string]any{"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7},
+		})
+	})
+	env.catalogOverride = func(w http.ResponseWriter, r *http.Request) bool {
+		writeJSON(w, 200, map[string]any{"code": 0, "data": map[string]any{"categories": []any{
+			map[string]any{"type": "对话", "models": []any{
+				map[string]any{"name": "sn-kimi-k3-1-pro", "description": "Kimi", "visible": true,
+					"context_window": 128000, "max_tokens": 32000, "billing_multiplier": 1.0},
+			}},
+		}}})
+		return true
+	}
+	req, _ := http.NewRequest("POST", env.gateway.URL+"/v1/chat/completions", strings.NewReader(
+		`{"model":"sn-kimi-k3-1-pro","messages":[{"role":"user","content":"hi"}],"top_p":1,"presence_penalty":0.5,"frequency_penalty":0.5}`))
+	req.Header.Set("Authorization", "Bearer test")
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := env.gateway.Client().Do(req)
+	if err != nil {
+		t.Fatalf("do: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(resp.Body)
+		t.Fatalf("status=%d body=%s", resp.StatusCode, b)
+	}
+	for key, want := range map[string]float64{"top_p": 0.95, "presence_penalty": 0, "frequency_penalty": 0} {
+		got, _ := gotBody[key].(float64)
+		if got != want {
+			t.Fatalf("upstream got %s=%v, want %v (body=%v)", key, got, want, gotBody)
+		}
+	}
+}

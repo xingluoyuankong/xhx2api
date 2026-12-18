@@ -2061,6 +2061,7 @@ const CONFIG_SCHEMA = [
   ] },
   { title: '服务', fields: [
     { path: 'server.read_timeout', label: '请求读超时', restart: true, hint: '如 300s' },
+    { path: 'server.prefill_heartbeat_seconds', label: '首包心跳间隔（秒）', type: 'number', restart: true, hint: '上游首包前每 N 秒发 SSE 注释帧防空闲断流（经 new-api 必开）；0 = 关闭，默认 15' },
   ] },
   { title: '上游', fields: [
     { path: 'upstream.timeout_seconds', label: '短请求超时（秒）', type: 'number', restart: true },
